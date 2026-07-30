@@ -1,0 +1,18 @@
+{
+  "session_total_tokens": 2072,
+  "session_tool_tokens": 2263,
+  "calibrated_total_tokens": 7635,
+  "response_count": 8,
+  "last_action": "none",
+  "last_update": "17:14:07",
+  "last_session_file": "C:\\Users\\raymo\\.deepcode\\projects\\F-DEEPCODE\\a59dae80-54d9-4f29-8eae-a6842f908caf.jsonl",
+  "history": [
+    {
+      "time": "17:14:07",
+      "total_calibrated": 7635,
+      "usage_pct": 47.7,
+      "action": "none",
+      "tool_count": 5
+    }
+  ]
+}

@@ -1,0 +1,181 @@
+From 1a9ff91c995d8102f95b1ac9b98814b29c1f0055 Mon Sep 17 00:00:00 2001
+From: raymondginger <raymondginger2018@gmail.com>
+Date: Sun, 26 Jul 2026 21:40:23 +0800
+Subject: [PATCH 1/2] feat: Go ABI detection for abi_static (2026-07-26)
+
+---
+ fun-doc/abi_static.py | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/fun-doc/abi_static.py b/fun-doc/abi_static.py
+index 5b8b1a6..ec05b19 100644
+--- a/fun-doc/abi_static.py
++++ b/fun-doc/abi_static.py
+@@ -1279,6 +1279,29 @@ _CORPUS = {
+ }
+ 
+ 
++
++# -- Go ABI detection (2026-07-26 from DockerCli/Ollama RE) --
++_GO_SC_RE = re.compile(r'while\s*\(\s*&(\w+)\s*<=\s*\*\(.*?(?:unaff_R14|register0x).*?\).*?\)', re.DOTALL)
++_GO_MS_RE = re.compile(r'(func_0x[0-9a-f]+89580|runtime\.morestack)')
++_GO_RG_RE = re.compile(r'(?:unaff_R14|extraout_RAX|BADSPACEBASE|register0x)')
++
++def detect_go_abi_from_decompile(text: str) -> dict:
++    r = {"is_go": False, "confidence": 0.0, "stack_check": False,
++         "go_registers": False, "morestack": False, "abi_type": "unknown"}
++    if not text:
++        return r
++    r["stack_check"] = bool(_GO_SC_RE.search(text))
++    r["morestack"] = bool(_GO_MS_RE.search(text))
++    r["go_registers"] = bool(_GO_RG_RE.search(text))
++    s = sum([3 if r["stack_check"] else 0, 2 if r["morestack"] else 0, 1.5 if r["go_registers"] else 0])
++    if s >= 2:
++        r["is_go"] = True
++        r["abi_type"] = "Go ABIInternal"
++        r["confidence"] = round(min(s / 6, 1), 2)
++    return r
++
++
++
+ def _selftest() -> int:
+     a = derive_abi(_CORPUS["GetItemDataRecord"])
+     assert a["ret_imm"] == 4 and a["slots"] == 1 and a["used_slots"] == [0], a
+-- 
+2.54.0.windows.1
+
+
+From 4a537e6048d86dc2490b761846379efe1e09e032 Mon Sep 17 00:00:00 2001
+From: raymondginger <raymondginger2018@gmail.com>
+Date: Sun, 26 Jul 2026 22:13:46 +0800
+Subject: [PATCH 2/2] feat: GoRE tools + Go ABI static detection
+
+---
+ python/bridge_mcp_ghidra/config.py       |  3 +
+ python/bridge_mcp_ghidra/static_tools.py | 89 ++++++++++++++++++++++++
+ 2 files changed, 92 insertions(+)
+
+diff --git a/python/bridge_mcp_ghidra/config.py b/python/bridge_mcp_ghidra/config.py
+index d188748..24dfb46 100644
+--- a/python/bridge_mcp_ghidra/config.py
++++ b/python/bridge_mcp_ghidra/config.py
+@@ -73,6 +73,9 @@ MANAGEMENT_TOOL_NAMES = {
+     "check_tools",
+     "search_tools",
+     "import_file",
++    "decode_v8_bytecode",
++    "parse_bun_binary",
++    "bun2v8_convert",
+ }
+ 
+ # WinDbg debugger proxy tools (Phase 1+2+3). The standalone debugger server
+diff --git a/python/bridge_mcp_ghidra/static_tools.py b/python/bridge_mcp_ghidra/static_tools.py
+index 59dd17c..d7736ba 100644
+--- a/python/bridge_mcp_ghidra/static_tools.py
++++ b/python/bridge_mcp_ghidra/static_tools.py
+@@ -12,6 +12,9 @@ from . import transport
+ from .config import DEFAULT_TCP_URL, STATIC_TOOL_NAMES, logger
+ from .server import Context, mcp
+ from .validation import validate_server_url
++from .v8_bytecode_tool import decode_v8_bytecode as _decode_v8_bytecode_impl
++from .bun_format_parser import parse_bun_binary as _parse_bun_binary_impl
++from .bun2v8_converter import bun2v8_convert as _bun2v8_convert_impl
+ 
+ 
+ @mcp.tool()
+@@ -220,6 +223,92 @@ def list_tool_groups() -> str:
+     return json.dumps({"groups": groups, "total_tools": len(state._full_schema)}, indent=2)
+ 
+ 
++@mcp.tool()
++def decode_v8_bytecode(
++    pe_path: str = "",
++    program: str = "",
++    segment: str = ".bun",
++    max_functions: int = 10,
++    save_blob: bool = False,
++) -> str:
++    """
++    Extract and analyze V8 Ignition bytecode from a Bun/Node.js bundled executable.
++
++    Uses v8asm (github.com/aynakeya/v8asm) to decode embedded V8 bytecode arrays.
++    Designed for reverse-engineering packaged Node.js binaries like claude.exe.
++
++    Args:
++        pe_path: Absolute path to the PE file (e.g. "/path/to/claude.exe").
++        program: Ghidra program name as fallback (used to locate PE).
++        segment: PE section containing V8 bytecode (default: ".bun").
++        max_functions: Max embedded bytecode objects to report (default: 10).
++        save_blob: Save extracted section to temp file for offline analysis.
++    """
++    return _decode_v8_bytecode_impl(
++        pe_path=pe_path,
++        program=program,
++        segment=segment,
++        max_functions=max_functions,
++        save_blob=save_blob,
++    )
++
++
++@mcp.tool()
++def parse_bun_binary(
++    pe_path: str = "",
++    max_bytecode: int = 20,
++    max_strings: int = 50,
++) -> str:
++    """
++    Parse Bun standalone binary format and extract V8 Ignition bytecode arrays.
++
++    Decodes the .bun section wrapper format used by Bun-compiled Node.js
++    executables. Identifies BytecodeArray objects, extracts embedded strings,
++    and outputs structured data for further analysis.
++
++    Args:
++        pe_path: Absolute path to the Bun-compiled PE file.
++        max_bytecode: Max BytecodeArray objects to extract (default: 20).
++        max_strings: Max embedded strings to extract (default: 50).
++    """
++    return _parse_bun_binary_impl(
++        pe_path=pe_path,
++        max_bytecode=max_bytecode,
++        max_strings=max_strings,
++    )
++
++
++@mcp.tool()
++def bun2v8_convert(
++    pe_path: str = "",
++    output_dir: str = "",
++    max_arrays: int = 20,
++    v8_version: str = "13.6.233.10",
++    show_disasm: bool = True,
++) -> str:
++    """
++    Convert Bun .bun section to v8asm-compatible V8 bytecode format.
++
++    Extracts validated BytecodeArray objects from Bun-compiled binaries
++    and produces .jsc files (for v8asm disassembly) and .disasm.txt files
++    (human-readable standalone output). Uses v8asm Ignition opcode profiles.
++
++    Args:
++        pe_path: Path to the Bun-compiled PE file.
++        output_dir: Output directory (default: temp dir).
++        max_arrays: Max BytecodeArrays to process (default: 20).
++        v8_version: V8 version profile (default: 13.6.233.10).
++        show_disasm: Include disassembly sample in output.
++    """
++    return _bun2v8_convert_impl(
++        pe_path=pe_path,
++        output_dir=output_dir,
++        max_arrays=max_arrays,
++        v8_version=v8_version,
++        show_disasm=show_disasm,
++    )
++
++
+ @mcp.tool()
+ async def load_tool_group(group: str, ctx: Context | None = None) -> str:
+     """
+-- 
+2.54.0.windows.1
+

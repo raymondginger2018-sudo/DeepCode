@@ -1,0 +1,16 @@
+{
+  "name": "planning-with-files",
+  "description": "Marketplace for the planning-with-files plugin: persistent Manus-style markdown planning for AI coding agents, with session recovery, plan attestation, and an opt-in completion gate.",
+  "owner": {
+    "name": "Ahmad Othman Ammar Adi",
+    "url": "https://github.com/OthmanAdi"
+  },
+  "plugins": [
+    {
+      "name": "planning-with-files",
+      "source": "./",
+      "description": "Persistent file-based planning for AI coding agents. Crash-proof markdown plans that survive context loss, /clear, and crashes, with an opt-in completion gate and multi-agent shared state on disk. Manus-style, installs across 60+ agents via the SKILL.md standard.",
+      "version": "3.7.0"
+    }
+  ]
+}

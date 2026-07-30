@@ -1,0 +1,47 @@
+From 1572d85693ce8f4328cd9985056915c7faf35399 Mon Sep 17 00:00:00 2001
+From: raymondginger <raymondginger2018@gmail.com>
+Date: Sun, 26 Jul 2026 22:12:46 +0800
+Subject: [PATCH] feat: engine_rust_rules MCP tool (rule extractor from
+ stripped Rust)
+
+---
+ mcp_servers/deepcode_engine_server.py | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/mcp_servers/deepcode_engine_server.py b/mcp_servers/deepcode_engine_server.py
+index 831cb0c..76e0bd8 100644
+--- a/mcp_servers/deepcode_engine_server.py
++++ b/mcp_servers/deepcode_engine_server.py
+@@ -454,6 +454,7 @@ class DeepCodeEngineMCPServer:
+                 select_strategy as _select_strategy,
+                 Pipeline, HotPlugRegistry, WorkerPool, SlotManager, BackendAwareRegistry,
+                 RustABIDetector, GenericsBloatAnalyzer, StaticLinkAnalyzer,
++                RustRuleExtractor,
+             )
+             _engine_available = True
+         except ImportError:
+@@ -561,6 +562,21 @@ class DeepCodeEngineMCPServer:
+             result = ana.analyze(imports=imps, sections=sections)
+             return result
+ 
++        # ── Rust 规则提取 (改进十一) ──
++        @registry.register("engine_rust_rules", category=ToolCategory.CORE, execution_mode=ExecutionMode.AUTO)
++        async def _engine_rust_rules(binary_path=""):
++            """从剥离的 Rust 二进制提取规则代码"""
++            if not _engine_available:
++                return {"error": "engine module not available"}
++            ext = RustRuleExtractor()
++            try:
++                with open(binary_path, "rb") as f:
++                    rules = ext.extract_rules(f.read())
++                summary = ext.summarize(rules)
++                return summary
++            except Exception as e:
++                return {"error": str(e)}
++
+     def _on_before_tool(self, ctx):
+         """before_tool_call hook"""
+         budget_info = self.budget.summary()
+-- 
+2.54.0.windows.1
+

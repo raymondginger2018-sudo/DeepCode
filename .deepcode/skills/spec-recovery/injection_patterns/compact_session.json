@@ -1,0 +1,83 @@
+{
+  "version": "1.0.0",
+  "target": "claude.exe (Bun-compiled Node.js)",
+  "target_function": "compactSession",
+  "target_module": "session.ts → compiled JS → V8 bytecode",
+  "description": "在 V8 Ignition 字节码中注入探针，追踪 compactSession 的调用时机、参数和返回值。",
+  "injection_points": [
+    {
+      "id": "entry_probe",
+      "location": "compactSession 函数入口 (第一条字节码指令前)",
+      "purpose": "记录每次调用的时间戳、参数值",
+      "v8_bytecode_patch": {
+        "instruction": "CallRuntime",
+        "runtime_func": "DebugPrint",
+        "args": ["'[COMPACT_ENTRY]'", "accumulator"],
+        "notes": "需要在实际字节码偏移处注入。先用 v8_disassemble_jsc 找到函数起始偏移。"
+      },
+      "expected_output": "[COMPACT_ENTRY] sessionId=xxx activeTokens=xxx level=xxx"
+    },
+    {
+      "id": "exit_probe",
+      "location": "compactSession 函数出口 (Return 指令前)",
+      "purpose": "记录返回值（compact 是否成功、节省了多少 token）",
+      "v8_bytecode_patch": {
+        "instruction": "CallRuntime",
+        "runtime_func": "DebugPrint",
+        "args": ["'[COMPACT_EXIT]'", "accumulator"],
+        "notes": "accumulator 在 Return 前持有返回值"
+      },
+      "expected_output": "[COMPACT_EXIT] compacted=true tokens_saved=12345 level=micro"
+    },
+    {
+      "id": "threshold_check",
+      "location": "compact 触发判断 (if activeTokens > threshold)",
+      "purpose": "记录每次阈值检查的实际值",
+      "v8_bytecode_patch": {
+        "instruction": "CallRuntime",
+        "runtime_func": "DebugPrint",
+        "args": ["'[COMPACT_CHECK]'", "r0", "r1"],
+        "notes": "r0=activeTokens, r1=threshold, 需要在比较指令前插入"
+      },
+      "expected_output": "[COMPACT_CHECK] activeTokens=22400 threshold=16666 triggered=true"
+    },
+    {
+      "id": "tool_chain_collect",
+      "location": "工具链分组逻辑 (buildToolChains / 消息遍历循环)",
+      "purpose": "记录哪些消息被识别为同一个 tool chain",
+      "v8_bytecode_patch": {
+        "instruction": "CallRuntime",
+        "runtime_func": "DebugPrint",
+        "args": ["'[TOOL_CHAIN]'", "chain_length", "tool_names"],
+        "notes": "在每次完成一个 chain 分组后插入"
+      },
+      "expected_output": "[TOOL_CHAIN] length=2 tools=[read,Bash]"
+    },
+    {
+      "id": "session_memory_extract",
+      "location": "sessionMemory 提取逻辑 (deep compact 时)",
+      "purpose": "记录从摘要中提取了哪些事实",
+      "v8_bytecode_patch": {
+        "instruction": "CallRuntime",
+        "runtime_func": "DebugPrint",
+        "args": ["'[SESSION_MEMORY]'", "fact_count", "first_fact"],
+        "notes": "仅在 deep compact 路径中触发"
+      },
+      "expected_output": "[SESSION_MEMORY] facts=3 first=file:/path/to/foo.py"
+    }
+  ],
+  "usage": {
+    "step1": "用 v8_disassemble_jsc 获取 compactSession 函数的精确字节码偏移",
+    "step2": "确定每个注入点的字节码偏移",
+    "step3": "用 v8_patch_bytecode 应用 patches",
+    "step4": "在 Ghidra 中或通过 debugger 运行修改后的字节码",
+    "step5": "收集 Console/DebugPrint 输出到日志文件",
+    "step6": "分析日志，提取参数值和执行路径"
+  },
+  "notes": [
+    "Bun 编译的二进制中，V8 字节码可能在 .bun section 中",
+    "需要先用 bun_scan_bytecode 或 bun2v8_convert 提取字节码",
+    "DebugPrint 需要 V8 运行时支持；在非 V8 环境可能不输出",
+    "备选方案: 用 Ghidra 的 debugger 在特定地址设断点"
+  ]
+}

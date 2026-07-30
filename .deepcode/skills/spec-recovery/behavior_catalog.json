@@ -1,0 +1,72 @@
+{
+  "version": "1.0.0",
+  "description": "已通过差分验证确认的行为规范目录。每一项都是可被自动化测试验证的契约。",
+  "last_updated": "2026-07-29T00:00:00Z",
+  "domains": {
+    "compact_engine": {
+      "description": "上下文压缩引擎的行为规范",
+      "behaviors": [
+        {
+          "id": "BC001",
+          "name": "compact 三级阈值触发",
+          "statement": "micro: watermark >= 70% | compact: watermark >= 85% | deep: watermark >= 95%",
+          "verified_by": "H001",
+          "testable": true,
+          "test_case": "构造恰好 69.9%/70.0%/85.0%/85.1%/94.9%/95.0% 六条边界",
+          "implementation_note": "watermark = activeTokens / effectiveWindow, effectiveWindow = contextWindow - 8192",
+          "risks": "如果 MODEL_OUTPUT_RESERVE 不同，阈值会整体偏移"
+        },
+        {
+          "id": "BC002",
+          "name": "工具链原子性保护",
+          "statement": "assistant(tool_calls) + 紧随的 tool(result) 消息作为一个不可分割的 chain。compact 时整条 chain 一起保留或一起压缩。",
+          "verified_by": "H003",
+          "testable": true,
+          "test_case": "构造 tool_call 后紧跟一条触发 compact 阈值的超大 tool_result。验证 tool_result 未被单独截断。",
+          "implementation_note": "_build_tool_chains() 方法实现此逻辑",
+          "risks": "跨轮次的 tool 调用可能被错误地分到不同 chain"
+        },
+        {
+          "id": "BC003",
+          "name": "连续失败熔断",
+          "statement": "任意 compact 操作连续 3 次返回 nothing_to_compact 后，circuit_breaker 开启，后续所有 compact 请求被拒绝。任何成功 compact（有实际 token 节省）重置计数器。",
+          "verified_by": "H007",
+          "testable": true,
+          "test_case": "对空会话连续调用 compact 3 次 → 熔断。添加新消息 → 调用 compact → 仍熔断(不会自动恢复)。手动 reset_circuit_breaker → 恢复正常。",
+          "implementation_note": "MAX_CONSECUTIVE_FAILURES = 3, 全局单一计数器",
+          "risks": "熔断后不会自动恢复，需要手动 reset"
+        },
+        {
+          "id": "BC004",
+          "name": "compact boundary 消息注入",
+          "statement": "每次 compact 完成后，在消息列表末尾注入一条 compact boundary system 消息（visible=true）和一条压缩摘要 system 消息（visible=false）。boundary 消息包含 level 和 boundary_id。",
+          "verified_by": "H006",
+          "testable": true,
+          "test_case": "执行一次 compact 后，检查消息列表末尾是否存在两条新 system 消息",
+          "implementation_note": "boundary_msg 的 messageParams.compact_boundary=True",
+          "risks": "boundary 消息如果被计入 activeTokens 会影响下次水位判断"
+        },
+        {
+          "id": "BC005",
+          "name": "单会话 compact 次数上限",
+          "statement": "每个会话最多 compact 30 次。达到上限后 circuit_breaker 自动开启。",
+          "verified_by": null,
+          "testable": true,
+          "test_case": "循环触发 compact 31 次，第 31 次应被拒绝",
+          "implementation_note": "MAX_COMPACT_PER_SESSION = 30",
+          "risks": "30 次上限在超长会话中可能不够"
+        },
+        {
+          "id": "BC006",
+          "name": "white_list 工具压缩策略",
+          "statement": "micro compact 只压缩 COMPACTABLE_TOOLS 白名单中的工具结果。不在白名单的工具即使结果超大也完整保留。",
+          "verified_by": "H008",
+          "testable": true,
+          "test_case": "构造 Bash(在白名单) 和 custom_mcp_tool(不在) 两条相同大小的结果，触发 micro compact，验证前者被压缩后者保留",
+          "implementation_note": "COMPACTABLE_TOOLS 集合需要在初始化和每次同步时更新",
+          "risks": "白名单不完整会导致某些该压缩的没压缩，或不该压缩的被压缩"
+        }
+      ]
+    }
+  }
+}

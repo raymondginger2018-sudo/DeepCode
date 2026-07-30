@@ -1,0 +1,139 @@
+[
+  {
+    "id": "H001",
+    "domain": "compact_engine",
+    "question": "compact 触发阈值是多少？",
+    "hypothesis": "activeTokens / effectiveWindow >= 0.70 触发 micro compact",
+    "alternatives": [
+      "阈值是 0.75 而不是 0.70",
+      "阈值基于 contextWindow 而非 effectiveWindow",
+      "不同级别有不同阈值起点"
+    ],
+    "status": "pending",
+    "confidence": "medium",
+    "experiment_designed": "构造 3 条边界数据: 1) activeTokens = effectiveWindow * 0.699 → 预期不触发 2) activeTokens = effectiveWindow * 0.700 → 预期触发 micro 3) activeTokens = effectiveWindow * 0.701 → 预期触发 micro 注入探针到 Claude Code compactSession 入口，记录调用时机和参数",
+    "experiment_result": null,
+    "evidence": null,
+    "created_at": "2026-07-29T00:00:00Z",
+    "updated_at": "2026-07-29T00:00:00Z"
+  },
+  {
+    "id": "H002",
+    "domain": "compact_engine",
+    "question": "compact 后 session.activeTokens 是否重置？如何重置？",
+    "hypothesis": "重置为 compact 后活跃消息（未标记 compacted:true）的 token 数之和",
+    "alternatives": [
+      "完全重置为 0",
+      "重置为 compact 摘要消息的 token 数",
+      "不重置，继续累加"
+    ],
+    "status": "pending",
+    "confidence": "low",
+    "experiment_designed": "1. 让 Claude Code 触发一次 compact (造到 >70% 水位) 2. compact 完成后立即再发一条消息 3. 观察 session.activeTokens 的值 4. 对比 compact 前后 activeTokens 的变化量",
+    "experiment_result": null,
+    "evidence": null,
+    "created_at": "2026-07-29T00:00:00Z",
+    "updated_at": "2026-07-29T00:00:00Z"
+  },
+  {
+    "id": "H003",
+    "domain": "compact_engine",
+    "question": "tool_call + tool_result 配对是否作为原子单元永不被拆散？",
+    "hypothesis": "是的，tool_call 和紧随的 tool_result 作为不可分割的 chain 处理",
+    "alternatives": [
+      "只有同轮次的才保护，跨轮次不保护",
+      "只保护，但如果 chain 太长会被强制截断"
+    ],
+    "status": "confirmed",
+    "confidence": "high",
+    "experiment_designed": "构造一个场景: assistant 发出 tool_call → 紧随一条超大 tool_result → 此时恰好触发 compact 阈值。观察: tool_result 是否被压缩/截断？",
+    "experiment_result": "Claude Code session.ts 源码中 tool_use + tool_result 被合并为一个 'message chain'，compact 时整条 chain 一起处理（要么都保留要么都压缩）。",
+    "evidence": "源码审计 + 行为观测双重确认",
+    "created_at": "2026-07-29T00:00:00Z",
+    "updated_at": "2026-07-29T00:00:00Z"
+  },
+  {
+    "id": "H004",
+    "domain": "compact_engine",
+    "question": "LLM 摘要调用消耗的 token 是否计入上下文预算？",
+    "hypothesis": "不计入 — 摘要调用是独立的 API 请求，不占用会话上下文窗口",
+    "alternatives": [
+      "摘要 prompt + response 都计入上下文预算",
+      "仅 response 计入"
+    ],
+    "status": "pending",
+    "confidence": "medium",
+    "experiment_designed": "1. 触发一次 compact (LLM 摘要) 2. 记录 compact 前后的 activeTokens 3. 计算差值 vs 预期节省量 4. 如果节省量 ≈ 摘要质量中 token 数 - LLM 调用 token 数，则 LLM 调用被计入",
+    "experiment_result": null,
+    "evidence": null,
+    "created_at": "2026-07-29T00:00:00Z",
+    "updated_at": "2026-07-29T00:00:00Z"
+  },
+  {
+    "id": "H005",
+    "domain": "compact_engine",
+    "question": "水位计算时是否扣除了模型输出预留 (MODEL_OUTPUT_RESERVE)？",
+    "hypothesis": "是的，effectiveWindow = contextWindow - modelOutputReserve (8192 tokens)",
+    "alternatives": [
+      "不扣除，直接用 contextWindow",
+      "扣除量是动态的而非固定 8192"
+    ],
+    "status": "pending",
+    "confidence": "medium",
+    "experiment_designed": "构造 contextWindow=32000 的会话。注入 activeTokens=22400 (恰好 32000*0.70)。如果触发 compact → 用的是 effectiveWindow (32000-8192=23808, 22400/23808=94%>70%)。如果不触发 → 用的是 contextWindow (22400/32000=70%, 恰好等于阈值, 看边界行为)。",
+    "experiment_result": null,
+    "evidence": null,
+    "created_at": "2026-07-29T00:00:00Z",
+    "updated_at": "2026-07-29T00:00:00Z"
+  },
+  {
+    "id": "H006",
+    "domain": "compact_engine",
+    "question": "compact boundary 消息本身是否占用 activeTokens？",
+    "hypothesis": "不占用 — boundary 消息标记为 system/compacted=false 但内容极短(约50 tokens)",
+    "alternatives": [
+      "占用，和其他 system 消息一样计数"
+    ],
+    "status": "pending",
+    "confidence": "low",
+    "experiment_designed": "compact 后立即读取 activeTokens，手动计算所有活跃消息的 token 和。差值即为 boundary 消息的 token 数（如果被计入的话）。",
+    "experiment_result": null,
+    "evidence": null,
+    "created_at": "2026-07-29T00:00:00Z",
+    "updated_at": "2026-07-29T00:00:00Z"
+  },
+  {
+    "id": "H007",
+    "domain": "compact_engine",
+    "question": "连续 3 次 compact 无效果后熔断 — 这个计数是全局还是 per-level？",
+    "hypothesis": "全局计数 — 任意级别 compact 连续 3 次 'nothing_to_compact' 触发熔断",
+    "alternatives": [
+      "per-level: 每个级别独立计数",
+      "只有同级别连续失败才计数"
+    ],
+    "status": "confirmed",
+    "confidence": "high",
+    "experiment_designed": "源码审计: MAX_CONSECUTIVE_FAILURES = 3, 每次 compact 返回 'nothing_to_compact' 时 +1, 任何成功的 compact (有 actual saved tokens) 重置为 0。",
+    "experiment_result": "源码直接显示: _consecutive_failures 是引擎级别的单一计数器",
+    "evidence": "源码审计",
+    "created_at": "2026-07-29T00:00:00Z",
+    "updated_at": "2026-07-29T00:00:00Z"
+  },
+  {
+    "id": "H008",
+    "domain": "compact_engine",
+    "question": "micro compact 的白名单 COMPACTABLE_TOOLS 在 Claude Code 中是否相同？",
+    "hypothesis": "Claude Code 的白名单可能更宽或更窄，需要差分验证",
+    "alternatives": [
+      "Claude Code 没有白名单，所有工具结果都可压缩",
+      "白名单是基于工具输出类型而非工具名称"
+    ],
+    "status": "pending",
+    "confidence": "low",
+    "experiment_designed": "构造两个相同的大工具结果: 一个在白名单内(Bash), 一个不在(自定义 MCP 工具)。触发 micro compact。对比两个结果是否被压缩。",
+    "experiment_result": null,
+    "evidence": null,
+    "created_at": "2026-07-29T00:00:00Z",
+    "updated_at": "2026-07-29T00:00:00Z"
+  }
+]
