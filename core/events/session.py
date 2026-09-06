@@ -436,6 +436,14 @@ class AgentSession:
         # model catalog is what makes "long sessions don't crash" (P2 exit
         # criterion) true for every AgentSession frontend — exec, TUI, web.
         self._context_window_tokens = context_window_tokens or context_window_for(model)
+        # Perf/compact override: tighten or widen the compaction ladder from the
+        # environment (DEEPCODE_CONTEXT_WINDOW) without editing model config —
+        # a smaller budget compacts earlier → smaller prompts, less $, faster TTFT.
+        import os as _os
+
+        _cw = _os.environ.get("DEEPCODE_CONTEXT_WINDOW", "").strip()
+        if _cw.isdigit():
+            self._context_window_tokens = int(_cw)
         # The execution root is model-visible Turn context, not just an
         # implementation detail of file and shell tools. This keeps Skill
         # resource paths from being mistaken for the task workspace.
@@ -604,6 +612,31 @@ class AgentSession:
     def _record_usage(self, usage: dict[str, int]) -> None:
         for key, value in usage.items():
             self._last_usage[key] = self._last_usage.get(key, 0) + value
+        # Perf/cost visibility (P0-2): one line per model response when
+        # DEEPCODE_PERF_LOG=1. DeepSeek reports cache hits as
+        # prompt_cache_hit_tokens / prompt_cache_miss_tokens — a rising hit
+        # ratio is what tells us prompt caching is actually working.
+        import os as _os
+
+        if _os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+            from loguru import logger as _lg
+
+            _hit = (
+                usage.get("prompt_cache_hit_tokens")
+                or usage.get("cache_read_input_tokens")
+                or usage.get("cached_tokens")
+            )
+            _miss = (
+                usage.get("prompt_cache_miss_tokens")
+                or usage.get("cache_creation_input_tokens")
+            )
+            _lg.info(
+                "perf prompt={} completion={} cache_hit={} cache_miss={}",
+                usage.get("prompt_tokens"),
+                usage.get("completion_tokens"),
+                _hit,
+                _miss,
+            )
 
     def load_history(self, messages: list[dict[str, Any]]) -> None:
         """Replace the conversation history (session resume).
@@ -1019,6 +1052,15 @@ class AgentSession:
                 value = self._tool_filter(names)
                 if value is not None:
                     names = tuple(str(name) for name in value)
+            # Perf P0-3: DEEPCODE_TOOL_NAMES restricts the loop to an explicit
+            # comma-separated tool subset — a smaller tool schema sent per call
+            # cuts prompt tokens on every iteration (and stays cache-friendly).
+            import os as _os
+
+            _subset = _os.environ.get("DEEPCODE_TOOL_NAMES", "").strip()
+            if _subset:
+                wanted = {s.strip() for s in _subset.split(",") if s.strip()}
+                names = tuple(n for n in names if n in wanted)
             return names
 
         # P1-4: default low temperature for the tool loop (reproducible
