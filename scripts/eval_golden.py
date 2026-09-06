@@ -46,6 +46,7 @@ DEFAULT_TASKS = [
 
 def _run_command(task: dict, work_dir: Path, timeout_s: int) -> dict:
     cmd = [sys.executable, "-m", "cli.loop_cli", task["prompt"], "--workspace", str(work_dir)]
+    cmd += ["--trust"]  # ephemeral golden workspaces are trusted for the run
     if task.get("token_budget"):
         cmd += ["--token-budget", str(task["token_budget"])]
     if task.get("test_cmd"):
