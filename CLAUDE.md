@@ -3,20 +3,20 @@
 ## 量化交易命令速查
 - **完整参考**: `.deepcode/skills/deepcode-vault/data/vault/notes/量化交易系统命令完整参考.md`
 - **DOCX 手册**: `量化交易系统_命令参考手册_v4_20260721_182818.docx`
-- **入口**: `python quant_trader.py <命令>` (在 `F:/DEEPCODE/`)
+- **入口**: `python quant_trader.py <命令>` (在 `C:/deepcode/`)
 - **每日更新**: `python quant_trader.py daily-update` 或 `python quant_trader.py daily`
 - **核心命令**: scan | analyze | oversold | first_bearish | mainforce | pit_lift | chanlun | yixian | macro | hot_sector | heatmap | backtest | morning_scan | health
 
 ## Deep Code 项目根目录
 
-- **项目根**: `F:/DEEPCODE`
-- **Deep Code CLI 源码**: `F:/DEEPCODE/deepcode-cli-source/`
-- **Deep Code 工作目录**: `F:/DEEPCODE/core/`
-- **settings.json**: `F:/DEEPCODE/settings.json`（包含所有 MCP 服务、环境变量、技能开关）
-- **MCP 规范配置**: `F:/DEEPCODE/mcp_servers_canonical.json`（唯一真相源）
+- **项目根**: `C:/deepcode`
+- **Deep Code CLI 源码**: `C:/deepcode/deepcode-cli-source/`
+- **Deep Code 工作目录**: `C:/deepcode/core/`
+- **settings.json**: `C:/deepcode/settings.json`（包含所有 MCP 服务、环境变量、技能开关）
+- **MCP 规范配置**: `C:/deepcode/mcp_servers_canonical.json`（唯一真相源）
   - 修改 MCP 服务请编辑此文件，然后运行 `python scripts/sync_mcp_config.py`
   - 自动同步到 `settings.json` + `.mcp.json`
-- **命令插件**: `F:/DEEPCODE/core/commands/`（quant_trader.py 的插件系统）
+- **命令插件**: `C:/deepcode/core/commands/`（quant_trader.py 的插件系统）
   - 在 commands/ 下创建 `xxx.py` 定义 `run(args)` 即可注册新命令
   - 自动发现，无需注册，114 个原生命令通过 elif 回退继续可用
 

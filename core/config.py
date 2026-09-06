@@ -38,6 +38,8 @@ from typing import Any, Literal
 from loguru import logger
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
+
+from core.keyring import keyring_get  # P0-3: env → .env → OS keyring fallback
 from pydantic_settings import BaseSettings
 
 from core.agent_runtime.tools.mcp import MCPServerConfig
@@ -689,10 +691,17 @@ def _resolve_env_refs(value: Any, *, path: str = "") -> Any:
             name = match.group(1)
             env_value = os.environ.get(name)
             if env_value is None:
-                where = f" at {path}" if path else ""
-                raise ValueError(
-                    f"Environment variable '{name}' referenced in deepcode_config.json{where} is not set"
-                )
+                # Last-resort fallback to the OS credential store / portable
+                # keyring file (core.keyring, P0-3 Codex lesson). keyring_get is
+                # fail-soft and can be disabled with DEEPCODE_KEYRING=0; when it
+                # returns None we preserve the original "not set" error below so
+                # existing configs behave exactly as before.
+                env_value = keyring_get(name)
+                if env_value is None:
+                    where = f" at {path}" if path else ""
+                    raise ValueError(
+                        f"Environment variable '{name}' referenced in deepcode_config.json{where} is not set"
+                    )
             return env_value
 
         return _ENV_REF_PATTERN.sub(_replace, value)
