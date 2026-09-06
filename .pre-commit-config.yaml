@@ -28,3 +28,19 @@ repos:
     rev: v1.7.12
     hooks:
       - id: actionlint
+
+  # Local DEEPCODE guards (root hygiene, 2026-09-06).
+  - repo: local
+    hooks:
+      - id: scan-secrets
+        name: scan-secrets
+        entry: python scripts/scan_secrets.py --staged
+        language: system
+        pass_filenames: false
+        stages: [pre-commit, pre-push]
+      - id: check-file-sizes
+        name: check-file-sizes
+        entry: python scripts/check_file_sizes.py
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]

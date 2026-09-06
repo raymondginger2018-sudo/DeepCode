@@ -136,3 +136,115 @@ credentials.json
 /_archive/
 /BACKUP/
 /%TEMP%/
+
+# =====================================================================
+# Root hygiene for the local DEEPCODE workspace (added 2026-09-06).
+# Generated configs / DBs -- single source of truth is
+# mcp_servers_canonical.json. Regenerate settings.json + .mcp.json with
+# `python scripts/sync_mcp_config.py` (reads env / .env). Keep secrets
+# out of version control.
+# ---------------------------------------------------------------------
+/settings.json
+/.mcp.json
+/database.db
+/ruvector.db
+/deepcode_types.db
+
+# Root-level scratch: one-off scripts, media, archives, reports
+/_*.py
+/_*.bat
+/_*.txt
+/_*.log
+/*.zip
+/*.tar.gz
+/*.exe
+/*.msi
+/*.doc
+/*.docx
+/*.pdf
+/*.png
+/*.jpg
+/*.jpeg
+/~$*
+
+# Accidental git-flag directories + duplicated Harmony/DevEco SDK trees
+/--oneline/
+/--short/
+/-C/
+/4LAOWU/
+/10/
+/11/
+/12/
+/13/
+/14/
+/15/
+/18/
+/20/
+/23/
+
+# Personal experiment / research workspaces (not part of the product)
+/quant_trading/
+/CAD/
+/bounty/
+/targets/
+/knowledge-vault/
+/Huawei/
+/MeiHuaYiShu/
+/name_fortune/
+/game_project/
+/game_theory_arsenal/
+/open-design/
+/cn-financial-mcp/
+/dzh365/
+/SMODELS/
+/quant_mobile/
+/ui/
+/webapp/
+/xiaomi_policy_sections/
+/licenses/
+/nanobot/
+/ollama-fork/
+/ollama-main/
+/llama.cpp/
+/llama.cpp-vulkan/
+/llama-swap/
+/go-toolchain/
+/mingw-toolchain/
+/w64devkit/
+/envharness/
+/envharness-main/
+/deepseek-harness/
+/mcp_servers/
+/mcp-servers/
+/auto_fixes/
+/commands/
+/worklogs/
+/CLAUDE CODE/
+/LAOWU SHARE/
+/_gitleaks_tmp/
+/deepcode_docker/
+/deepcode-engine-mcp/
+/DeepCode/
+/dsh-runtime/
+/dsh-pr-worktree/
+/dsh-deepcode-plugins/
+
+# Personal AI-assistant state/config dirs
+/.agents/
+/.claude/
+/.claude-flow/
+/.deepcode/
+/.deepcode-subagent/
+/.deepcode-vdp-run/
+/.dsh/
+/.playwright-mcp/
+/.pr-defer-worktree/
+/.skill-demo/
+/.swarm/
+/.tmp/
+/.workers/
+
+# One-off root scratch files
+/limit
+/x.txt
+/updater_test.txt
