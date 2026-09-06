@@ -631,11 +631,12 @@ class AgentSession:
                 or usage.get("cache_creation_input_tokens")
             )
             _lg.info(
-                "perf prompt={} completion={} cache_hit={} cache_miss={}",
+                "perf prompt={} completion={} cache_hit={} cache_miss={} latency_s={}",
                 usage.get("prompt_tokens"),
                 usage.get("completion_tokens"),
                 _hit,
                 _miss,
+                usage.get("latency_s"),
             )
 
     def load_history(self, messages: list[dict[str, Any]]) -> None:

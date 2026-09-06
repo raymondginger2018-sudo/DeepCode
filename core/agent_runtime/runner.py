@@ -457,6 +457,11 @@ class AgentRunner:
 
     async def run(self, spec: AgentRunSpec) -> AgentRunResult:
         hook = spec.hook or AgentHook()
+        _run_start = __import__("time").perf_counter()
+        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+            from loguru import logger as _lg
+
+            _lg.info("perf-phase run-entry")
         messages = list(spec.initial_messages)
         final_content: str | None = None
         tools_used: list[str] = []
@@ -593,10 +598,54 @@ class AgentRunner:
             )
             await hook.before_iteration(context)
             await hook.before_model_request(context)
+            if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+                from loguru import logger as _lg2
+
+                _lg2.info(
+                    "perf-phase pre-model elapsed_s={}",
+                    round(__import__("time").perf_counter() - _run_start, 2),
+                )
+            _req_t0 = __import__("time").perf_counter()
             response = await self._request_model(
                 spec, messages_for_model, hook, context
             )
             raw_usage = await record_response(response, context)
+            raw_usage = dict(raw_usage)
+            raw_usage["latency_s"] = round(
+                __import__("time").perf_counter() - _req_t0, 2
+            )
+            context.usage = raw_usage
+            # Perf/prefix breakdown (P0-2/P2-7): what makes up each prompt —
+            # tool schemas vs system/env block vs conversation. Only when
+            # DEEPCODE_PERF_LOG=1 (measure, then tune).
+            if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+                from loguru import logger as _lg
+
+                _json = __import__("json")
+                _tools = spec.tool_definitions()
+                _sys_chars = sum(
+                    len(str(m.get("content", "")))
+                    for m in messages_for_model
+                    if isinstance(m, dict) and m.get("role") == "system"
+                )
+                _all_chars = sum(
+                    len(str(m.get("content", "")))
+                    for m in messages_for_model
+                    if isinstance(m, dict)
+                )
+                _tool_chars = sum(
+                    len(_json.dumps(t, ensure_ascii=False, default=str)) for t in _tools
+                )
+                _lg.info(
+                    "perf-breakdown n_tools={} tool_est={} sys_est={} msgs_est={} prompt_tok={} cache_hit={} latency_s={}",
+                    len(_tools),
+                    _tool_chars // 4,
+                    _sys_chars // 4,
+                    _all_chars // 4,
+                    raw_usage.get("prompt_tokens"),
+                    raw_usage.get("cached_tokens"),
+                    raw_usage.get("latency_s"),
+                )
 
             if response.should_execute_tools:
                 if hook.wants_streaming():
