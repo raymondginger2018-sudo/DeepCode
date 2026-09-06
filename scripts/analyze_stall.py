@@ -44,6 +44,12 @@ PERF_BREAKDOWN_RE = re.compile(
     r"perf-breakdown n_tools=(\d+) tool_est=(\d+) sys_est=(\d+) msgs_est=(\d+) "
     r"prompt_tok=(\d+|None) cache_hit=(\d+|None) latency_s=([\d.]+)"
 )
+PERF_HOOK_RE = re.compile(
+    r"perf-hook event=(\S+) order=(\d+) command=(.*?) duration_ms=(\d+)"
+)
+PERF_HOOK_EVENT_RE = re.compile(
+    r"perf-hook-event event=(\S+) handlers=(\d+) total_s=([\d.]+)"
+)
 
 
 def _parse_ts(value: str) -> datetime:
@@ -114,10 +120,24 @@ def analyze_llm(path: Path, top: int = 15) -> None:
 def grep_perf(paths: list[Path]) -> None:
     found_phase = []
     found_breakdown = []
+    found_hooks = []
+    found_hook_events = []
     for path in paths:
         if not path.is_file():
             continue
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = PERF_HOOK_RE.search(line)
+            if m:
+                found_hooks.append(
+                    (int(m.group(4)), m.group(1), m.group(3), path.name)
+                )
+                continue
+            m = PERF_HOOK_EVENT_RE.search(line)
+            if m:
+                found_hook_events.append(
+                    (float(m.group(3)), m.group(1), int(m.group(2)), path.name)
+                )
+                continue
             m = PERF_PHASE_RE.search(line)
             if m:
                 found_phase.append((float(m.group(1)), path, line.strip()[:200]))
@@ -133,6 +153,14 @@ def grep_perf(paths: list[Path]) -> None:
     print(f"perf-breakdown latency lines found: {len(found_breakdown)}")
     for latency, path, line in found_breakdown[:10]:
         print(f"  latency  {latency:>7.2f} s  {path.name}: {line}")
+    found_hooks.sort(reverse=True)
+    print(f"perf-hook command lines found: {len(found_hooks)}")
+    for dur_ms, event, command, name in found_hooks[:10]:
+        print(f"  hook {dur_ms:>7} ms  event={event}  {name}: {command}")
+    found_hook_events.sort(reverse=True)
+    print(f"perf-hook-event totals found: {len(found_hook_events)}")
+    for total_s, event, count, name in found_hook_events[:10]:
+        print(f"  event {total_s:>7.2f} s  handlers={count}  {name}: {event}")
     if not found_phase and not found_breakdown:
         print(
             "  none persisted. Re-run the slow session with DEEPCODE_PERF_LOG=1 "

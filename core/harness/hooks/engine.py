@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -319,11 +321,38 @@ class HooksEngine:
 
         async def _run_one(handler: Handler) -> None:
             result = await run_command(handler, payload_json, self._cwd)
+            if (
+                os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower()
+                in {"1", "true", "yes", "on"}
+            ):
+                from loguru import logger as _perf_logger
+
+                _perf_logger.info(
+                    "perf-hook event={} order={} command={} duration_ms={}",
+                    event_name,
+                    handler.display_order,
+                    handler.command,
+                    result.duration_ms,
+                )
             completions.append(
                 (handler.display_order, parse_handler_output(event_name, result))
             )
 
+        _perf_enabled = (
+            os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower()
+            in {"1", "true", "yes", "on"}
+        )
+        _t0 = time.monotonic() if _perf_enabled else 0.0
         await asyncio.gather(*(_run_one(h) for h in selected))
+        if _perf_enabled:
+            from loguru import logger as _perf_logger
+
+            _perf_logger.info(
+                "perf-hook-event event={} handlers={} total_s={}",
+                event_name,
+                len(selected),
+                round(time.monotonic() - _t0, 3),
+            )
         return completions
 
     async def _dispatch(
