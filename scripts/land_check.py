@@ -27,7 +27,14 @@ DEFAULT_SMOKE_TESTS = [
     "tests/test_platform_compat.py",
     "tests/test_private_storage.py",
 ]
-RUF_TARGETS = ["core", "cli", "app_server", "scripts/scan_secrets.py", "scripts/check_file_sizes.py", "scripts/land_check.py"]
+ALWAYS_LINTED = [
+    "scripts/scan_secrets.py",
+    "scripts/check_file_sizes.py",
+    "scripts/land_check.py",
+    "scripts/sync_mcp_config.py",
+    "scripts/skill_audit.py",
+    "scripts/eval_golden.py",
+]
 
 
 def _run(cmd: list[str], label: str, cwd: Path = ROOT) -> tuple[bool, str]:
@@ -53,6 +60,31 @@ def _run(cmd: list[str], label: str, cwd: Path = ROOT) -> tuple[bool, str]:
     print(f"    [FAIL] rc={proc.returncode}")
     print("    " + tail.replace("\n", "\n    "))
     return False, out
+
+
+def _changed_python_files() -> list[str]:
+    """Python files this change will actually commit.
+
+    = staged files + unstaged tracked modifications + the always-linted
+    helper scripts.  Linting whole directories would also scan the many
+    untracked personal helper scripts under core/mcp_servers and scripts/,
+    which are not part of the product and never enter CI.
+    """
+    git = ["git", "-C", str(ROOT), "-c", f"safe.directory={ROOT}"]
+    paths: set[str] = set()
+    for extra in (["diff", "--name-only", "HEAD"], ["diff", "--cached", "--name-only"]):
+        proc = subprocess.run(
+            [*git, *extra],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if proc.returncode == 0:
+            paths.update(p for p in proc.stdout.splitlines() if p.endswith(".py"))
+    paths.update(ALWAYS_LINTED)
+    return sorted(paths)
 
 
 def main() -> int:
@@ -88,9 +120,15 @@ def main() -> int:
         ruff_available = probe.returncode == 0
     if ruff_available:
         ruff_base = ["ruff", "check"] if ruff_bin else [sys.executable, "-m", "ruff", "check"]
-        ruff_cmd = [*ruff_base, "--select", "E4,E7,E9,F", "--ignore", "E402"]
-        ok, _ = _run([*ruff_cmd, *RUF_TARGETS], "Gate 3/4  ruff lint")
-        results.append(("ruff", ok))
+        ruff_cmd = [*ruff_base, "--no-cache", "--select", "E4,E7,E9,F", "--ignore", "E402"]
+        ruff_targets = _changed_python_files()
+        if not ruff_targets:
+            print("\n==> Gate 3/4  ruff lint")
+            print("    [PASS] no changed Python files to lint")
+            results.append(("ruff", True))
+        else:
+            ok, _ = _run([*ruff_cmd, *ruff_targets], "Gate 3/4  ruff lint")
+            results.append(("ruff", ok))
     else:
         print("\n==> Gate 3/4  ruff lint")
         print("    [SKIP] ruff not installed (pip install ruff to enable)")
