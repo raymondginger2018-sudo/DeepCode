@@ -122,31 +122,66 @@ Skills, permissions, Goals, and Automations. See the
 - [📰 News](#news)
 - [🧠 What Deep means in DeepCode](#what-deep-means-in-deepcode)
 - [🚀 Core capabilities](#core-capabilities)
-  - [Agent Harness](#agent-harness)
-  - [Loop Engineering](#loop-engineering)
-  - [Context Engineering](#context-engineering)
+  - [Work directly in your repository](#work-directly-in-your-repository)
+  - [Goal-driven Loop Engineering](#goal-driven-loop-engineering)
   - [Evidence-driven completion](#evidence-driven-completion)
-  - [Durable local work](#durable-local-work)
-  - [Models and Skills under your control](#models-and-skills-under-your-control)
-  - [Parallel and repeatable work](#parallel-and-repeatable-work)
+  - [Durable Sessions and project context](#durable-sessions-and-project-context)
+  - [Your models, your reasoning settings](#your-models-your-reasoning-settings)
+  - [Reusable Skills](#reusable-skills)
+  - [Permissions you can understand](#permissions-you-can-understand)
+  - [Parallel agents without file collisions](#parallel-agents-without-file-collisions)
+  - [Automate repeatable engineering work](#automate-repeatable-engineering-work)
+  - [Paper2Code](#paper2code)
 - [⚡ Quick start](#quick-start)
 - [🧭 Using DeepCode](#using-deepcode)
 - [⚙️ Headless and automation](docs/HEADLESS_AND_AUTOMATION.md)
-- [🔬 Paper2Code](#paper2code)
+- [🔬 Paper2Code](#paper2code-1)
   - [The original architecture](#the-original-architecture)
   - [Research results](#research-results)
-- [🎬 Live demonstrations](#live-demonstrations)
+- [🎬 Live demonstrations](#-live-demonstrations)
 - [🛠️ Development](#development)
-- [⭐ Star History](#star-history)
-- [🙏 Appreciation](#contributors)
-- [📖 Citation](#citation)
-- [📄 License](#license)
+- [⭐ Star History](#-star-history)
+- [🙏 Appreciation](#-appreciation)
+- [📖 Citation](#-citation)
+- [📄 License](#-license)
 
 <p align="center">
   <img src="assets/readme/deepcode-overview.png" alt="A verified task completed with DeepCode" width="1080" />
 </p>
 
 ## News
+
+**2026-09-06 · DeepCode v2.2.0: Session context-window caps, compaction that leaves a memory, and a fully localized Desktop**
+
+- **Cap a Session's context window.** `/context 64k` in the TUI or the
+  preset next to the Desktop model picker narrows the model's published
+  window for future Turns; the cap is frozen into each accepted Turn and
+  feeds the compaction gate directly. `/context auto` follows the model
+  again. (#203)
+- **Compaction leaves a note in memory, and memory notes cannot escape their
+  boundary.** A compaction summary is deposited into the workspace memory on
+  a background thread, and injected memory content is wrapped in an
+  `<untrusted-data>` boundary whose closing tags are escaped, so a poisoned
+  note cannot forge instructions. (#204)
+- **Appearance settings speak Simplified Chinese too**, completing the
+  Desktop shell's zh-CN coverage. (#202)
+
+**2026-09-03 · Desktop catalog race, an honest command screen, GLM-5.2, and two dependency bumps**
+
+- **Switching projects no longer strands the MCP catalog.** A probe or
+  mutation started in one project can no longer invalidate the load of the
+  project you switched to, so the catalog stops sticking in a loading state.
+  (#201)
+- **The legacy `execute_bash` screen matches on argv, not substrings.**
+  `rm -r -f`, `--recursive --force`, `chmod 0777` and a destructive stage
+  inside a pipeline are caught; `touch rm-rf-notes.txt` is not. It stays a
+  cheap first pass in front of the sandbox, which remains the boundary.
+  (#195)
+- **GLM-5.2 is in the model catalog** — 1M context, 128K output,
+  `reasoning_effort` `high` / `max`. (from #198)
+- **Security bumps:** `browserslist` past GHSA-c83g-rgw3-j3cx in the Desktop
+  toolchain, and the App Server sidecar's `pypdf` to 6.16.1
+  (CVE-2026-84309/84310/84311).
 
 **2026-08-28 · Community fixes: plugin credential warnings and a wider zh-CN Desktop**
 
@@ -876,6 +911,7 @@ and CLI without export or conversion.
 | Attach a file | Use the composer attachment | `@path/to/file` |
 | Change the next Turn's model | Composer model picker | `/model` |
 | Adjust Thinking effort | Composer effort picker | `/effort` |
+| Cap the Session context window | Model picker context control | `/context` |
 | Choose tool access | Composer access picker | `/permissions` |
 | Load Skills for the next Turn | Composer Skills control | `/skill <name>` |
 | Create a reusable Skill | **Skills → Create Skill** | `$skill-creator` |
@@ -898,6 +934,9 @@ permanent deletion removes the Session records but never repository files.
 Desktop provides connection setup and verification under **Settings → AI
 providers**. In the CLI, `/model` changes the connection and model for future
 Turns, while `/effort` selects a Thinking level supported by that model.
+Use the model picker's context control, or `/context 64k` in the TUI, to make
+future Turns compact history sooner; `/context auto` restores the model's
+published window.
 
 Model changes never rewrite earlier history or alter an active Turn. Thinking
 effort controls the request sent to the provider; transcript detail controls

@@ -512,13 +512,17 @@ class AgentSession:
     def _make_compaction_summary_sink(self):
         """P1-5: build the compaction → memory deposit callable (never raises).
 
-        The sink runs the memory write on a daemon thread (non-blocking, like
-        memory distillation) so compaction never stalls the turn. Fires the
-        P1-3 canonical ``memory.compaction.deposited`` event on success.
+        The sink runs the memory write on a daemon thread (non-blocking) so
+        compaction never stalls the turn. Without a workspace there is no
+        memory directory to write to, so the sink is a no-op. Fires the P1-3
+        canonical ``memory.compaction.deposited`` event on success.
         """
 
         def _deposit(summary: str, anchor: dict[str, Any] | None = None) -> None:
             import threading
+
+            if self._workspace is None:
+                return
 
             def _work() -> None:
                 try:
