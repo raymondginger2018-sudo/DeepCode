@@ -51,15 +51,32 @@ def _load_env_key(name: str) -> str:
     与 router_mcp_gateway._load_api_key 同一套约定：MCP 服务器进程由 Harness
     spawn，只注入 DEEPSEEK_API_KEY；其余 Provider Key 由本函数自 .env 补齐。
     .env 可能是 GBK/ANSI 编码（Windows 中文环境），需编码回退。
+    
+    安全改进：
+    1. 限制向上遍历的目录层数（从6层减少到3层）
+    2. 只允许加载特定的环境变量（白名单）
     """
     key = os.environ.get(name, "").strip()
     if key:
         return key
+    
+    # 安全的环境变量白名单 - 只允许加载这些变量
+    ALLOWED_ENV_VARS = {
+        "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "TUSHARE_TOKEN",
+        "GITHUB_PERSONAL_ACCESS_TOKEN", "NVIDIA_API_KEY", "ZHIPU_API_KEY",
+        "SILICONFLOW_API_KEY", "SCNET_TP_API_KEY", "AGNES_API_KEY"
+    }
+    
+    # 只允许加载白名单中的环境变量
+    if name not in ALLOWED_ENV_VARS:
+        return ""
+    
     # 向上逐级找 .env：core 部署在 C:/DEEPCODE/core/mcp_servers（3 级上），
     # .dsh 部署在 C:/DEEPCODE/.dsh/mcp-servers/router（4 级上），都收敛到 C:/DEEPCODE/.env
     candidates = []
     p = Path(__file__).resolve().parent
-    for _ in range(6):
+    # 限制最多向上遍历3层目录（而不是6层）
+    for _ in range(3):
         p = p.parent
         candidates.append(p / ".env")
     seen = set()
