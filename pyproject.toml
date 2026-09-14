@@ -5,6 +5,13 @@ build-backend = "setuptools.build_meta"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+# A stalled test must dump every thread's stack and stop the run instead of
+# hanging forever: on 2026-09-13 a TUI test blocked inside CreateProcess (ACL
+# hardening, see core/private_storage.py) and the suite sat there all night with
+# no output. 300s is far above any healthy test. Keep in sync with pytest.ini,
+# which wins while it exists (it is gitignored on this machine).
+faulthandler_timeout = 300
+faulthandler_exit_on_timeout = true
 
 [tool.ruff]
 target-version = "py312"

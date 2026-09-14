@@ -30,6 +30,7 @@ from cli.tui import animation, theme
 from cli.tui import text as text_fitting
 from cli.tui.input import InputInterrupted, InputReader, expand_file_refs
 from cli.tui.renderer import EventRenderer
+from cli.tui.text import short_path
 from core import agent_setup
 from core.events import (
     AgentMessage,
@@ -100,6 +101,20 @@ def _patch_provider(monkeypatch, provider):
         "get_runtime",
         lambda: type("R", (), {"config": type("C", (), {"security": None})()})(),
     )
+
+
+def _run_async(coro: Any) -> Any:
+    """Drive one coroutine inside a synchronous test.
+
+    These tests used to be ``async def`` + ``@pytest.mark.asyncio``, but no
+    async plugin is installed (``pytest-asyncio`` is neither declared nor a
+    dependency) and the marker is not registered, so pytest only ever reported
+    them as "async def functions are not natively supported" — the behaviour
+    they describe was never actually exercised. The rest of this file already
+    drives coroutines with ``asyncio.run``; do the same here.
+    """
+
+    return asyncio.run(coro)
 
 
 def _run_tui(
@@ -556,10 +571,9 @@ def test_status_line_reports_the_newest_tool_and_counts_the_rest():
     assert "+1 running" in status
 
 
-@pytest.mark.asyncio
-async def test_the_prompt_repaints_only_while_something_is_moving(
+def test_the_prompt_repaints_only_while_something_is_moving(
     monkeypatch, tmp_path
-):
+) -> None:
     """An idle TUI must cost nothing.
 
     prompt_toolkit's own ``refresh_interval`` is a metronome: at animation
@@ -593,22 +607,29 @@ async def test_the_prompt_repaints_only_while_something_is_moving(
         activity_probe=lambda: working,
     )
 
-    task = asyncio.create_task(reader._animate())
-    try:
-        await asyncio.sleep(0.4)
-        assert repaints == [], "an idle prompt is never repainted"
+    async def _observe() -> None:
+        nonlocal working
+        task = asyncio.create_task(reader._animate())
+        try:
+            await asyncio.sleep(0.4)
+            assert repaints == [], "an idle prompt is never repainted"
 
-        working = True
-        await asyncio.sleep(0.45)
-        during = len(repaints)
-        assert during >= 3, f"animation should repaint ~10x/s, saw {during}"
+            working = True
+            await asyncio.sleep(0.45)
+            during = len(repaints)
+            assert during >= 3, f"animation should repaint ~10x/s, saw {during}"
 
-        working = False
-        await asyncio.sleep(0.45)
-        # Exactly one trailing repaint: the line settles, then stays still.
-        assert len(repaints) == during + 1
-    finally:
-        task.cancel()
+            working = False
+            await asyncio.sleep(0.45)
+            # Exactly one trailing repaint: the line settles, then stays still.
+            assert len(repaints) == during + 1
+        finally:
+            task.cancel()
+
+    # Driven by hand: an ``async def`` test here is only ever reported as "not
+    # natively supported" (no async plugin is installed) instead of exercising
+    # anything.
+    _run_async(_observe())
 
 
 def test_banner_draws_the_logo_and_falls_back_on_a_narrow_terminal(
@@ -1422,7 +1443,10 @@ def test_resume_scoped_to_directory(monkeypatch, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "no sessions for this directory" in out
     assert "task in A" in out  # shown in the `all` view
-    assert str(tmp_path / "A") in out  # origin directory annotated
+    # Origin directory annotated, exactly as the picker names it: a path under
+    # the home directory is `~`-folded (pytest's tmp dir is under $HOME on
+    # Windows, and is not on POSIX, so compare against the folded form).
+    assert short_path(str(tmp_path / "A")) in out
 
 
 def test_cross_directory_resume_hints_origin(monkeypatch, tmp_path, capsys):
@@ -1475,8 +1499,19 @@ def test_file_refs_fenced_to_workspace(tmp_path):
     assert "secret" not in out  # escape attempt is not attached
 
 
-@pytest.mark.asyncio
-async def test_interactive_ctrl_c_becomes_a_turn_interrupt_request() -> None:
+def test_interactive_ctrl_c_becomes_a_turn_interrupt_request(monkeypatch) -> None:
+    """Ctrl-C at the prompt interrupts the turn; it must not end the session.
+
+    ``patch_stdout`` is stubbed out: it builds a prompt_toolkit output, which
+    wants a real console (on Windows pytest gets
+    ``NoConsoleScreenBufferError: Found xterm-256color``), and the stdout
+    patching has nothing to do with the interrupt mapping under test.
+    """
+
+    import contextlib
+
+    monkeypatch.setattr("cli.tui.input.patch_stdout", lambda **_kwargs: contextlib.nullcontext())
+
     class InterruptingPrompt:
         async def prompt_async(self, _prompt: str) -> str:
             raise KeyboardInterrupt
@@ -1486,7 +1521,7 @@ async def test_interactive_ctrl_c_becomes_a_turn_interrupt_request() -> None:
     reader._prompt_session = InterruptingPrompt()
 
     with pytest.raises(InputInterrupted):
-        await reader.read()
+        _run_async(reader.read())
 
 
 def test_rename_command_updates_the_stored_session_title(monkeypatch, tmp_path, capsys):

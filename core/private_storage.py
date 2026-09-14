@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 import stat
 import subprocess
+import threading
 from functools import lru_cache
 from pathlib import Path
 
@@ -90,22 +91,51 @@ def _windows_icacls() -> str | None:
         return None
 
 
-def _run_icacls(executable: str, path: Path, *arguments: str) -> bool:
-    """Run one bounded icacls operation and report whether it succeeded."""
+_ICACLS_TIMEOUT_SECONDS = 15.0
+# ``subprocess.run(timeout=...)`` only starts counting once the child exists:
+# ``_winapi.CreateProcess`` itself is unbounded, and under sustained
+# process-creation pressure (a Windows security product filtering every spawn,
+# thousands of spawns in one run) it has been observed to block for minutes —
+# the timeout never fires and the caller is wedged for good. The spawn therefore
+# runs on a worker thread this module is willing to abandon, so a stuck creation
+# degrades to "ACLs left as they are" — the fail-safe the rest of this module
+# already promises — instead of hanging the process that called us.
+_ICACLS_ABANDON_AFTER_SECONDS = _ICACLS_TIMEOUT_SECONDS + 5.0
 
-    try:
-        subprocess.run(
-            [executable, os.fspath(path), *arguments],
-            capture_output=True,
-            text=True,
-            encoding="mbcs",
-            errors="replace",
-            timeout=15,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
+
+def _run_icacls(executable: str, path: Path, *arguments: str) -> bool:
+    """Run one bounded icacls operation and report whether it succeeded.
+
+    Bounded end to end: both the child's run *and* its creation are covered,
+    because the caller must never be able to hang here (minute-long
+    ``CreateProcess`` stalls reproduce on Windows under spawn pressure).
+    """
+
+    completed = threading.Event()
+    succeeded: list[bool] = []
+
+    def _attempt() -> None:
+        try:
+            subprocess.run(
+                [executable, os.fspath(path), *arguments],
+                capture_output=True,
+                text=True,
+                encoding="mbcs",
+                errors="replace",
+                timeout=_ICACLS_TIMEOUT_SECONDS,
+                check=True,
+            )
+            succeeded.append(True)
+        except (OSError, subprocess.SubprocessError):
+            succeeded.append(False)
+        finally:
+            completed.set()
+
+    worker = threading.Thread(target=_attempt, name="deepcode-icacls", daemon=True)
+    worker.start()
+    if not completed.wait(_ICACLS_ABANDON_AFTER_SECONDS):
         return False
-    return True
+    return bool(succeeded and succeeded[0])
 
 
 def _restrict_windows_acl(path: Path) -> None:
