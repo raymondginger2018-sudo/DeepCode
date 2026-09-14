@@ -22,6 +22,7 @@ from core.harness.tools.replace import (
     NotFoundError,
     replace,
 )
+from core.harness.tools.run_steps import RunStepsTool
 from core.harness.tools.search import GlobTool, GrepTool
 from core.harness.tools.shell import BashTool
 from core.harness.tools.web import WebFetchTool
@@ -37,6 +38,7 @@ __all__ = [
     "NotFoundError",
     "PatchError",
     "ReadTool",
+    "RunStepsTool",
     "WriteTool",
     "WebFetchTool",
     "default_coding_tools",
@@ -100,6 +102,7 @@ def default_coding_tools(
         if execution_security_profile is not None
         else None
     )
+    _bash = BashTool(workspace, sandbox_enabled=command_sandbox)
     tools = [
         ReadTool(workspace),
         WriteTool(
@@ -114,7 +117,10 @@ def default_coding_tools(
             workspace,
             allow_outside_workspace=allow_outside_workspace,
         ),
-        BashTool(workspace, sandbox_enabled=command_sandbox),
+        # One bash instance serves both entry points: ``run_steps`` fuses the
+        # sequencing, but screening/sandboxing stay in exactly one place.
+        _bash,
+        RunStepsTool(_bash),
         GrepTool(workspace),
         GlobTool(workspace),
         MemoryTool(workspace),
