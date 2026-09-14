@@ -44,3 +44,25 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-commit]
+      # Skill/harness dependency layer (2026-09-13). The audit is cheap and only runs
+      # on files that can change the answer; pre-existing mirror asymmetry and pin debt
+      # warn, while a NEW hygiene violation (skill dir without SKILL.md, SKILL.md
+      # without name/description, duplicate names) fails the commit.
+      - id: skill-audit
+        name: skill-audit
+        entry: python scripts/skill_audit.py
+        language: system
+        pass_filenames: false
+        files: ^(\.deepcode/skills/|core/skills/builtin/|mcp_servers_canonical\.json|\.skill-audit-baseline$)
+        stages: [pre-commit]
+      # Local-path hygiene. DEEPCODE contributes upstream (HKUDS/DeepCode), and
+      # an absolute path from this machine names the user account and the
+      # private fork's layout. Not a security boundary — a deliberate scrub of
+      # our own traces, the small version of what a product should do before
+      # anything leaves the building.
+      - id: check-local-paths
+        name: check-local-paths
+        entry: python scripts/check_local_paths.py --staged
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]

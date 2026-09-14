@@ -9,8 +9,14 @@ Usage:
 Exit code is 0 only when every enabled gate passes.  Gates:
   1. secret scan          scripts/scan_secrets.py
   2. file-size guard      scripts/check_file_sizes.py
-  3. ruff lint            core/ cli/ app_server/ (skipped with WARN if missing)
-  4. pytest smoke / full  (offline subset by default; --full for everything)
+  3. skill audit          scripts/skill_audit.py (hygiene fails; mirrors/pins warn)
+  4. ruff lint            core/ cli/ app_server/ (skipped with WARN if missing)
+  5. pytest smoke / full  (offline subset by default; --full for everything)
+
+Gate 3 runs skill_audit WITHOUT --strict: pre-existing mirror asymmetry and unpinned
+MCP packages are reported, not enforced (see that script's STAGING note).  What does
+fail the gate is a NEW hygiene violation -- a skill dir without SKILL.md, a SKILL.md
+without name/description, or a duplicate skill name.
 """
 
 from __future__ import annotations
@@ -100,11 +106,17 @@ def main() -> int:
 
     results: list[tuple[str, bool]] = []
 
-    ok, _ = _run([sys.executable, "scripts/scan_secrets.py"], "Gate 1/4  secret scan")
+    ok, _ = _run([sys.executable, "scripts/scan_secrets.py"], "Gate 1/5  secret scan")
     results.append(("secret-scan", ok))
 
-    ok, _ = _run([sys.executable, "scripts/check_file_sizes.py"], "Gate 2/4  file-size guard")
+    ok, _ = _run([sys.executable, "scripts/check_file_sizes.py"], "Gate 2/5  file-size guard")
     results.append(("file-size", ok))
+
+    ok, _ = _run(
+        [sys.executable, "scripts/skill_audit.py"],
+        "Gate 3/5  skill audit (hygiene; mirrors/pins warn only)",
+    )
+    results.append(("skill-audit", ok))
 
     ruff_bin = shutil.which("ruff")
     ruff_available = ruff_bin is not None
@@ -123,26 +135,26 @@ def main() -> int:
         ruff_cmd = [*ruff_base, "--no-cache", "--select", "E4,E7,E9,F", "--ignore", "E402"]
         ruff_targets = _changed_python_files()
         if not ruff_targets:
-            print("\n==> Gate 3/4  ruff lint")
+            print("\n==> Gate 4/5  ruff lint")
             print("    [PASS] no changed Python files to lint")
             results.append(("ruff", True))
         else:
-            ok, _ = _run([*ruff_cmd, *ruff_targets], "Gate 3/4  ruff lint")
+            ok, _ = _run([*ruff_cmd, *ruff_targets], "Gate 4/5  ruff lint")
             results.append(("ruff", ok))
     else:
-        print("\n==> Gate 3/4  ruff lint")
+        print("\n==> Gate 4/5  ruff lint")
         print("    [SKIP] ruff not installed (pip install ruff to enable)")
         results.append(("ruff", True))
 
     if pytest_target:
         targets = [pytest_target]
-        label = f"Gate 4/4  pytest {pytest_target}"
+        label = f"Gate 5/5  pytest {pytest_target}"
     elif full:
         targets = ["tests"]
-        label = "Gate 4/4  pytest (full suite)"
+        label = "Gate 5/5  pytest (full suite)"
     else:
         targets = DEFAULT_SMOKE_TESTS
-        label = "Gate 4/4  pytest (smoke)"
+        label = "Gate 5/5  pytest (smoke)"
     ok, _ = _run([sys.executable, "-m", "pytest", "-q", *targets], label)
     results.append(("pytest", ok))
 
@@ -154,7 +166,7 @@ def main() -> int:
     if passed:
         print("\n[OK] All gates passed -- safe to land.")
         return 0
-        print("\n[X] One or more gates failed. Fix before landing (land first, PR second).")
+    print("\n[X] One or more gates failed. Fix before landing (land first, PR second).")
     return 1
 
 

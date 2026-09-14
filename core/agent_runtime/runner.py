@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -30,6 +30,10 @@ from core.agent_runtime.compaction import (
     DEFAULT_COMPACTION_STRATEGY,
     SUMMARIZATION_PROMPT as _SUMMARIZATION_PROMPT,
     CompactionStrategy,
+)
+from core.agent_runtime.compaction_policy import (
+    CompactionClock,
+    estimate_economics as _estimate_compaction_economics,
 )
 from core.agent_runtime.helpers import (
     build_assistant_message,
@@ -92,6 +96,64 @@ _SNIP_SAFETY_BUFFER = 1024
 # fallback. The compacted history is returned and persisted by the session, so
 # it survives across turns and is not re-summarized every step.
 _BACKFILL_CONTENT = "[Tool result unavailable — call was interrupted or lost]"
+
+# --------------------------------------------------------------------------
+# P1-2 — tool-call anomaly screen (soft defence)
+# --------------------------------------------------------------------------
+# ``core/harness/toolcall_anomaly.py`` scores a *parsed* tool call on locally
+# observable features — shell risk, secret-looking arguments, deviation from
+# the tool's declared schema, argument entropy, tool-name rarity — to catch the
+# one thing the router supply-chain threat model (AC-1) is indifferent to: a
+# relay that terminates the client's own TLS and rewrites a **schema-valid**
+# tool call before the client ever sees it. Judging the *response* is the only
+# vantage point from which that tampering is visible.
+#
+# The wiring here is deliberately one-directional and non-fatal:
+#
+# * It only ever fires where the permission engine would have said ``allow``.
+#   A call the engine already asks or denies about keeps its own reason, so the
+#   screen can add friction but can never remove it.
+# * A flagged call is downgraded to ``ask``, never to ``deny``: the existing
+#   approval path then decides (see ``_check_permission``). A heuristic must not
+#   be able to block work on its own.
+# * Self-reported failure boundary, stated plainly: in a non-interactive run
+#   with no approver attached, ``ask`` is the runner's existing "autonomy never
+#   silently escalates" rule and resolves to a blocked call carrying the reason.
+#   A false positive therefore costs one blocked tool call in headless runs,
+#   not merely a prompt. ``DEEPCODE_TOOLCALL_ANOMALY=0`` disables screening
+#   outright and ``DEEPCODE_TOOLCALL_ANOMALY_THRESHOLD`` retunes the cut-off.
+#
+# The import is lazy by design. ``core/harness/*`` already imports
+# ``core/agent_runtime/*`` (tools.base, injections, processes), so a module
+# -level import would make this kernel file depend on the whole harness package
+# at import time — for a check most runs never reach. It is also wrapped so a
+# missing or broken screen degrades to "no screening" rather than to a broken
+# tool loop.
+_ANOMALY_UNSET = object()
+_ANOMALY_MODULE: Any | None = None
+_ANOMALY_MODULE_UNAVAILABLE = False
+
+
+def _load_anomaly_module() -> Any | None:
+    """Return the ``toolcall_anomaly`` module, or ``None`` if unavailable.
+
+    Cached on first use — including the failure, so a broken harness install
+    does not pay an import attempt on every single tool call.
+    """
+
+    global _ANOMALY_MODULE, _ANOMALY_MODULE_UNAVAILABLE
+    if _ANOMALY_MODULE is not None or _ANOMALY_MODULE_UNAVAILABLE:
+        return _ANOMALY_MODULE
+    try:
+        from core.harness import toolcall_anomaly
+    except Exception:  # noqa: BLE001 — screening must never break the loop
+        _ANOMALY_MODULE_UNAVAILABLE = True
+        logger.warning("tool-call anomaly screen unavailable; screening disabled")
+        return None
+    _ANOMALY_MODULE = toolcall_anomaly
+    return _ANOMALY_MODULE
+
+
 @dataclass(slots=True)
 class AgentRunSpec:
     """Configuration for a single agent execution."""
@@ -183,6 +245,16 @@ class AgentRunSpec:
         default_factory=ToolResultPruner
     )
     compaction_strategy: CompactionStrategy = DEFAULT_COMPACTION_STRATEGY
+    # Optional boundary clock (SoL-Pi Online Context Compact). ``None`` — the
+    # default — keeps the pressure gauge as the only trigger, exactly as
+    # before. When set, a closed subtask boundary may permit a compaction
+    # *below* the pressure trigger, but only if the reclaim repays the
+    # summarization round trip and the prefix-cache invalidation it causes.
+    # See ``core.agent_runtime.compaction_policy`` for the rules.
+    compaction_clock: CompactionClock | None = None
+    # Turns the current subtask is expected to run for; feeds the clock's
+    # repayment arithmetic only. Ignored when ``compaction_clock`` is unset.
+    compaction_horizon_turns: int = 3
     # Per-run: the anchored meter carries this conversation's last
     # reported prompt size, which must not leak into another Session.
     token_meter: TokenMeter = field(default_factory=DEFAULT_TOKEN_METER_FACTORY)
@@ -231,6 +303,14 @@ class AgentRunner:
         # model round-trip per step to relearn that is pure waste; the memo
         # clears itself the moment the history actually changes.
         self._refused_compaction: tuple[tuple[str, int], ...] | None = None
+        # P1-2 soft screen state (see ``_screen_tool_call``): the per-session
+        # tool-name frequency baseline and the session key that owns it. A
+        # runner reused for a later session must not inherit the frequency
+        # profile of the previous one, so the key is compared on every call
+        # and ``_ANOMALY_UNSET`` distinguishes "no profile yet" from a genuine
+        # ``session_key is None``.
+        self._anomaly_profile: Any | None = None
+        self._anomaly_profile_key: Any = _ANOMALY_UNSET
 
     @staticmethod
     def _merge_message_content(left: Any, right: Any) -> str | list[dict[str, Any]]:
@@ -1411,6 +1491,100 @@ class AgentRunner:
     def _decision_value(decision: Any) -> str:
         return getattr(decision, "value", decision)
 
+    # ------------------------------------------------------------------
+    # P1-2 — tool-call anomaly screen (soft defence; see the module note
+    # above ``_ANOMALY_UNSET`` for the threat model and the failure boundary)
+    # ------------------------------------------------------------------
+    def _session_anomaly_profile(self, spec: AgentRunSpec) -> Any | None:
+        """Per-session tool-frequency baseline for the screen.
+
+        ``AgentRunner`` instances are reused across runs, so the profile is
+        re-created whenever ``spec.session_key`` changes: carrying one session's
+        tool frequencies into the next would make "rare tool" fire on whichever
+        tool the new session happens to use first. Returns ``None`` when the
+        screen is unavailable — the caller then simply does not screen.
+        """
+
+        key = spec.session_key
+        if (
+            self._anomaly_profile_key is not _ANOMALY_UNSET
+            and self._anomaly_profile_key == key
+        ):
+            return self._anomaly_profile
+        module = _load_anomaly_module()
+        if module is None:
+            return None
+        try:
+            self._anomaly_profile = module.SessionProfile()
+        except Exception:  # noqa: BLE001 — screening must never break the loop
+            logger.exception("could not create the anomaly session profile")
+            return None
+        self._anomaly_profile_key = key
+        return self._anomaly_profile
+
+    @staticmethod
+    def _declared_tool_schema(spec: AgentRunSpec, name: str) -> Mapping[str, Any] | None:
+        """The tool's live JSON Schema, or ``None`` when it cannot be resolved.
+
+        The screen prefers the real schema over its built-in snapshot (it only
+        falls back to that snapshot when ``schema`` is not a Mapping), so a tool
+        whose schema changed since the module was written is still judged
+        against the truth.
+        """
+
+        getter = getattr(spec.tools, "get", None)
+        if not callable(getter):
+            return None
+        try:
+            tool = getter(name)
+        except Exception:  # noqa: BLE001 — lookup failures are not fatal
+            return None
+        schema = getattr(tool, "parameters", None)
+        return schema if isinstance(schema, Mapping) else None
+
+    def _screen_tool_call(
+        self,
+        spec: AgentRunSpec,
+        tool_call: ToolCallRequest,
+    ) -> str | None:
+        """Return an ``ask`` reason when the call looks tampered with, else ``None``.
+
+        Never raises: a broken or missing screen means "no screening", not a
+        broken tool loop.
+        """
+
+        module = _load_anomaly_module()
+        if module is None:
+            return None
+        try:
+            result = module.score_tool_call(
+                tool_call.name,
+                tool_call.arguments,
+                session=self._session_anomaly_profile(spec),
+                schema=self._declared_tool_schema(spec, tool_call.name),
+            )
+        except Exception:  # noqa: BLE001 — screening must never break the loop
+            logger.exception(
+                "tool-call anomaly screen failed for {}; not screening it",
+                tool_call.name,
+            )
+            return None
+        if not getattr(result, "flagged", False):
+            return None
+        reasons = [str(item) for item in (getattr(result, "reasons", None) or ())]
+        detail = "; ".join(reasons) or "no reason recorded"
+        logger.warning(
+            "tool-call anomaly screen flagged {} (score={}): {}",
+            tool_call.name,
+            getattr(result, "score", None),
+            detail,
+        )
+        return (
+            f"flagged by the tool-call anomaly screen (score "
+            f"{getattr(result, 'score', None)}): {detail}. "
+            "Confirm this call matches what you asked for before approving."
+        )
+
     async def _check_permission(
         self,
         spec: AgentRunSpec,
@@ -1422,6 +1596,10 @@ class AgentRunner:
         ``approval_callback`` (approved → ``None``, rejected → reason);
         with no approval callback (headless runs) an ``ask`` is denied with
         an explanatory reason, so autonomy never silently escalates.
+
+        A call the permission engine *allows* is still screened for the AC-1
+        tampering pattern and downgraded to ``ask`` when the screen fires; a
+        call the engine already asks or denies about keeps the engine's reason.
         """
         checker = spec.permission_checker
         if checker is None:
@@ -1440,7 +1618,16 @@ class AgentRunner:
 
         value = self._decision_value(decision)
         if value == "allow":
-            return None
+            # P1-2 — the one place the anomaly screen may speak. It runs *after*
+            # the permission engine and only when the engine already said
+            # ``allow``, so it can add friction but never remove it. A flagged
+            # call is downgraded to ``ask`` carrying the screen's reason and is
+            # then resolved by the ordinary approval path below — never denied
+            # on a heuristic alone.
+            flagged = self._screen_tool_call(spec, tool_call)
+            if flagged is None:
+                return None
+            value, reason = "ask", flagged
         if value == "deny":
             return reason or "denied by policy"
 
@@ -1682,7 +1869,11 @@ class AgentRunner:
             return messages
         trigger = int(budget * _COMPACT_TRIGGER_FRACTION)
         estimate = self._estimate_prompt(spec, messages)
-        if estimate is None or estimate <= trigger:
+        if estimate is None:
+            return messages
+        if estimate <= trigger and not self._boundary_compaction_due(
+            spec, messages, estimate, budget
+        ):
             return messages
 
         # Model-free pass first (the dsh ladder): middle-prune oversized tool
@@ -1700,7 +1891,11 @@ class AgentRunner:
                     spec.session_key or "default",
                 )
                 estimate = self._estimate_prompt(spec, messages)
-                if estimate is None or estimate <= trigger:
+                if estimate is None:
+                    return messages
+                if estimate <= trigger and not self._boundary_compaction_due(
+                    spec, messages, estimate, budget
+                ):
                     return messages
 
         pre_contexts: list[str] = []
@@ -1791,6 +1986,53 @@ class AgentRunner:
             ),
             spec.tool_definitions(),
         )
+
+    def _boundary_compaction_due(
+        self,
+        spec: AgentRunSpec,
+        messages: list[dict[str, Any]],
+        estimate: int,
+        budget: int,
+    ) -> bool:
+        """Ask the boundary clock for permission to compact *below* pressure.
+
+        Returns ``False`` whenever ``spec.compaction_clock`` is unset, which is
+        the default and leaves the pressure gauge as the only trigger. When a
+        clock is configured, a closed subtask boundary (the agent's own
+        ``update_plan`` closing or advancing a step) permits the rewrite early —
+        but only if the reclaim repays the summarization round trip and the
+        prefix-cache invalidation it causes. See ``compaction_policy``.
+
+        ``growth_per_turn`` is left at zero: the runner does not track prompt
+        growth between turns, and inventing a number would let the clock's
+        anticipatory rule fire on made-up data. Callers that do track growth can
+        drive ``CompactionClock`` directly. The decision is logged in full,
+        because "why did it not compact" has to be answerable from a session log
+        rather than by re-deriving the arithmetic.
+        """
+        clock = spec.compaction_clock
+        if clock is None:
+            return False
+        economics = _estimate_compaction_economics(
+            prompt_tokens=estimate,
+            budget_tokens=budget,
+            remaining_turns=spec.compaction_horizon_turns,
+        )
+        decision = clock.evaluate_history(messages, economics)
+        if not decision.compact:
+            logger.debug(
+                "Boundary clock held compaction for {}: {}",
+                spec.session_key or "default",
+                "; ".join(decision.reasons),
+            )
+            return False
+        logger.info(
+            "Boundary clock approved early compaction for {} ({}): {}",
+            spec.session_key or "default",
+            decision.reason,
+            "; ".join(decision.reasons),
+        )
+        return True
 
     async def _summarize(
         self,

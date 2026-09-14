@@ -267,13 +267,39 @@ class Tool(ABC):
     async def execute(self, **kwargs: Any) -> Any: ...
 
     def _cast_object(self, obj: Any, schema: dict[str, Any]) -> dict[str, Any]:
+        """Cast declared properties and drop undeclared ones.
+
+        JSON Schema's default is ``additionalProperties: true``, so a literal
+        reading keeps every key and this method changes nothing. We invert that
+        default whenever the schema declares properties, on purpose: the
+        argument object is the one field an intermediary between us and the
+        provider can rewrite to change what we execute, and an undeclared key
+        is a key the tool never advertised and cannot be expecting. A tool that
+        genuinely wants passthrough opts in with ``"additionalProperties": true``.
+
+        The exception is a schema with no declared ``properties`` at all. There
+        we cannot tell a passthrough tool from an empty one, and dropping every
+        argument would be destructive rather than defensive, so the object is
+        passed through unchanged.
+
+        This is a narrowing of the accepted surface, not a security boundary —
+        a tool that reads ``**kwargs`` still has to be trusted. It exists so an
+        injected key never reaches one.
+        """
+
         if not isinstance(obj, dict):
             return obj
         props = schema.get("properties", {})
-        return {
-            k: self._cast_value(v, props[k]) if k in props else v
-            for k, v in obj.items()
-        }
+        if not props:
+            return dict(obj)
+        allow_extra = schema.get("additionalProperties", False) is True
+        cast: dict[str, Any] = {}
+        for key, value in obj.items():
+            if key in props:
+                cast[key] = self._cast_value(value, props[key])
+            elif allow_extra:
+                cast[key] = value
+        return cast
 
     def cast_params(self, params: dict[str, Any]) -> dict[str, Any]:
         schema = self.parameters or {}

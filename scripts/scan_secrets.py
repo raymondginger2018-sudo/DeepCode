@@ -7,6 +7,9 @@ Usage:
     python scripts/scan_secrets.py --path FILE  # scan one file
 
 Exit code is 1 when anything matches.  ${ENV_VAR} placeholders never match.
+mcp_servers_canonical.json is always scanned explicitly -- it is gitignored on this
+machine, so a tree scan never lists it -- and there credentials embedded in a URL are
+rejected (only ${ENV_VAR} belongs in that file; see scripts/sync_mcp_config.py).
 Lines may opt out with a trailing comment:  # deepcode-scan-ignore
 An optional .secrets-allowlist file (one regex per line) is honoured.
 """
@@ -56,6 +59,17 @@ SKIP_DIR_PARTS = {
 # Tracked file suffixes that count as source for a full-tree scan.
 SOURCE_SUFFIXES = {".py", ".ts", ".tsx", ".js", ".json", ".yaml", ".yml", ".toml", ".sh", ".ps1", ".md"}
 MAX_FILE_BYTES = 2 * 1024 * 1024
+
+# The canonical MCP server file is the one place inline credentials are forbidden by
+# policy -- it is env-expanded (scripts/sync_mcp_config.py), so a working credential
+# there is a plaintext secret where a ${ENV_VAR} was meant.  The URL-credentials rule
+# is scoped to this file on purpose: the same shape is legitimate elsewhere in the
+# tree (21 matches on 2026-09-14: 17 in vendored tools/pentest/bin/sqlmap-master,
+# 4 in tests as intentional fixtures), so a tree-wide rule would drown in noise.
+CANONICAL_PATH = ROOT / "mcp_servers_canonical.json"
+URL_CREDENTIALS = re.compile(
+    r"\b[a-zA-Z][a-zA-Z0-9+.\-]*://(?![^\s/\"']*\$\{)[^\s/\"':@]{1,64}:[^\s/\"'@]{1,64}@"
+)
 
 
 def _load_allowlist() -> list[re.Pattern]:
@@ -108,6 +122,39 @@ def scan_file(path: Path, allowlist: list[re.Pattern]) -> list[tuple[str, int, s
     ]
 
 
+def scan_canonical(allowlist: list[re.Pattern]) -> list[tuple[str, int, str, str]]:
+    """Scan mcp_servers_canonical.json, which the tree scan cannot see.
+
+    The file is gitignored here (it holds the local server set), so
+    ``git ls-files --exclude-standard`` never lists it and no pattern from PATTERNS
+    ever runs over it -- in the one file where the repo's rule lives.  Global patterns
+    still apply; URL_CREDENTIALS is added on top.  Missing file is not an error: the
+    file is optional on a fresh checkout.  (A missing file is also why this returns []
+    rather than reporting -- silence must never look like a pass, so run with
+    ``--path mcp_servers_canonical.json`` when you need to know it was really read.)
+    """
+    if not CANONICAL_PATH.is_file():
+        return []
+    try:
+        if CANONICAL_PATH.stat().st_size > MAX_FILE_BYTES:
+            return []
+        text = CANONICAL_PATH.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+
+    findings = list(scan_file(CANONICAL_PATH, allowlist))
+    seen = {lineno for _, lineno, _, _ in findings}
+    rel = CANONICAL_PATH.relative_to(ROOT).as_posix()
+    for lineno, raw in enumerate(text.splitlines(), start=1):
+        if lineno in seen or "deepcode-scan-ignore" in raw:
+            continue
+        if any(pattern.search(raw) for pattern in allowlist):
+            continue
+        if URL_CREDENTIALS.search(raw):
+            findings.append((rel, lineno, "url-credentials", raw.strip()[:160]))
+    return findings
+
+
 def _git_files(scope: str) -> list[str]:
     cmd = ["git", "-C", str(ROOT), "-c", f"safe.directory={ROOT}"]
     if scope == "staged":
@@ -138,7 +185,12 @@ def main() -> int:
         if idx + 1 >= len(args):
             print("[X] --path requires a file argument", file=sys.stderr)
             return 2
-        findings = scan_file((ROOT / args[idx + 1]).resolve(), allowlist)
+        target = (ROOT / args[idx + 1]).resolve()
+        findings = (
+            scan_canonical(allowlist)
+            if target == CANONICAL_PATH.resolve()
+            else scan_file(target, allowlist)
+        )
     else:
         scope = "staged" if "--staged" in args else "tree"
         files = _git_files(scope)
@@ -147,6 +199,9 @@ def main() -> int:
             suffix = Path(rel).suffix
             if path.is_file() and suffix in SOURCE_SUFFIXES and not _is_skippable(rel):
                 findings.extend(scan_file(path, allowlist))
+        # Explicit: the canonical file is gitignored, so the loop above never reaches
+        # it -- yet it is exactly where inline credentials are forbidden (scan_canonical).
+        findings.extend(scan_canonical(allowlist))
 
     if not findings:
         print("[OK] No secrets found.")
