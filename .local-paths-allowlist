@@ -1,0 +1,11 @@
+# Paths permitted to mention this machine's layout, for
+# scripts/check_local_paths.py (see .pre-commit-config.yaml).
+#
+# One entry per line: a path, or a directory prefix. Blank lines and
+# everything after `#` are ignored. Keep this list short — every entry is a
+# place local detail is allowed to travel.
+#
+# docs/ROUTER_SUPPLY_CHAIN_HARDENING.md records the F:\ -> C:\ workspace
+# migration, so it has to name both. That is the document's subject, not an
+# accident.
+docs/ROUTER_SUPPLY_CHAIN_HARDENING.md

@@ -12,15 +12,24 @@ Exit code is 0 only when every enabled gate passes.  Gates:
   3. skill audit          scripts/skill_audit.py (hygiene fails; mirrors/pins warn)
   4. ruff lint            core/ cli/ app_server/ (skipped with WARN if missing)
   5. pytest smoke / full  (offline subset by default; --full for everything)
+  6. ledger landings      scripts/check_ledger_landings.py
 
 Gate 3 runs skill_audit WITHOUT --strict: pre-existing mirror asymmetry and unpinned
 MCP packages are reported, not enforced (see that script's STAGING note).  What does
 fail the gate is a NEW hygiene violation -- a skill dir without SKILL.md, a SKILL.md
 without name/description, or a duplicate skill name.
+
+Gate 6 verifies the sync ledger's "已应用" rows against the code.  The ledger lives
+OUTSIDE this repo, so it cannot be hard-coded here: give its path in
+DEEPCODE_SYNC_LEDGER.  Without it the gate prints [SKIP] and passes -- it must not go
+red on a fresh clone or in CI, where the ledger simply does not exist.  [SKIP] is
+printed after [PASS] on purpose: a gate that silently no-ops while looking green is
+the exact defect this gate exists to catch (see deepcode-repair 模式 28).
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -40,6 +49,7 @@ ALWAYS_LINTED = [
     "scripts/sync_mcp_config.py",
     "scripts/skill_audit.py",
     "scripts/eval_golden.py",
+    "scripts/check_ledger_landings.py",
 ]
 
 
@@ -94,6 +104,18 @@ def _changed_python_files() -> list[str]:
 
 
 def main() -> int:
+    # Gate output is captured from subprocesses that decode with
+    # errors="replace", so it can carry U+FFFD, and the ledger gate's report is
+    # Chinese.  On a GBK console (cp936 here) printing either raises
+    # UnicodeEncodeError -- and it raises in the branch that *reports a
+    # failing gate*, so the failure takes down the report that was about to
+    # explain it.  Print with replacement instead: mojibake beats no verdict.
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass
+
     args = sys.argv[1:]
     full = "--full" in args
     pytest_target = None
@@ -106,15 +128,17 @@ def main() -> int:
 
     results: list[tuple[str, bool]] = []
 
-    ok, _ = _run([sys.executable, "scripts/scan_secrets.py"], "Gate 1/5  secret scan")
+    ok, _ = _run([sys.executable, "scripts/scan_secrets.py"], "Gate 1/6  secret scan")
     results.append(("secret-scan", ok))
 
-    ok, _ = _run([sys.executable, "scripts/check_file_sizes.py"], "Gate 2/5  file-size guard")
+    ok, _ = _run(
+        [sys.executable, "scripts/check_file_sizes.py"], "Gate 2/6  file-size guard"
+    )
     results.append(("file-size", ok))
 
     ok, _ = _run(
         [sys.executable, "scripts/skill_audit.py"],
-        "Gate 3/5  skill audit (hygiene; mirrors/pins warn only)",
+        "Gate 3/6  skill audit (hygiene; mirrors/pins warn only)",
     )
     results.append(("skill-audit", ok))
 
@@ -131,32 +155,58 @@ def main() -> int:
         )
         ruff_available = probe.returncode == 0
     if ruff_available:
-        ruff_base = ["ruff", "check"] if ruff_bin else [sys.executable, "-m", "ruff", "check"]
-        ruff_cmd = [*ruff_base, "--no-cache", "--select", "E4,E7,E9,F", "--ignore", "E402"]
+        ruff_base = (
+            ["ruff", "check"] if ruff_bin else [sys.executable, "-m", "ruff", "check"]
+        )
+        ruff_cmd = [
+            *ruff_base,
+            "--no-cache",
+            "--select",
+            "E4,E7,E9,F",
+            "--ignore",
+            "E402",
+        ]
         ruff_targets = _changed_python_files()
         if not ruff_targets:
-            print("\n==> Gate 4/5  ruff lint")
+            print("\n==> Gate 4/6  ruff lint")
             print("    [PASS] no changed Python files to lint")
             results.append(("ruff", True))
         else:
-            ok, _ = _run([*ruff_cmd, *ruff_targets], "Gate 4/5  ruff lint")
+            ok, _ = _run([*ruff_cmd, *ruff_targets], "Gate 4/6  ruff lint")
             results.append(("ruff", ok))
     else:
-        print("\n==> Gate 4/5  ruff lint")
+        print("\n==> Gate 4/6  ruff lint")
         print("    [SKIP] ruff not installed (pip install ruff to enable)")
         results.append(("ruff", True))
 
     if pytest_target:
         targets = [pytest_target]
-        label = f"Gate 5/5  pytest {pytest_target}"
+        label = f"Gate 5/6  pytest {pytest_target}"
     elif full:
         targets = ["tests"]
-        label = "Gate 5/5  pytest (full suite)"
+        label = "Gate 5/6  pytest (full suite)"
     else:
         targets = DEFAULT_SMOKE_TESTS
-        label = "Gate 5/5  pytest (smoke)"
+        label = "Gate 5/6  pytest (smoke)"
     ok, _ = _run([sys.executable, "-m", "pytest", "-q", *targets], label)
     results.append(("pytest", ok))
+
+    # Gate 6 -- the sync ledger's claim/code cross-check.  The ledger lives
+    # outside the repo, so its path is injected, never hard-coded here; that
+    # inlined-path habit is what silently killed the previous ledger.
+    ledger = os.environ.get("DEEPCODE_SYNC_LEDGER", "").strip()
+    ledger_cmd = [sys.executable, "scripts/check_ledger_landings.py"]
+    if ledger:
+        ledger_cmd += ["--ledger", ledger]
+    ok, out = _run(ledger_cmd, "Gate 6/6  ledger landings")
+    if ok and "[skip]" in out:
+        # ``_run`` already printed [PASS]; say out loud that nothing was
+        # verified rather than let a no-op pose as a check.
+        print(
+            "    [SKIP] no ledger found -- nothing verified "
+            "(export DEEPCODE_SYNC_LEDGER=<path/to/sync_ledger.md> to enforce)"
+        )
+    results.append(("ledger-landings", ok))
 
     print("\n==== LAND CHECK SUMMARY ====")
     passed = True
