@@ -244,4 +244,14 @@ git stash pop                                   # 已复核 4 个 M 状态复原
   入库前需先搞清它们与本次新增的 `should_run.py` / `turn_transaction.py` 是否职责重叠。
 - 待办：上一条目遗留的 `router_mcp_server.py` 拆分行仍在 `.size-allowlist`。
 
+**落地提交（本条目自身不在其中）**
+
+上表所有证据在 `6dc9ddcb` 的工作树上采集（提交前）。本次改动落地为
+**`63d54854`**（8 文件 `+1270 -14`，含 `should_run.py` / `turn_transaction.py` 两个新模块、
+调度与 CLI 接线、31 个用例、调研报告与本记录）。提交时预提交钩子又拦下两处，均已修掉而非绕过：
+
+- `ruff-format` 就地换行了 `tests/test_schedule.py` 6 处超长调用（门禁规则集里没有 E501，**只有 formatter 看得见**）；
+- `check-local-paths` 拦下报告里一句把仓库根写成字面机器路径的措辞 ⇒ 改为"本仓库根目录"。
+  该钩子的判据是"路径会随提交一起旅行"，与本次内容是否敏感无关——**钩子说什么就是什么，不改弱钩子**。
+
 ---
