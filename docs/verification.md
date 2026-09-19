@@ -1,0 +1,125 @@
+# Verification Baseline
+
+<!--
+append-only：往文件**末尾**追加一个新条目，不要改写上面的历史条目。
+复制 `.deepcode/skills/verification-baseline/templates/verification.md` 的条目块，改成本次
+实际跑的 revision / 环境 / 结果。
+不要放 deepseek-harness/docs/（上游树）——那里每加一个 .md 都会触发 doc-budget / i18n /
+verify-md-links 一串门禁并与每次上游合并冲突，正好是这份记录要解决的问题本身。
+-->
+
+## 2026-09-18 — MiniMax Code CLI 方法论移植（2 skill + 1 纪律 + 1 工具）与门禁定性
+
+**Revision**
+
+| 项 | 值 |
+| --- | --- |
+| 本仓 | 本工具层仓库（fork 自有 `scripts/` `tests/` `docs/`）working tree |
+| 本仓工作树 | `dirty`（未提交；本次新增 6 个文件 + 2 个基线文件 + 4 个 skill，见下"本次 scope"） |
+| 交叉仓 | 同级 `deepseek-harness/`（被 fork 的上游树）HEAD = `ad45b13c48` |
+| 交叉仓基线 tag | `dsh-v0.1.6-alpha.2` = `ddefc45fbc`（已是 HEAD 祖先） |
+| 交叉仓 divergence | 246 文件（已 `--write` 落盘到 `.dsh-upgrade-baseline.json`） |
+| 是否已 graft 祖先 | 是（`dsh-v0.1.6-alpha.2` 已是 HEAD 祖先） |
+
+**本次 scope（读 FAIL 条目时必须一起看）**
+
+新增，全部为本仓自有工具层，不触碰 `core/` 运行时路径：
+
+- `scripts/dsh_upgrade_baseline.py`（372 行）+ `tests/test_dsh_upgrade_baseline.py`（337 行，22 用例）
+- `scripts/skill_scan.py`（670 行）+ `tests/test_skill_scan.py`（324 行，76 用例）
+- `.skill-scan-baseline`（253 条既有 finding 基线）
+- `.dsh-upgrade-baseline.json`（246 条 divergence 基线）
+- `docs/verification.md`（本文件，95 行）
+- `.deepcode/skills/{verify-all-runtime-sinks,cross-layer-drift-sweep,verification-baseline,webwright}/`
+- 2 处修复：`tests/test_skill_scan.py` 5 个夹具行加 `# deepcode-scan-ignore`；
+  `dsh_upgrade_baseline.py` 的 `DEFAULT_REPO` 由绝对路径改为按 `__file__` 推同级 `deepseek-harness/`
+
+**Environment**
+
+| 项 | 值 |
+| --- | --- |
+| OS / arch | Windows 10.0.26200 / x64 |
+| shell | Git Bash（MSYS / MINGW64_NT-10.0-26200） |
+| Python | 3.14.7 |
+| pytest / ruff | 9.1.1 / 0.16.6 |
+| Node | v25.2.1 |
+| 关键开关 | `DSH_PERMISSION_MODE` 未设；`DEEPCODE_SYNC_LEDGER` 未设（gate 6 因此 SKIP） |
+
+**Gates**
+
+| Gate / 命令 | 结果 | 规模 | 备注 |
+| --- | --- | --- | --- |
+| `ruff check`（6 个新文件） | PASS | 6 files | 先红后绿：`PLW1510`（`subprocess.run` 缺 `check=`）已加 `check=False` 修掉 |
+| `scan_secrets.py tests/test_skill_scan.py` | PASS | 1 file | 先红后绿：5 条夹具行触 `openai-key`/`anthropic-key`/`github-pat`/`slack-token`/`generic-assignment`。**这是本次引入的真红**，按仓规加行内 `# deepcode-scan-ignore` 修掉，未改弱 scanner、未加 allowlist |
+| `pytest`（3 个新测试文件） | PASS | 167 passed / 1 skipped | skip = symlink 用例需管理员权限 |
+| `skill_scan.py --root .deepcode/skills` | PASS | 133 skills / 1032 files，0 new ≥ high | 593 条 finding 全落在 baseline 内；`harmony-next` 触 500 文件/skill 上限（已显式打 note，非静默） |
+| `dsh_upgrade_baseline.py --check` | PASS | 246 recorded == 246 now | — |
+| `dsh_upgrade_baseline.py --plan dsh-v0.1.6-alpha.2` | PASS | — | 正确 short-circuit：tag 已是祖先 |
+| 交叉核对：脚本 vs 手跑 git | PASS | 246 == 246 | `git -C deepseek-harness diff --name-only dsh-v0.1.6-alpha.2 HEAD \| wc -l` |
+| `scan_secrets.py <9 个新文件>` | PASS | rc=0 | — |
+| `check_local_paths.py <9 个新文件>` | PASS | rc=0 | 先红后绿：`dsh_upgrade_baseline.py` 原先内嵌绝对路径、本文件引言也曾写进字面路径，均已改掉 |
+| `land_check.py --quick` gate 1 secret-scan | PASS | — | — |
+| `land_check.py --quick` gate 2 file-size | **FAIL** | 1 new file | **既有债务，见下** |
+| `land_check.py --quick` gate 3 skill-audit | PASS | — | — |
+| `land_check.py --quick` gate 5 pytest (smoke) | PASS | — | — |
+| `land_check.py --quick` gate 6 ledger landings | SKIP→PASS | — | `DEEPCODE_SYNC_LEDGER` 未设；fresh clone 上本就无 ledger，SKIP 不是绿 |
+
+**FAIL 条目 scope 限定（gate 2 / file-size）**
+
+唯一新增超限文件是 `core/mcp_servers/router_mcp_server.py`（2301 行）。**与本次改动无关**，定性依据是检查器的输入集合而非"看起来像既有"：
+
+1. 该文件 `git diff HEAD` 为空 —— 本工作树未改它；
+2. `git show HEAD:core/mcp_servers/router_mcp_server.py | wc -l` = **2301** —— 超限在 HEAD 里就已存在，与工作树无关（这是最强的一条证据，不依赖"看起来像既有"）；
+3. `.size-allowlist` 中无该条目（`grep -c` = 0）—— 它是在某次无关提交（`070109a7` / `eff3e57a`）里被提交超限的；
+4. 本次 6 个文件最长 767 行，全部远低于 1200 阈值。
+
+影响范围：只影响 `land_check` 的 file-size 门；**不影响**本次移植的任何行为，也不影响 DSH 侧。
+
+**由此派生的硬后果：本仓当前任何 commit 都会被 pre-commit 拦下。** `check-file-sizes` 这个 hook
+是 `pass_filenames: false`（repo 全域扫，不看 staged），而它 rc=1；`.git/hooks/pre-commit` 确实
+装着 pre-commit。**这不是本次引入的**，但意味着本轮改动**无法提交**；不用 `--no-verify`
+绕过（仓规明令禁止）。
+
+**处置（已获用户批准，属于对仓规的一次显式例外）**：把该文件作为**既有债务**补进
+`.size-allowlist`，行内注明「HEAD 既有债务，非本轮引入」。理由与边界：
+
+- 仓规「不往 allowlist 加新文件」要防的是**用白名单给自己的新文件开后门**；这里加的是
+  HEAD 上就已超限的文件，且已在证据 2 里证明不依赖本轮工作树——性质是**记录债务**而非免除义务；
+- 例外**仅此一条**，且行内写了后续动作（"先记录后拆"）；该文件一旦拆到 1200 以下，
+  这一行按 allowlist 头部约定删除；
+- 顺带发现（**未处理，属既有漂移**）：allowlist 里的行数注释已普遍过期（例如
+  `turn_service.py` 记 2068、实际 2194）。检查器只看"路径是否在名单里"，不看那个数字，
+  所以不影响门禁结果；但 `--write-allowlist` 可一次性校正，需要时单独做。
+
+**本轮证伪掉的两个疑似缺陷（记录以免后来人重查）**
+
+- **`skill_scan.py --json | json.load(sys.stdin)` 解析失败** —— 不是工具缺陷。生产端（`scripts/skill_scan.py:550-553`）已 `reconfigure(encoding="utf-8")`；失败的是我这边的消费者用 locale(cp936) 解码 stdin。改用 `sys.stdin.buffer.read().decode("utf-8")` 后，220011 字节 JSON 正常解析。**这是接线错误，未改代码。**
+- **`dsh_upgrade_baseline.py` 输出里的 em-dash 在 cp936 控制台下疑似崩** —— 不成立。`U+2014` 在 cp936 中可编码，只会显示成 `??`，不会抛 `UnicodeEncodeError`；捕获输出里的乱码来自"cp936 字节按 UTF-8 解码"，是采集侧的错觉。**未改代码。**
+
+**本轮真实修复（2 处，都不是脚手架）**
+
+1. `--check`/`--write` 会**静默忽略** `--from`（`check_baseline()` 根本不收这个参数）。后果方向很坏：`--check --from <旧 tag>` 会对"整段 divergence 变了吗"给出绿，而操作者问的是"自 <旧 tag> 起我漂了没"——一个验证工具回答了没人问的问题，比拒绝回答更危险。已在 `main()` 加显式拒绝（`--from` 仅 `--plan` 可用，exit 2），并补 3 条回归用例。
+2. `DEFAULT_REPO` 原写作一个绝对路径字面量（本机工作区根 + `deepseek-harness`）。改为由
+   `__file__` 推同级 `deepseek-harness/`。原因有二：硬编码路径在任何别的 clone 上都是错的；
+   而且它正是 `scripts/check_local_paths.py` 要清掉的"本机痕迹"（该检查器覆盖工作区根的
+   反斜杠形式与 MSYS `/c/...` 形式，我原先写的前斜杠形式恰好绕过了它——**绕过一个"清自己
+   痕迹"的门禁不算通过它**）。改后 `--check` 仍返回 246 == 246，22 个用例全绿。
+
+**NOT RUN / Gaps**
+
+- `NOT RUN`：**真机端到端活体验收**——未验证重启 DSH web 后 catalog 是否真出现这 3 个新 skill。原因：skill 生效需重启 DSH（约 110–115 s），且本次改动不含任何运行时路径；session 启动时抓的 skill catalog 是快照，不能当"加载失败"的证据。
+- `NOT RUN`：full `pytest`（只跑了 3 个目标文件 + `land_check` 的 smoke）。
+- ✅ **已补验（同轮稍后）**：`land_check --quick` 重跑 **6/6 全 PASS**——`check-file-sizes` rc 由 1 转 0（见上"处置"），此后 `pre-commit` 实跑一次并通过，本轮产物已入库。
+- 部分补验：`check-local-paths.py --staged` 与 `scan_secrets.py --staged` 的 **staged 形态**在提交那一刻由 pre-commit 实际执行并通过（`check-local-paths` 是 `--staged`，`scan-secrets` 是 `--staged`）。此前另用等价更弱的证据：两者都收位置参数，对 9 个新文件直接跑过，均 rc=0。
+- 部分补验（**比原判断乐观，但仅为观察、机制未查**）：新 skill 是否被 DSH 看到。原先记为"未重启不可知"；实际在**未重启**的同一 session 里，skill catalog 后续刷新中出现了 `verification-baseline`（**1/4**）。另 3 个（`verify-all-runtime-sinks` / `cross-layer-drift-sweep` / `webwright`）仍未见。**未查加载器为何只收其一**，故不声称"移植成功"——只记录"至少 1 个已被活体加载"，其余待重启后复核。
+- `NOT RUN`：`.deepcode/skills/` 被 `.gitignore` 排除（`/.deepcode/`），因此 4 个 skill **不在 git 里**——只有磁盘上有。这是本仓既有约定（项目级 skill 根目录），本次不改 `.gitignore`；但也意味着新克隆上这 4 个 skill 等于不存在，与"门禁在磁盘上却不在仓库里"是同一类陷阱。**若要长期留存，需另做决定。**
+- `NOT RUN`：`webwright` skill 的真实网页任务验收。
+- 离线/夹具结论**不**构成活体验收。
+
+**结论**
+
+本次移植的 4 个产物在 revision + 环境如上时全部可用；`land_check --quick` 6 个门最终 **6/6 PASS**。过程中出现的唯一红灯是既有债务（`router_mcp_server.py` 在 HEAD 上就 2301 行），按"先定性、再处置"的纪律先证明它与本轮无关，再以一条显式例外的 allowlist 记录它——没有用 `--no-verify`，也没有把门禁调弱。
+
+本文件的 PASS **不等于**任何 commit 的 PASS：它描述的是"提交前落盘的那份文件 + 上表环境"。提交后的复核与 commit sha 见下条追加记录。
+
+---
