@@ -255,3 +255,37 @@ git stash pop                                   # 已复核 4 个 M 状态复原
   该钩子的判据是"路径会随提交一起旅行"，与本次内容是否敏感无关——**钩子说什么就是什么，不改弱钩子**。
 
 ---
+
+## 2026-09-19 — 调研：微软 Agent Lightning v1.0 适配性（**只读，无代码改动**）
+
+**Revision**：树 `3bd52840`，分支 `fix/acl-spawn-stall-and-test-hygiene`。
+本次**不改任何受版本管理的代码**，只新增一份调研报告；除报告与其自身外无其他文件变动。
+
+**Environment**：Windows 11 10.0.26200 / MSYS MINGW64；Python 3.14.7；`uv 0.12.9`；
+GPU `NVIDIA GeForce RTX 5080 Laptop 16303 MiB`（驱动 616.56）；32 逻辑核。
+
+**本轮采集过什么（全部只读、零安装、零状态写入）**
+
+| 探测 | 结果 | 用途 |
+|---|---|---|
+| `pip download agentlightning==1.0.1 --no-deps` + 离线解包 | 59,247 字节 `py3-none-any`；35 条目 / 27 py / **4,329 行**；入口 `agl-server` `agl-controller` | 证实「3,500 行」量级，且**未安装** |
+| `pip list` 训练栈筛查 | torch / transformers / peft / trl / vllm / deepspeed **全无** | 「本机无训练栈」的判据 |
+| `nvidia-smi` | 16,303 MiB | 「16GB 与 batch 512 / 9B GRPO 不匹配」的前提 |
+| 一手文档取证（arxiv HTML 全文 68,889 字符 + 官方 docs + vLLM 安装页 + PyPI/GitHub API） | 见报告 §1 / 附录 A | 论文**无**硬件规格（`H100`/`A100`/`CUDA`/`vLLM` 命中 0 次） |
+| 本仓词边界 grep（`core cli scripts tests docs`） | `reward` **0**、`logprob` **0**、`token_id` **0**、`credit_assignment` **0**；`rollout` 9、`trajectory` 9、`GRPO` 2 | 缺口表 |
+| 既有隔离机制审计 | `core/providers/egress.py` 只管**模型出口**；`core/network/*` 只管 **web 工具**且「空 allow-list = 全放行」（刻意历史语义） | P0 的成立依据 |
+| 边界外能力证据（`quant_trading/ml/grpo_trainer.py` 文件头） | 「已归档死链路模块 (2026-08-16) … GRPO自进化(2026-08-16取消)」 | 梯度路线在本机已被否决过一次（仅作**意图**证据，不属本仓） |
+
+**结论性判断的分级**（防止把推断读成事实）：
+- 事实：vLLM 官方明写不支持 Windows 原生；wheel 内 `controller/local_reconciler.py:190` 用
+  `os.killpg(..., signal.SIGKILL)`（Windows 上不存在）；本机无训练栈；本仓无 reward 概念。
+- **推断（非其声明）**：16GB 显存不足以复现论文配置——论文未给硬件规格，依据是
+  batch 512 / 每 prompt 4 rollout / 9B 的 GRPO 需要策略 + 参考模型 + rollout 引擎同时驻留。
+
+**门禁**：本次为纯文档改动，仍需过 `land_check.py` 六门；其中 `check-local-paths`
+按上一轮教训特别留意（报告全文不出现字面机器路径）。
+
+**NOT RUN**
+- 未实机运行 `agl-server` / `agl-controller`（本机 Windows 非其目标平台，且无训练目标模型 ⇒ 无消费者）；
+- 未验证 `hydra-core==1.3.2` / `omegaconf==2.3.0` 能否在 Python 3.14.7 上安装；
+- 未验证「隐藏 `.git` + 闭出口」在被测 run 中是否真的生效（**这正是报告 §3-P0 第 3 条要求用作弊探针补的洞**）。
