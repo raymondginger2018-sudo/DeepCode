@@ -131,7 +131,7 @@ verify-md-links 一串门禁并与每次上游合并冲突，正好是这份记�
 | 项 | 值 |
 | --- | --- |
 | 本仓分支 | `fix/acl-spawn-stall-and-test-hygiene` |
-| 入库 commit | `2e0ba158`（6 文件：`tool_guard` + `skill_scan` + scan 基线 + allowlist 那一行）<br>`62f0457b`（4 文件：upgrade 工具 + divergence 基线 + 本文件） |
+| 入库 commit | `2e0ba158`（6 文件：`tool_guard` + `skill_scan` + scan 基线 + allowlist 那一行）<br>`62f0457b`（4 文件：upgrade 工具 + divergence 基线 + 本文件正文）<br>本追加记录随**其自身那次 commit** 入库（见 `git log -- docs/verification.md` 最新一条） |
 | 提交方式 | 普通 `git commit`；pre-commit **10 个 hook 全绿**（3 个因无匹配文件 Skipped）；**未用** `--no-verify` |
 | 交叉仓 | 未变，仍 HEAD = `ad45b13c48` |
 
