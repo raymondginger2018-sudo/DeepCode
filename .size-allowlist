@@ -1,6 +1,7 @@
 # Known oversized files (repo debt). Remove a line once the file is
 # split below the limit. Regenerate with:
 #   python scripts/check_file_sizes.py --write-allowlist
+core/mcp_servers/router_mcp_server.py  # 2301 [2026-09-18: HEAD 既有债务，非本轮引入；已在 HEAD 上就超限，先记录后拆]
 core/application/turn_service.py  # 2068
 workflows/agent_orchestration_engine.py  # 2065
 core/agent_runtime/runner.py  # 2021
