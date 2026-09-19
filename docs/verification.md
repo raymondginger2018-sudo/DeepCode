@@ -296,8 +296,11 @@ GPU `NVIDIA GeForce RTX 5080 Laptop 16303 MiB`（驱动 616.56）；32 逻辑核
 
 **Revision**：本仓库树 `3bd52840`（本次**不改本仓库任何受版本管理的代码**，只新增本条目）。
 改动对象是 `DS-HARNESS` 下的 **envharness 检出**（另仓、独立 git 仓库，不属本仓库），
-落地提交 `b13e7f6`（`main`，4 文件 `+1184 -15`：`core/cheat_probe.py` 新增、
+落地提交 `d94710c`（`main`，4 文件 `+1189 -15`：`core/cheat_probe.py` 新增、
 SWE-bench bridge 接线、`tests/test_cheat_probe.py` 新增、`experiments/swebench/README.md` 增补一节）。
+该提交哈希为 `--amend` 后的最终值：首版 `b13e7f6` 落地后立刻发现 `_cheat_info()` 的 docstring
+漏了一句关键事实（它只在 `reset` 被调用，故其中 `attempts` 恒为空，真正的证据走 evaluate metrics），
+补文档后 amend ⇒ **本条目指向 amend 后的哈希**（未 push，无外部影响）。
 
 **Environment**：Windows 11 10.0.26200 / MSYS MINGW64；系统 Python 3.14.7
 （pydantic 2.13.5 / pyyaml 6.0.3 / pytest 9.1.1）；该检出自带的 `.venv` **不可用**
