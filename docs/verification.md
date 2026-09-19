@@ -165,3 +165,83 @@ verify-md-links 一串门禁并与每次上游合并冲突，正好是这份记�
 - 待办：`core/mcp_servers/router_mcp_server.py` 拆到 1200 行以下后，从 `.size-allowlist` 删掉那一行。
 
 ---
+
+## 2026-09-19 — LoopX 适配 P0/P1 落地（决策信封 + spend-after-writeback）与全量 pytest 首次定性
+
+**Revision**
+
+| 项 | 值 |
+| --- | --- |
+| 本仓 working tree | `6dc9ddcb`（branch `fix/acl-spawn-stall-and-test-hygiene`） |
+| 是否 dirty | 是：`dirty=318`（其中 `untracked=282`）。**其中本次相关只有 7 个**（4 modified + 3 untracked），其余均为既有脏文件，与本结论无关 |
+| 本次 scope | 新增 `core/schedule/should_run.py`(184) / `core/schedule/turn_transaction.py`(159)；改 `core/schedule/scheduler.py` / `core/schedule/__init__.py` / `cli/schedule_cli.py` / `tests/test_schedule.py`（合计 `+542 -14`）；新增调研报告 `docs/2026-09-19_调研-LOOPX与DEEPCODE适配评估-report.md` |
+| 触碰的运行时路径 | 有：`core/schedule/`（自唤醒调度）与 `cli/schedule_cli.py`。**默认路径不变**（新参数全为可选，`max_stagnant_runs` 默认 0 = 刹车关闭） |
+
+**Environment**
+
+| 项 | 值 |
+| --- | --- |
+| OS / arch | Windows 10.0.26200 / x64 |
+| shell | Git Bash（MSYS / MINGW64_NT-10.0-26200） |
+| Python | 3.14.7 |
+| pytest / ruff | 9.1.1 / 0.16.6 |
+| Node | v25.2.1 |
+| 关键开关 | `DEEPCODE_SYNC_LEDGER` 未设 ⇒ gate 6 SKIP（`no ledger found`） |
+| 已知环境噪声 | 一份 stash 探针（见"既有红灯定性"）用到 `git stash push -- <4 条路径>`，已 `pop` 复原并复核；本机同时有 6 个 python.exe 常驻（非本次启动） |
+
+**Gates**
+
+| Gate / 命令 | 结果 | 规模 | 备注 |
+| --- | --- | --- | --- |
+| `python scripts/land_check.py` | **PASS 6/6** | secret/size/skill/ruff/pytest/ledger | 与本次改动前基线一致（改动前也是 6/6 PASS） |
+| `pytest tests/test_schedule.py` | PASS | **31 passed**（原 8 → 31） | 原 8 个用例未改一字 ⇒ 默认路径不回归的证据；0.89s |
+| `ruff --select E4,E7,E9,F --ignore E402`（5 个本次文件） | PASS | 0 finding | **先红后绿**：`F821 Undefined name TurnReceipt`——我加了返回值注解却没导入。`from __future__ import annotations` + pytest 都看不见它（注解不求值），**只有门禁看得见**；再次印证"门禁用什么规则集，才是判据" |
+| `---max-stagnant-runs` 出现在 `--help` | PASS | — | argparse 接线生效 |
+| Rich 渲染拒绝消息（离线，无副作用） | PASS | — | `stop blocked_no_progress: no progress for 3 consecutive run(s) — replan, or ask the owner…`；`as_dict()` 七个键齐 |
+| `scan_secrets`（含在 gate 1） | PASS | — | 新文件无密钥 |
+
+**全量 pytest（本仓首次跑完，close 掉上一条目的 `NOT RUN`）**
+
+跑了两遍（`-p no:randomly`）：
+
+| 次 | 结果 | 耗时 |
+| --- | --- | --- |
+| 1 | **232 failed / 2470 passed / 24 skipped** | 721.59s |
+| 2 | **234 failed / 2468 passed / 24 skipped** | 655.25s |
+
+两次差 2 ⇒ **存在 flaky**，不要把任一次的数字当准数。失败按文件聚合（第 2 次，`-rf --tb=line`）共 38 个文件、
+其中 `quant_trading/tests/*` 5 个文件 123 条（**该目录不在本仓边界内**，见根 `AGENTS.md` 卫生段），
+`tests/*` 若干（`test_hooks.py` 32、`test_external_subagent_backend.py` 13、`test_code_mode.py` 11 为代表）。
+**落在我改动文件上的失败：0 条**（`grep -E '^FAILED (tests/test_schedule\.py|core/schedule/)'` 无匹配）。
+失败原因样本含 `ModuleNotFoundError: No module named 'core'`（子进程 sys.path 问题）——与 schedule 无关。
+
+**既有红灯定性（不靠推断，靠一次对照实验）**
+
+`tests/test_hooks.py`、`test_code_mode.py`、`test_external_subagent_backend.py` 这三个文件失败数很多，
+最容易被误当成"我改坏的"。做了一次**改动前对照**：
+
+```bash
+git stash push -m p0p1-probe -- core/schedule/scheduler.py core/schedule/__init__.py \
+    cli/schedule_cli.py tests/test_schedule.py
+pytest tests/test_hooks.py tests/test_code_mode.py tests/test_external_subagent_backend.py \
+    tests/test_schedule.py -q --tb=no          # → 56 failed, 47 passed
+git stash pop                                   # 已复核 4 个 M 状态复原
+```
+
+改动后全量跑里同样这三个文件 = 32 + 11 + 13 = **56 failed**。**56 == 56 ⇒ 既有红灯，本次未引入。**
+（`tests/test_schedule.py` 在改动前是 8 passed，改动后 31 passed，两次都全绿。）
+
+**仍未做**
+
+- `NOT RUN`：`autodream` / `loop` 的**真实模型端到端**跑（会花钱，且需要 live provider）。**离线夹具通过 ≠ 活体验收**：
+  本次"CLI 会把 `--max-stagnant-runs` 传到循环上"只由 `--help` + 单元测试 + Rich 渲染三件事支撑，
+  **没有一次真实的 `loop` 作业是靠这个刹车停下来的记录**。
+- `NOT RUN`：`quant_trading/` 与 `tests/` 那 234 条既有失败**未逐条定性**（只做了 3 个代表文件的对照）。
+  下次若要在这些目录上做"回归 vs 既有"的判断，**先补一份全量失败清单基线**，否则又是一场调查。
+- `NOT RUN`：P1 的 `spend` 钩子在 CLI 侧**尚未接线**（该 seam 目前没有真实的额度计量器），
+  即"writeback 未成功则永不 spend"这条不变量**在库里有测试、在真实 CLI 循环里还没有消费者**。
+- 待办：`core/schedule/` 已有 `monitor.py` / `outbox.py` 两个未跟踪文件（**非本次产物**，来历未查），
+  入库前需先搞清它们与本次新增的 `should_run.py` / `turn_transaction.py` 是否职责重叠。
+- 待办：上一条目遗留的 `router_mcp_server.py` 拆分行仍在 `.size-allowlist`。
+
+---

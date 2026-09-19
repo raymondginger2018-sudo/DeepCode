@@ -12,6 +12,12 @@ open (clean exit ∧ not done ∧ under the run cap). Two jobs:
         -w ./proj -t "python -m pytest -q" --every 60 --max-runs 10
 
 ``--once`` runs a single pass and exits (the default when ``--every`` is 0).
+
+``--max-stagnant-runs N`` adds the pre-turn progress brake (2026-09-19): after N
+consecutive runs that did not advance the goal's persisted status, the loop
+stops and prints a typed refusal instead of spending the rest of its run budget.
+Off by default (``0``), which keeps the old behavior exactly — see
+``core/schedule/should_run.py``.
 """
 
 from __future__ import annotations
@@ -33,6 +39,7 @@ from core.domain.thread_goal import ThreadGoalStatus
 from core.loop.autodream import consolidate_memory
 from core.schedule.keepalive import Continuation
 from core.schedule.scheduler import RunOutcome, run_scheduled
+from core.schedule.should_run import ShouldRunDecision, SpendGate
 
 _console = Console()
 
@@ -56,14 +63,26 @@ def _autodream_task(
             else "no memory"
         )
         # autodream has no terminal "goal" — it is maintenance; a clean run
-        # that changed nothing is the natural stopping point.
+        # that changed nothing is the natural stopping point. This eager
+        # heuristic is the special case of the SpendGate progress brake.
         done = not result.ran or result.notes_after == result.notes_before
-        return RunOutcome(goal_reached=done, detail=detail)
+        return RunOutcome(
+            goal_reached=done,
+            detail=detail,
+            progress_made=(
+                result.notes_after != result.notes_before if result.ran else None
+            ),
+        )
 
     return task
 
 
 def _loop_task(args) -> "callable":
+    # Progress for a durable Goal is deliberately coarse: the *persisted*
+    # status advancing between runs is the only signal this CLI can read
+    # without trusting prose. First run has nothing to compare against.
+    previous: dict[str, object] = {"status": None}
+
     async def task(run_index: int) -> RunOutcome:
         workspace = os.path.abspath(args.workspace)
         result = await run_goal(
@@ -78,9 +97,13 @@ def _loop_task(args) -> "callable":
                 max_iterations=args.max_iterations,
             )
         )
+        status = result.goal.status
+        prev_status = previous["status"]
+        previous["status"] = status
         return RunOutcome(
-            goal_reached=result.goal.status is ThreadGoalStatus.COMPLETE,
-            detail=result.goal.status.value,
+            goal_reached=status is ThreadGoalStatus.COMPLETE,
+            detail=status.value,
+            progress_made=None if prev_status is None else status != prev_status,
         )
 
     return task
@@ -115,12 +138,25 @@ def _run(args: argparse.Namespace) -> int:
             f"[grey58]({'clean' if outcome.clean_exit else 'crashed'})[/]"
         )
 
+    def on_decision(decision: ShouldRunDecision) -> None:
+        # A refusal is the interesting event: say why, and what to do next.
+        if not decision.should_run:
+            _console.print(
+                f"  [bold yellow]stop[/] {decision.state}: {decision.reason} "
+                f"[grey58]— {decision.recommended_action}[/]"
+            )
+
     outcomes = asyncio.run(
         run_scheduled(
             task,
             interval=interval,
             gate=Continuation(max_runs=max_runs),
             on_run=on_run,
+            spend_gate=SpendGate(
+                max_runs=max_runs,
+                max_stagnant_runs=max(0, args.max_stagnant_runs),
+            ),
+            on_decision=on_decision,
         )
     )
     last = outcomes[-1] if outcomes else None
@@ -148,6 +184,15 @@ def main(argv: list[str] | None = None) -> int:
         "--every", type=float, default=0, help="Interval seconds (0 = once)."
     )
     parser.add_argument("--max-runs", type=int, default=5)
+    parser.add_argument(
+        "--max-stagnant-runs",
+        type=int,
+        default=0,
+        help=(
+            "Stop early after N consecutive runs that reported no progress "
+            "(0 = off, the default)."
+        ),
+    )
     parser.add_argument("--token-budget", type=int, default=None)
     parser.add_argument(
         "--max-iterations",
