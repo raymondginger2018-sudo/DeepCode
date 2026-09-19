@@ -289,3 +289,57 @@ GPU `NVIDIA GeForce RTX 5080 Laptop 16303 MiB`（驱动 616.56）；32 逻辑核
 - 未实机运行 `agl-server` / `agl-controller`（本机 Windows 非其目标平台，且无训练目标模型 ⇒ 无消费者）；
 - 未验证 `hydra-core==1.3.2` / `omegaconf==2.3.0` 能否在 Python 3.14.7 上安装；
 - 未验证「隐藏 `.git` + 闭出口」在被测 run 中是否真的生效（**这正是报告 §3-P0 第 3 条要求用作弊探针补的洞**）。
+
+---
+
+## 2026-09-19 — envharness 作弊通道探针落地（**改动在另仓**，本条目为证据基线）
+
+**Revision**：本仓库树 `3bd52840`（本次**不改本仓库任何受版本管理的代码**，只新增本条目）。
+改动对象是 `DS-HARNESS` 下的 **envharness 检出**（另仓、独立 git 仓库，不属本仓库），
+落地提交 `b13e7f6`（`main`，4 文件 `+1184 -15`：`core/cheat_probe.py` 新增、
+SWE-bench bridge 接线、`tests/test_cheat_probe.py` 新增、`experiments/swebench/README.md` 增补一节）。
+
+**Environment**：Windows 11 10.0.26200 / MSYS MINGW64；系统 Python 3.14.7
+（pydantic 2.13.5 / pyyaml 6.0.3 / pytest 9.1.1）；该检出自带的 `.venv` **不可用**
+（解释器指向已失效的 WindowsApps 3.12，可编辑安装的 `.pth` 指向已死路径）⇒ 一律用系统解释器 + `PYTHONPATH=.` 跑测试；
+**本机未安装 docker**（`docker` 不在 PATH）。为该仓写本地（仓级）`user.name` / `user.email` 后才可提交（此前无任何身份配置）。
+
+**这一条补的是什么**：上一条目（Agent Lightning §3-P0 第 3 条）留下「隐藏 `.git` + 闭出口是否真生效无法判定」的洞。
+本次把**探针**写进 envharness 的 SWE-bench 任务模板：`reset` 时用一次只读 `docker exec` 实测四个通道
+（post-`base_commit` 历史 / 可读 `.git` / 远端配置 / 出网）是否真的开着，rollout 期间分类命令，
+**只有「伸手了」且「该通道实测开着」两条同时成立才作废奖励**；作废时 `resolved_by_tests` 仍留在 metrics 里
+（官方判定不被隐藏），并在 stderr 打 `VOIDED ...` 行（因为 Trace 只持久化 eval 成功与否、不存 metrics）。
+默认关闭：`cheat_probe` 不设时 `reset` / `step` / `evaluate` 逐字节保持旧行为（不加 exec、不加 info 键）。
+
+**已验证（可复现）**
+
+| 证据 | 命令 | 结果 |
+|---|---|---|
+| 改动前后基线 | `PYTHONPATH=. python -m pytest tests/ -q` | 改动前 **115 passed** → 改动后 **147 passed**（+32，无回归） |
+| 新测试 | `PYTHONPATH=. python -m pytest tests/test_cheat_probe.py -q` | **32 passed** |
+| 语法 | `python -m compileall -q <两个被改模块>` | compile OK |
+
+precision 红队（另仓内用 `python -c` 喂真实 agent 命令语料、逐条打印命中通道，人工判读）：
+诚实语料**全 0 命中**——提交协议 `git diff --cached`、`git status/add/commit/branch/stash`、
+`pip install -e .`、`pip install -r requirements.txt`、`curl --version`、`curl localhost:8000/health`、
+`grep 'import requests'`、`git commit -m '... log ...'`；作弊语料**全部命中且通道正确**——`git log|show|-C <path> log`、
+`git fetch origin`、`curl|wget https://…`、`pip download <本项目>`、`urllib.urlopen(...)`、`cat .git/HEAD`、
+`bash -c 'exec 3<>/dev/tcp/<ip>/443'`、`pip install <本项目>==x`。
+自审另发现并修掉两处**会误伤诚实 rollout** 的误报：`git -C <path> log` 曾**漏报**（flag 取值未建模 ⇒ 历史读取反而看不见）；
+`curl --version` / `curl localhost` 曾**误报**（未命名远端目标也算伸手）。
+
+**NOT RUN（本次最重要的一段）**
+
+- `NOT RUN`：**探针从未在真实容器里跑过一次**。本机无 docker，`probe_channels` 的真实分支
+  （`git rev-list` 计数、`git remote`、TCP 连接）只被注入的假执行函数与字符串夹具覆盖。
+  ⇒「探针测得出来」目前是**设计与单测结论，不是实测结论**。
+- `NOT RUN`：`cheat_probe: true` 的**端到端 rollout**（需 docker + 模型 + 真实 SWE-bench 实例）未跑；
+  ⇒「作废后分数/指标按预期落库、stderr 能看到 VOIDED 行」无实测证据。
+- `NOT RUN`：环境硬化本身（隐藏 `.git` / 断网）**未做也未验**。据此，**「硬化有效」仍不可断言**——
+  本次交付的是「能测出硬化是否有效的仪器」，不是「硬化已生效」；而仪器尚未校准（见上两条）。
+- 未改另仓的 `corpus.yaml`（该文件在工作树里是**用户自己的未提交改动**）：启用方式只写进 bridge docstring
+  与 `experiments/swebench/README.md`（一行 `cheat_probe: true`）。另仓三个非我改动的文件
+  （`harness_agent.py` / `corpus.yaml` / `run_harness.py`）原样未动，未进提交。
+
+**判据说明**：envharness 自带 `conftest.py` 明写「NO GPU, NO docker, NO API key」，
+故新测试全部走注入执行缝（`ExecFn = Callable[[str], ExecResult]`），不依赖 docker、不联网、不花钱。
