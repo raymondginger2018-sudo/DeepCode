@@ -346,3 +346,62 @@ precision 红队（另仓内用 `python -c` 喂真实 agent 命令语料、逐�
 
 **判据说明**：envharness 自带 `conftest.py` 明写「NO GPU, NO docker, NO API key」，
 故新测试全部走注入执行缝（`ExecFn = Callable[[str], ExecResult]`），不依赖 docker、不联网、不花钱。
+
+---
+
+## 2026-09-19（追加）— 本机 CI 复现作业的**真实结论**：lint/secret-scan/package/audit 有数据，test 无裁决
+
+**Environment**：Windows 11（`LAPTOP-7G6AG43E`，MINGW64/git-bash，`core.autocrlf=true`）；
+仓库根 `<repo-root>`（本仓 = HKUDS/DeepCode 本地开发副本），用户工作树有 ~311 项未提交改动；
+Python 3.14.7（作业各自建 venv 3.12/3.13/3.14）；node v25.2.1；
+**无 Docker、无 WSL2**（本轮最大能力缺口，决定了下半张表的 NOT RUN）；
+本机复现脚本与日志落在**仓外个人层** `~/ci-tools/`（`run-*.sh` + `logs/job-*.log`）；
+lint/package 类作业跑在**另一个干净 worktree @21acd253**（不是用户的脏树）。
+
+**已验证（可复现）**
+
+| 证据 | 命令 | 结果 |
+|---|---|---|
+| lint 作业（干净 worktree @21acd253） | `pre-commit run --all-files --show-diff-on-failure` | 报出的 **10 个 hook 里 5 红**：trailing-whitespace / end-of-file-fixer / ruff / ruff-format / check-file-sizes（前两者是"已修正文件"型）；绿：fix-requirements / actionlint / scan-secrets / skill-audit / check-local-paths；`precommit_rc=1`。**全文里 `check-manifest` 出现 0 次** ⇒ 实测证实：声明 `stages: [manual]` 的 hook **不被 `--all-files` 触发** |
+| secret-scan 作业 | `gitleaks git --redact --no-banner --exit-code 1`（8.30.1） | 688 commits / 191.49 MB / 8.75 s，**leaks found: 6**，`gitleaks_rc=1` |
+| package 作业 | 构建 + `python scripts/verify_python_distribution.py` | **假绿已实测复现**：`_readerthread → buffer.append(fh.read()) → UnicodeDecodeError: 'gbk' codec can't decode byte 0x91`，**紧接着**打印 `Verified deepcode-hku 2.2.0` 且 `verify_rc=0`（详见判据说明） |
+| dependency-audit 作业（12 步） | `npm ci` / `npm audit` / sbom / venv / pip / pip-audit / rust sidecar / licenses | `npmci=0` **`npmaudit=1`** `sbom=0` `venv=0` `pipup=0` `install=0` `pipcheck=0` `auditpy=0` `sidecar_setup=0` `audit_sidecar=0` **`cargoaudit=127`**（`cargo-audit: command not found`）；licenses 步复跑时仍在执行 |
+| act（本机近似 CI 的执行器） | `~/ci-tools/bin/act.exe --version` / `act -l` / `act -n -j test` | 0.2.89；`-l` 纯本地解析 workflow 正常；`-n -j test` ⇒ `Couldn't get a valid docker connection: no DOCKER_HOST and an invalid container socket ''`，rc=1 并转为交互式提问镜像尺寸 ⇒ **无 Docker 则一个 job 都执行不了** |
+| 向导交付物（供人执行） | `~/ci-tools/wizard-docker-wsl2.sh` | `bash -n` OK、**字节法 CRLF=0**（295 行全 LF）、7 个 stage、库区 1–181 行与模板**逐字节一致**（除行尾） |
+| CRLF 清扫（**用字节法复核**，不用 grep） | `python -c "d=open(f,'rb').read(); print(d.count(b'\r\n'))"`；`git ls-files --eol <f>` | tracked `*.sh` **全为 LF**（与 `.gitattributes` 的 `*.sh text eol=lf` 一致；该文件自身实测 `i/lf w/crlf`）；技能目录两处 CRLF 模板已归一**并复验 CRLF=0**（`wizard/template.sh` 原 204 行全带 CR、`diagnosing-bugs/scripts/hitl-loop.template.sh` 原 44 行全带 CR；备份后缀 `.bak-20260919-161457-pre-lf`）；本轮编辑过的三个文件（SKILL.md / reference.md / 本文件）**CRLF 均为 0**；`~/ci-tools/*.sh`（含向导）**CRLF 均为 0** |
+| **仪器事故：`grep` 查 CR 无判别力**（本轮第二个"判据自己坏掉"） | 正负对照：一个已知 CRLF 文件 + 一个已知 LF 文件各跑一次 | `grep -c $'\r'` 对两者**都返回行数**（模式里的 CR 被剥成空模式 ⇒ 匹配每一行）；`grep -cP '\r$'` 对两者**都返回 0** ⇒ 两种写法**零判别力**（一个恒真、一个恒假），**比误报更坏**（它会让人放心）。故 CRLF 判据一律用**字节法** / tracked 文件的 `git ls-files --eol` / `cat -A` 的 `^M$`；**任何仪器都必须先在正负对照上校准**（两者结果必须不同） |
+| 本轮**自己脚本**的三个 bug（已修） | 同上日志 | ① `cmd \| tail; echo $?` 读到的是管道尾环退出码（红→绿）；② 未引号路径 + 同名 0 字节残留文件 ⇒ ENOEXEC 兜底 ⇒ `syntax error near unexpected token '('`(**rc=2**)，伪装成测试失败；③ 作业继承调用方 cwd ⇒ 4 条 `FileNotFoundError: ci-tree/desktop/pyproject.toml`，环境错伪装成测试红 |
+
+**NOT RUN（本轮最重要的一段：没有裁决的部分）**
+
+- `NOT RUN`：**test 作业（py3.12/3.13/3.14）没有任何结论**。py3.12 复跑到 16:17 时为 **16%**
+  （其间约 7 个 `F`），py3.13/3.14/windows-lifecycle 的日志仍是**首次 void run**（真因是我的脚本 bug，
+  与测试本身无关）⇒ 必须复跑。**在这个状态下，任何"测试红/绿"的引用都不成立。**
+- `NOT RUN`：`cargo audit`——本机无 `cargo-audit`（CI 有），rust sidecar 的依赖告警**未复现**。
+- `NOT RUN`：licenses 步（`npm run audit:licenses`）复跑时仍在执行，无结论。
+- `NOT RUN`：所有**容器级**步骤与 `act -j <job>` 真跑——无 Docker（见上表 act 行）。
+- `NOT RUN`：向导的**执行**——它本来就是给人跑的（装 WSL2 内核需管理员权限 + 重启一次，
+  装 Docker Desktop 需交互式安装器），本机 WSL2/Docker 仍然缺席。
+- `NOT RUN`：gitleaks 那 6 条与 CI 侧的 6 条**是否同一批**：未逐条比对（只比对了个数）。
+- `NOT RUN`：修 `scripts/verify_python_distribution.py`——本轮只做**定性 + 留证**，**未改**该 tracked 文件。
+- 有意不做：在**用户的脏工作树**上跑 `pre-commit run --all-files`——它带 fixer 语义，
+  会改写用户 ~311 项未提交改动里的文件。改用**另建干净 worktree** 跑 lint/package（保真且无害）。
+
+**判据说明**
+
+- **"act 装好了" ≠ "能跑 job"**：`act -l` 只解析 workflow 文件（纯本地），执行任何 job 都要 Docker daemon；
+  实测报错 `no DOCKER_HOST and an invalid container socket ''`。本机 CI 复现的**能力边界**就在这里。
+- **假绿通道（模式 1 变体 3）**：`scripts/verify_python_distribution.py:266-275` 的
+  `subprocess.run(..., capture_output=True, text=True, check=True)` **没有 `encoding=`** ⇒ `text=True`
+  取 locale（本机 cp936/gbk），解码在 `_readerthread` 里发生；含 gbk 不可解码字节时该线程死掉、
+  **异常不回主流程**，`communicate()` 给出空/部分 stdout，而 `check=True` **只看 returncode**
+  ⇒ 子进程 rc=0 时脚本照常 exit 0。**这是实测**（package 作业日志里 `UnicodeDecodeError` 与
+  `verify_rc=0` 相邻）。修法：显式 `encoding="utf-8", errors="replace"` +
+  **断言关键输出非空**（观察者必须自证读到了东西）。
+- **本机复现的"作业红"只对它跑的那个 revision/环境成立**：lint 的 5 红出现在**干净 worktree @21acd253**，
+  与用户脏树无关，**不得外推**为"CI 现在红"；要下这个断言必须再对 CI 侧日志做同 revision 比对（未做）。
+- **`eol=lf` 的管辖权边界**：`.gitattributes`（文件自身也是 CRLF，但 git 解析属性时会剥掉行尾 CR，
+  下游证据 = `git ls-files '*.sh'` 检出物全为 LF）只治 **tracked** 文件；`.deepcode/` 被 `.gitignore`
+  覆盖 ⇒ 属性与门禁都够不到它，CRLF 的生存空间正好在那里（同模式 27：判据是**门的输入集合**）。
+- **退出码要看对的那一环**：`cmd | tail` 之后的 `$?` 是管道尾环的 ⇒ 红会被读成绿；
+  本轮三处脚本 bug 的共同教训是：**"测试失败"这四个字先别信，看报错指向的是不是自己的命令/环境。**
