@@ -123,3 +123,45 @@ verify-md-links 一串门禁并与每次上游合并冲突，正好是这份记�
 本文件的 PASS **不等于**任何 commit 的 PASS：它描述的是"提交前落盘的那份文件 + 上表环境"。提交后的复核与 commit sha 见下条追加记录。
 
 ---
+
+## 2026-09-18（追加）— 入库结果与两条环境级发现
+
+**Revision**
+
+| 项 | 值 |
+| --- | --- |
+| 本仓分支 | `fix/acl-spawn-stall-and-test-hygiene` |
+| 入库 commit | `2e0ba158`（6 文件：`tool_guard` + `skill_scan` + scan 基线 + allowlist 那一行）<br>`62f0457b`（4 文件：upgrade 工具 + divergence 基线 + 本文件） |
+| 提交方式 | 普通 `git commit`；pre-commit **10 个 hook 全绿**（3 个因无匹配文件 Skipped）；**未用** `--no-verify` |
+| 交叉仓 | 未变，仍 HEAD = `ad45b13c48` |
+
+**发现 1（阻塞级，属环境不属代码）：本仓此前任何 commit 都可能卡在 Go 代理上**
+
+`.pre-commit-config.yaml` 的 `actionlint` 是 **golang 语言** hook，首次使用要 `go install ./...` 拉依赖。
+而本机 **`proxy.golang.org` 在 IPv4 与 IPv6 上都超时**（对照：`github.com` / `pypi.org` /
+`registry.npmjs.org` / `goproxy.cn` 均 200）。后果与提交内容无关：**每次 commit 都先卡在
+"Installing environment for actionlint" 然后失败**——这会让"门禁报红"看起来像自己改坏了。
+
+处置：提交时给 `GOPROXY=https://goproxy.cn,direct GOSUMDB=off`。**这是把门禁救活，不是绕过它**：
+该 hook 在两次 commit 里都真的执行了，结论是 `(no files to check)`（它只认 workflow 文件）。
+**不建议**改用它法 `SKIP=actionlint` 做常规手段——那才是跳过门禁。
+
+**发现 2：首次提交时 `ruff-format` 会就地重写新文件**
+
+`ruff`/`ruff-format`（`args: [--fix]`）对未格式化文件会改盘，于是第一次 `git commit` 以
+"files were modified by this hook" 结束——**这是 hook 在正常工作，不是失败**。重排后重跑：
+167 passed / 1 skipped；`ruff check` + `ruff format --check` 全绿；`--check` 仍 246 == 246。
+
+**观察（非结论）：新 skill 的活体可见性**
+
+在**未重启** DSH 的同一 session 里，skill catalog 刷新后出现了 `verification-baseline`（4 个中的 1 个），
+另 3 个未见。**未查加载器机制**，故不据此声称"移植成功"。
+
+**仍未做**
+
+- `NOT RUN`：full `pytest`（累积只跑了 4 个目标文件，未跑全库）。
+- `NOT RUN`：`webwright` 的真实网页任务验收。
+- `NOT RUN`：`.deepcode/skills/` 仍被 `.gitignore` 排除 ⇒ 4 个新 skill **不入库**，新克隆上不存在。
+- 待办：`core/mcp_servers/router_mcp_server.py` 拆到 1200 行以下后，从 `.size-allowlist` 删掉那一行。
+
+---
