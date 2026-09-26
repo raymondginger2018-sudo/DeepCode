@@ -15,11 +15,17 @@ away all of its accumulated context.
 
 Denied and failed calls count too — a model hammering a call the permission
 gate keeps rejecting is exactly the loop worth interrupting.
+
+``observe`` returns the reminder text because that is what the model reads.
+``observe_event`` returns the same crossing as a typed event, so a caller that
+needs to *act* on a loop (not just narrate it) reads ``gentle``/``count`` instead
+of matching on the reminder string.
 """
 
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from typing import Any
 
 # Run lengths that trigger a reminder. The first threshold gets the gentle
@@ -84,6 +90,22 @@ def _validated(thresholds: tuple[int, ...] | list[int]) -> tuple[int, ...]:
     return tuple(sorted(values))
 
 
+@dataclass(frozen=True, slots=True)
+class RepeatEvent:
+    """One threshold crossing, as a fact rather than as prose.
+
+    ``observe`` returns the reminder because that is what the model reads;
+    ``observe_event`` returns this so a caller does not have to parse the reminder
+    string to learn which tier fired and how deep the run is. ``gentle`` marks the
+    first threshold — the nudge. Every later threshold is a measured loop.
+    """
+
+    tool_name: str
+    count: int
+    reminder: str
+    gentle: bool
+
+
 class RepeatCallTracker:
     """One run's consecutive-repeat chain and its escalation state."""
 
@@ -110,15 +132,35 @@ class RepeatCallTracker:
         A different call (name or canonical arguments) restarts the chain at
         one, so only genuinely consecutive repeats escalate.
         """
+        event = self.observe_event(tool_name, arguments)
+        return event.reminder if event is not None else None
+
+    def observe_event(self, tool_name: str, arguments: Any) -> RepeatEvent | None:
+        """Advance the chain for one call; return the typed event it earned, if any.
+
+        The same crossing ``observe`` reports as prose, as a fact: which tier fired
+        and how deep the run is. A caller that needs to *act* on a loop — treat a
+        measured repeat as a boundary worth compacting at — reads ``gentle``/``count``
+        instead of matching on the reminder string.
+        """
         canonical = _canonicalize(arguments)
         key = (tool_name, canonical)
         self._count = self._count + 1 if key == self._key else 1
         self._key = key
         if self._count not in self._threshold_set:
             return None
-        if self._count == self._thresholds[0]:
-            return _GENTLE_REMINDER
-        return _detailed_reminder(tool_name, self._count, self._preview(canonical))
+        gentle = self._count == self._thresholds[0]
+        reminder = (
+            _GENTLE_REMINDER
+            if gentle
+            else _detailed_reminder(tool_name, self._count, self._preview(canonical))
+        )
+        return RepeatEvent(
+            tool_name=tool_name,
+            count=self._count,
+            reminder=reminder,
+            gentle=gentle,
+        )
 
     def _preview(self, canonical: str) -> str:
         if len(canonical) <= self._preview_chars:
@@ -127,4 +169,4 @@ class RepeatCallTracker:
         return f"{canonical[: self._preview_chars]}… (+{omitted} more chars)"
 
 
-__all__ = ["DEFAULT_THRESHOLDS", "RepeatCallTracker"]
+__all__ = ["DEFAULT_THRESHOLDS", "RepeatCallTracker", "RepeatEvent"]

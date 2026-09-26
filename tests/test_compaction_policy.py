@@ -7,6 +7,7 @@ import json
 import pytest
 
 from core.agent_runtime.compaction_policy import (
+    REPEAT_LOOP_KIND,
     BoundarySignal,
     CompactionClock,
     CompactionEconomics,
@@ -25,7 +26,10 @@ def _plan_turn(plan: str, *, call_id: str = "call-1") -> dict:
             {
                 "id": call_id,
                 "type": "function",
-                "function": {"name": "update_plan", "arguments": json.dumps({"plan": plan})},
+                "function": {
+                    "name": "update_plan",
+                    "arguments": json.dumps({"plan": plan}),
+                },
             }
         ],
     }
@@ -84,12 +88,17 @@ def test_estimate_economics_prices_both_costs_explicitly():
 
 def test_estimate_economics_validates_cache_fraction():
     with pytest.raises(ValueError, match="cache_penalty_fraction"):
-        estimate_economics(prompt_tokens=1, budget_tokens=10, cache_penalty_fraction=2.0)
+        estimate_economics(
+            prompt_tokens=1, budget_tokens=10, cache_penalty_fraction=2.0
+        )
 
 
 def test_projected_pressure_uses_growth():
     economics = CompactionEconomics(
-        prompt_tokens=50_000, budget_tokens=BUDGET, growth_per_turn=10_000, remaining_turns=3
+        prompt_tokens=50_000,
+        budget_tokens=BUDGET,
+        growth_per_turn=10_000,
+        remaining_turns=3,
     )
     assert economics.pressure_fraction == pytest.approx(0.5)
     assert economics.projected_pressure_fraction == pytest.approx(0.8)
@@ -154,7 +163,10 @@ def test_malformed_plan_arguments_are_ignored():
         {
             "role": "assistant",
             "tool_calls": [
-                {"id": "x", "function": {"name": "update_plan", "arguments": "{not json"}}
+                {
+                    "id": "x",
+                    "function": {"name": "update_plan", "arguments": "{not json"},
+                }
             ],
         }
     ]
@@ -168,7 +180,10 @@ def test_other_tools_are_not_boundaries():
             "tool_calls": [
                 {
                     "id": "x",
-                    "function": {"name": "bash", "arguments": json.dumps({"command": "ls"})},
+                    "function": {
+                        "name": "bash",
+                        "arguments": json.dumps({"command": "ls"}),
+                    },
                 }
             ],
         }
@@ -198,14 +213,19 @@ def test_rule_no_reclaim_holds():
     economics = CompactionEconomics(
         prompt_tokens=50_000, budget_tokens=BUDGET, expected_reduction=0.0
     )
-    decision = CompactionClock().evaluate(economics, BoundarySignal("plan_completed", "e"))
+    decision = CompactionClock().evaluate(
+        economics, BoundarySignal("plan_completed", "e")
+    )
     assert not decision.compact
     assert any("reclaims zero tokens" in reason for reason in decision.reasons)
 
 
 def test_rule_too_little_reclaim_holds():
     economics = CompactionEconomics(
-        prompt_tokens=3_000, budget_tokens=BUDGET, expected_reduction=0.5, rewrite_tokens=0
+        prompt_tokens=3_000,
+        budget_tokens=BUDGET,
+        expected_reduction=0.5,
+        rewrite_tokens=0,
     )
     assert economics.reclaimed_tokens == 1_500
     decision = CompactionClock(min_reclaimed_tokens=2_000).evaluate(
@@ -239,7 +259,9 @@ def test_rule_repayment_holds_when_the_horizon_is_too_short():
     boundary = BoundarySignal("plan_completed", "all done")
     decision = CompactionClock().evaluate(economics, boundary)
     assert not decision.compact
-    assert any("repays" in reason or "required" in reason for reason in decision.reasons)
+    assert any(
+        "repays" in reason or "required" in reason for reason in decision.reasons
+    )
 
 
 def test_rule_repayment_compacts_at_a_boundary_when_it_pays():
@@ -308,9 +330,11 @@ def test_decision_serialises_for_the_ledger():
     economics = estimate_economics(
         prompt_tokens=60_000, budget_tokens=BUDGET, remaining_turns=6
     )
-    payload = CompactionClock().evaluate(
-        economics, BoundarySignal("plan_completed", "done")
-    ).to_dict()
+    payload = (
+        CompactionClock()
+        .evaluate(economics, BoundarySignal("plan_completed", "done"))
+        .to_dict()
+    )
     assert payload["compact"] is True
     assert payload["mechanism_activated"] is True
     assert payload["boundary"]["kind"] == "plan_completed"
@@ -419,3 +443,75 @@ def test_runner_seam_cannot_block_the_pressure_path():
     spec = _spec(compaction_clock=CompactionClock())
     messages = [{"role": "user", "content": "no plan"} for _ in range(6)]
     assert runner._boundary_compaction_due(spec, messages, 95_000, BUDGET) is True
+
+
+# --------------------------------------------------------------------------
+# Declared boundaries: signals the harness owns and the history cannot show
+# --------------------------------------------------------------------------
+
+
+def _declared_boundary() -> BoundarySignal:
+    return BoundarySignal(REPEAT_LOOP_KIND, "repeat guard: probe repeated 5x unchanged")
+
+
+def test_evaluate_history_uses_an_extra_boundary_when_the_history_has_none():
+    """A harness-declared boundary stands in when the history has none.
+
+    A repeat loop leaves no trace in the history that says "this is a good place
+    to rewrite" — the agent is still mid-task. The guard knows it, so it declares
+    the boundary itself.
+    """
+    economics = estimate_economics(
+        prompt_tokens=60_000, budget_tokens=BUDGET, remaining_turns=6
+    )
+    decision = CompactionClock().evaluate_history(
+        [{"role": "user", "content": "just looping"}],
+        economics,
+        extra_boundary=_declared_boundary(),
+    )
+    assert decision.compact
+    assert decision.boundary is not None
+    assert decision.boundary.kind == REPEAT_LOOP_KIND
+
+
+def test_evaluate_history_prefers_a_plan_boundary_over_extra():
+    """The agent's own plan describes its work better than an out-of-band signal."""
+    economics = estimate_economics(
+        prompt_tokens=60_000, budget_tokens=BUDGET, remaining_turns=6
+    )
+    messages = [
+        {"role": "user", "content": "do the thing"},
+        _plan_turn(_done("a", "b"), call_id="call-1"),
+    ]
+    decision = CompactionClock().evaluate_history(
+        messages, economics, extra_boundary=_declared_boundary()
+    )
+    assert decision.compact
+    assert decision.boundary is not None
+    assert decision.boundary.kind == "plan_completed"
+
+
+def test_evaluate_history_extra_boundary_is_optional():
+    """Omitting it changes nothing — the default path stays exactly as it was."""
+    economics = estimate_economics(
+        prompt_tokens=60_000, budget_tokens=BUDGET, remaining_turns=6
+    )
+    decision = CompactionClock().evaluate_history(
+        [{"role": "user", "content": "no plan"}], economics
+    )
+    assert not decision.compact
+
+
+def test_runner_seam_accepts_an_extra_boundary():
+    """The repeat guard's loop signal is a boundary the history cannot show."""
+    runner = _runner()
+    spec = _spec(compaction_clock=CompactionClock())
+    messages = [{"role": "user", "content": "no plan"} for _ in range(6)]
+    assert (
+        runner._boundary_compaction_due(
+            spec, messages, 80_000, BUDGET, extra_boundary=_declared_boundary()
+        )
+        is True
+    )
+    # Without it the same history still holds — the declared signal is what changed.
+    assert runner._boundary_compaction_due(spec, messages, 80_000, BUDGET) is False

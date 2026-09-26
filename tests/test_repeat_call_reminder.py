@@ -9,6 +9,10 @@ The contract under test, borrowed from dsh's repeat-tool-reminder guard:
   oversized arguments cannot evade it (the cap bounds only the quote);
 - inside the runner, the reminder lands as a user message after the tool
   results of the batch that crossed the threshold.
+
+``observe`` returns prose because that is what the model reads. ``observe_event``
+returns the same fact as a typed event, so a caller that needs to *act* on a loop
+(not just narrate it) does not have to parse the reminder string.
 """
 
 from __future__ import annotations
@@ -24,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.agent_runtime.repeat_guard import RepeatCallTracker
+from core.agent_runtime.repeat_guard import RepeatCallTracker, RepeatEvent
 from core.agent_runtime.runner import AgentRunner, AgentRunSpec
 from core.agent_runtime.tools.base import Tool, tool_parameters
 from core.agent_runtime.tools.registry import ToolRegistry
@@ -185,3 +189,52 @@ def test_runner_guard_can_be_disabled() -> None:
     # which is exactly the fallback role hard stops keep.
     assert provider.saw_reminder_at is None
     assert result.stop_reason == "max_iterations"
+
+
+# ---------------------------------------------------------------------------
+# The typed event contract
+#
+# ``observe`` returns prose because that is what the model reads. Callers that
+# need to *act* on a loop (rather than talk about it) need the fact underneath
+# the prose: which tier fired, and how many identical calls have piled up. The
+# event carries both without parsing the reminder string.
+# ---------------------------------------------------------------------------
+
+
+def test_observe_event_flags_the_gentle_tier() -> None:
+    tracker = RepeatCallTracker((2, 3))
+    assert tracker.observe_event("t", {"a": 1}) is None
+    event = tracker.observe_event("t", {"a": 1})
+    assert event is not None
+    assert event.gentle is True
+    assert event.count == 2
+    assert event.tool_name == "t"
+    assert "different approach" in event.reminder
+
+
+def test_observe_event_flags_the_hard_tier() -> None:
+    tracker = RepeatCallTracker((2, 3))
+    tracker.observe_event("t", {"a": 1})
+    tracker.observe_event("t", {"a": 1})
+    event = tracker.observe_event("t", {"a": 1})
+    assert isinstance(event, RepeatEvent)
+    # Only a measured loop — the tier above the first nudge — qualifies as hard.
+    assert event.gentle is False
+    assert event.count == 3
+
+
+def test_observe_event_is_none_between_thresholds() -> None:
+    tracker = RepeatCallTracker((2, 3))
+    tracker.observe_event("t", {"a": 1})
+    tracker.observe_event("t", {"a": 1})
+    tracker.observe_event("t", {"a": 1})
+    assert tracker.observe_event("t", {"a": 1}) is None
+
+
+def test_observe_still_returns_the_reminder_text() -> None:
+    """``observe`` is the model-facing view and must not change shape."""
+    tracker = RepeatCallTracker((2,))
+    assert tracker.observe("t", {"a": 1}) is None
+    reminder = tracker.observe("t", {"a": 1})
+    assert isinstance(reminder, str)
+    assert "different approach" in reminder

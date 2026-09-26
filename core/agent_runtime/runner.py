@@ -32,6 +32,8 @@ from core.agent_runtime.compaction import (
     CompactionStrategy,
 )
 from core.agent_runtime.compaction_policy import (
+    REPEAT_LOOP_KIND,
+    BoundarySignal,
     CompactionClock,
     estimate_economics as _estimate_compaction_economics,
 )
@@ -454,7 +456,12 @@ class AgentRunner:
     async def run(self, spec: AgentRunSpec) -> AgentRunResult:
         hook = spec.hook or AgentHook()
         _run_start = __import__("time").perf_counter()
-        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
             from loguru import logger as _lg
 
             _lg.info("perf-phase run-entry")
@@ -471,6 +478,10 @@ class AgentRunner:
             if spec.repeat_call_thresholds is not None
             else None
         )
+        # Armed when the repeat guard proves a loop; consumed by the next compaction
+        # decision. The loop leaves no plan update behind, so the history cannot
+        # show it — the harness has to declare it (see compaction_policy).
+        repeat_boundary: BoundarySignal | None = None
         empty_content_retries = 0
         length_recovery_count = 0
         overflow_recoveries = 0
@@ -583,7 +594,11 @@ class AgentRunner:
                 spec,
                 messages,
                 response_observer=record_compaction_response,
+                extra_boundary=repeat_boundary,
             )
+            # Consume the loop signal: it buys one early compaction per threshold
+            # crossing. The tracker re-arms it at the next threshold.
+            repeat_boundary = None
 
             messages_for_model = self._request_view(
                 spec, messages, iteration=current_iteration
@@ -594,7 +609,9 @@ class AgentRunner:
             )
             await hook.before_iteration(context)
             await hook.before_model_request(context)
-            if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+            if __import__("os").environ.get(
+                "DEEPCODE_PERF_LOG", ""
+            ).strip().lower() in {"1", "true", "yes", "on"}:
                 from loguru import logger as _lg2
 
                 _lg2.info(
@@ -614,7 +631,9 @@ class AgentRunner:
             # Perf/prefix breakdown (P0-2/P2-7): what makes up each prompt —
             # tool schemas vs system/env block vs conversation. Only when
             # DEEPCODE_PERF_LOG=1 (measure, then tune).
-            if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+            if __import__("os").environ.get(
+                "DEEPCODE_PERF_LOG", ""
+            ).strip().lower() in {"1", "true", "yes", "on"}:
                 from loguru import logger as _lg
 
                 _json = __import__("json")
@@ -702,14 +721,16 @@ class AgentRunner:
                     # exactly the loop worth interrupting. The reminder rides
                     # a user message AFTER the results, so the model reads
                     # what happened and then why it should change course.
-                    reminders = [
-                        reminder
+                    events = [
+                        event
                         for tc in response.tool_calls
-                        if (reminder := repeat_tracker.observe(tc.name, tc.arguments))
+                        if (
+                            event := repeat_tracker.observe_event(tc.name, tc.arguments)
+                        )
                         is not None
                     ]
-                    if reminders:
-                        reminder_text = "\n\n".join(reminders)
+                    if events:
+                        reminder_text = "\n\n".join(e.reminder for e in events)
                         messages.append(
                             {
                                 "role": "user",
@@ -717,6 +738,19 @@ class AgentRunner:
                             }
                         )
                         self._note_context(spec, reminder_text, "repeat_guard")
+                        # Only a *measured* loop — past the first gentle nudge —
+                        # is evidence the turn is stuck; the first nudge is just
+                        # a hint and must not license a rewrite on its own. Armed
+                        # here, consumed by the next compaction decision, so one
+                        # crossing buys at most one early compaction.
+                        if any(not e.gentle for e in events):
+                            repeat_boundary = BoundarySignal(
+                                REPEAT_LOOP_KIND,
+                                (
+                                    f"repeat guard: {events[-1].tool_name} "
+                                    f"repeated {events[-1].count}x unchanged"
+                                ),
+                            )
                 if fatal_error is not None:
                     error = f"Error: {type(fatal_error).__name__}: {fatal_error}"
                     final_content = error
@@ -1523,7 +1557,9 @@ class AgentRunner:
         return self._anomaly_profile
 
     @staticmethod
-    def _declared_tool_schema(spec: AgentRunSpec, name: str) -> Mapping[str, Any] | None:
+    def _declared_tool_schema(
+        spec: AgentRunSpec, name: str
+    ) -> Mapping[str, Any] | None:
         """The tool's live JSON Schema, or ``None`` when it cannot be resolved.
 
         The screen prefers the real schema over its built-in snapshot (it only
@@ -1847,8 +1883,13 @@ class AgentRunner:
         messages: list[dict[str, Any]],
         *,
         response_observer: Callable[[LLMResponse], Awaitable[None]] | None = None,
+        extra_boundary: BoundarySignal | None = None,
     ) -> list[dict[str, Any]]:
         """Relieve context pressure with the cheapest sufficient measure.
+
+        ``extra_boundary`` is a boundary the history cannot show — a measured
+        repeat-call loop, say, leaves no plan update behind. It only ever
+        *permits* the below-pressure path: the clock's economics still decide.
 
         The ladder (dsh's ordering): pressure gate → model-free prune of
         oversized tool results → remeasure → only if still over pressure,
@@ -1872,7 +1913,7 @@ class AgentRunner:
         if estimate is None:
             return messages
         if estimate <= trigger and not self._boundary_compaction_due(
-            spec, messages, estimate, budget
+            spec, messages, estimate, budget, extra_boundary=extra_boundary
         ):
             return messages
 
@@ -1894,7 +1935,7 @@ class AgentRunner:
                 if estimate is None:
                     return messages
                 if estimate <= trigger and not self._boundary_compaction_due(
-                    spec, messages, estimate, budget
+                    spec, messages, estimate, budget, extra_boundary=extra_boundary
                 ):
                     return messages
 
@@ -1993,6 +2034,8 @@ class AgentRunner:
         messages: list[dict[str, Any]],
         estimate: int,
         budget: int,
+        *,
+        extra_boundary: BoundarySignal | None = None,
     ) -> bool:
         """Ask the boundary clock for permission to compact *below* pressure.
 
@@ -2002,6 +2045,11 @@ class AgentRunner:
         ``update_plan`` closing or advancing a step) permits the rewrite early —
         but only if the reclaim repays the summarization round trip and the
         prefix-cache invalidation it causes. See ``compaction_policy``.
+
+        ``extra_boundary`` is a harness-declared boundary the history cannot
+        show — a measured repeat-call loop leaves no plan update behind. It is
+        only a *fallback*: when the history has a boundary of its own, the
+        agent's plan describes its work better than an out-of-band signal does.
 
         ``growth_per_turn`` is left at zero: the runner does not track prompt
         growth between turns, and inventing a number would let the clock's
@@ -2018,7 +2066,9 @@ class AgentRunner:
             budget_tokens=budget,
             remaining_turns=spec.compaction_horizon_turns,
         )
-        decision = clock.evaluate_history(messages, economics)
+        decision = clock.evaluate_history(
+            messages, economics, extra_boundary=extra_boundary
+        )
         if not decision.compact:
             logger.debug(
                 "Boundary clock held compaction for {}: {}",

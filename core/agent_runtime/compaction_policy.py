@@ -48,6 +48,7 @@ from typing import Any, Mapping, Sequence
 
 __all__ = [
     "PLAN_TOOL_NAME",
+    "REPEAT_LOOP_KIND",
     "BoundarySignal",
     "CompactionClock",
     "CompactionDecision",
@@ -57,6 +58,12 @@ __all__ = [
 ]
 
 PLAN_TOOL_NAME = "update_plan"
+
+# Boundary kind for a measured repeat-call loop (``core.agent_runtime.repeat_guard``).
+# The plan boundary is read out of the history; this one is declared by the harness,
+# because a loop leaves no plan update behind. It is only ever a *fallback*: an
+# agent's own plan describes its work better than an out-of-band signal does.
+REPEAT_LOOP_KIND = "repeat_call_loop"
 
 # ``- [x] do the thing`` / ``* [ ] later`` — the plan format ``update_plan``
 # accepts. Checked case-insensitively on the ``x`` because a model may write
@@ -315,7 +322,12 @@ class CompactionDecision:
 
     @property
     def mechanism_activated(self) -> bool:
-        return self.compact and self.reason in (_PLAN_COMPLETE, _PLAN_ADVANCED, _ANTICIPATORY)
+        return self.compact and self.reason in (
+            _PLAN_COMPLETE,
+            _PLAN_ADVANCED,
+            _ANTICIPATORY,
+            REPEAT_LOOP_KIND,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -369,7 +381,9 @@ class CompactionClock:
         if self.min_reclaimed_tokens < 0:
             raise ValueError("min_reclaimed_tokens must be non-negative")
         if self.safety_margin < 1.0:
-            raise ValueError("safety_margin must be >= 1.0 (a rewrite must repay itself)")
+            raise ValueError(
+                "safety_margin must be >= 1.0 (a rewrite must repay itself)"
+            )
         if not 0.0 <= self.min_boundary_strength <= 1.0:
             raise ValueError("min_boundary_strength must be within [0, 1]")
 
@@ -387,7 +401,9 @@ class CompactionClock:
                 f"pressure {economics.pressure_fraction:.1%} >= trigger "
                 f"{self.trigger_fraction:.1%}: the window must be protected"
             )
-            return CompactionDecision(True, _PRESSURE, economics, boundary, tuple(reasons))
+            return CompactionDecision(
+                True, _PRESSURE, economics, boundary, tuple(reasons)
+            )
         reasons.append(
             f"pressure {economics.pressure_fraction:.1%} < trigger "
             f"{self.trigger_fraction:.1%}: economics, not necessity, decide"
@@ -447,7 +463,9 @@ class CompactionClock:
                 f"{required} (cost {economics.cost_tokens} x safety_margin "
                 f"{self.safety_margin:g})"
             )
-            return CompactionDecision(False, _HOLD, economics, usable_boundary, tuple(reasons))
+            return CompactionDecision(
+                False, _HOLD, economics, usable_boundary, tuple(reasons)
+            )
         reasons.append(
             f"repays: benefit {economics.benefit_tokens} >= required {required} "
             f"(cost {economics.cost_tokens}, net {economics.net_benefit_tokens})"
@@ -462,9 +480,17 @@ class CompactionClock:
         economics: CompactionEconomics,
         *,
         freshness_messages: int = 4,
+        extra_boundary: BoundarySignal | None = None,
     ) -> CompactionDecision:
-        """Convenience: derive the boundary from the history, then evaluate."""
+        """Convenience: derive the boundary from the history, then evaluate.
+
+        ``extra_boundary`` is a harness-declared boundary the history cannot show —
+        a measured repeat-call loop, say, leaves no plan update behind. It is only a
+        *fallback*: when the history has a boundary of its own, the agent's plan
+        describes its work better than an out-of-band signal does.
+        """
+        boundary = detect_boundary(messages, freshness_messages=freshness_messages)
         return self.evaluate(
             economics,
-            detect_boundary(messages, freshness_messages=freshness_messages),
+            boundary if boundary is not None else extra_boundary,
         )
