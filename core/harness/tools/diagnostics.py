@@ -11,11 +11,17 @@ silently skipped, so the loop degrades gracefully and never blocks an edit.
 
 Checks are non-executing (syntax/lint only): ``py_compile`` compiles without
 running, ``node --check`` parses without running — safe to run on every edit.
+
+Injection is bounded: one edit can produce hundreds of findings (all checkers
+extend into one list) and every line lands in the model's context window. The
+block is deduplicated, ranked (errors, then line order), and capped per file —
+with the number omitted stated explicitly, never dropped silently.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -190,18 +196,75 @@ def run_diagnostics(
     return out
 
 
+# Bounded injection. 12 keeps the common case (a file that is genuinely broken
+# in a handful of places) fully visible while stopping a pathological checker
+# from eating the context window.
+DEFAULT_DIAGNOSTIC_LIMIT = 12
+
+# Rank: errors before warnings, then whoever sorts first by severity and line.
+_SEVERITY_RANK = {"error": 0, "warning": 1}
+_UNRANKED_SEVERITY = 2
+
+# Findings without a line number usually describe the file as a whole (e.g. a
+# parse failure the checker could not pinpoint) — show them after positioned
+# findings rather than at the top.
+_NO_LINE = 1 << 30
+
+
+def _diagnostic_limit() -> int:
+    """Per-file injection cap. ``<= 0`` means unlimited; junk falls back.
+
+    Read per call (not at import) so a host can retune it without a restart.
+    """
+    raw = os.environ.get("DEEPCODE_DIAGNOSTIC_LIMIT", "").strip()
+    if not raw:
+        return DEFAULT_DIAGNOSTIC_LIMIT
+    try:
+        return int(raw)
+    except ValueError:
+        return DEFAULT_DIAGNOSTIC_LIMIT
+
+
 def format_diagnostics(diagnostics: list[Diagnostic]) -> str:
-    """Render diagnostics as a compact block appended to a tool result."""
+    """Render diagnostics as a compact block appended to a tool result.
+
+    Deduplicated, ranked (errors first, then by line), then capped at
+    ``DEEPCODE_DIAGNOSTIC_LIMIT`` per file. The header is decided from the
+    *full* ranked set, so an error below the cut still asks for a fix. What was
+    left out is stated in the block — a truncated list that looks complete is
+    worse than a short one that admits it.
+    """
     if not diagnostics:
         return ""
-    errors = [d for d in diagnostics if d.severity == "error"]
+
+    seen: set[tuple[str, str, int | None]] = set()
+    ranked: list[Diagnostic] = []
+    for d in diagnostics:
+        key = (d.source, d.message, d.line)
+        if key in seen:
+            continue
+        seen.add(key)
+        ranked.append(d)
+    ranked.sort(
+        key=lambda d: (
+            _SEVERITY_RANK.get(d.severity, _UNRANKED_SEVERITY),
+            d.line or _NO_LINE,
+        )
+    )
+
+    limit = _diagnostic_limit()
+    omitted = len(ranked) - limit if limit > 0 and len(ranked) > limit else 0
+    shown = ranked[:limit] if omitted else ranked
+
     header = (
         "Diagnostics detected in this file — please fix:"
-        if errors
+        if any(d.severity == "error" for d in ranked)
         else "Lint warnings in this file:"
     )
     lines = [header]
-    for d in diagnostics:
+    for d in shown:
         loc = f"line {d.line}" if d.line else "?"
         lines.append(f"  [{d.severity}] {loc}: {d.message} ({d.source})")
+    if omitted:
+        lines.append(f"  … {omitted} more omitted (ranked by severity, then line)")
     return "\n".join(lines)
