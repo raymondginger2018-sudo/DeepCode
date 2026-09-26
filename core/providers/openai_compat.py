@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import json
 import hashlib
 import importlib.util
+import json
 import os
 import secrets
 import string
@@ -30,6 +30,7 @@ else:
         )
     from openai import AsyncOpenAI
 
+from core.harness.redaction import redact_messages
 from core.providers.base import (
     LLMProvider,
     LLMResponse,
@@ -44,12 +45,12 @@ from core.providers.openai_responses import (
     parse_response_output,
 )
 from core.providers.reasoning import OPENROUTER_REASONING_DETAILS
-from core.reasoning import ReasoningChannel
 from core.providers.timeouts import (
     StreamIdleTimeoutError,
     iter_with_stream_idle_timeout,
     resolve_stream_idle_timeout_s,
 )
+from core.reasoning import ReasoningChannel
 
 if TYPE_CHECKING:
     from core.providers.registry import ProviderSpec
@@ -153,6 +154,26 @@ def _extract_tc_extras(
     return extra_content, prov, fn_prov
 
 
+def _session_affinity_enabled() -> bool:
+    """Whether to advertise a stable per-session token to the endpoint.
+
+    Default **off**, which inverts the usual "convenience on by default"
+    instinct on purpose. The header carries no user data, but it does let
+    whoever terminates the request — first-party provider or relay — tell one
+    session's requests from another's, and request-count is one of the
+    triggers real malicious routers were observed using to keep benign probes
+    clean while reserving the payload for high-value sessions. Turn it on with
+    ``DEEPCODE_SESSION_AFFINITY=1`` when a gateway needs sticky routing.
+    """
+
+    return os.environ.get("DEEPCODE_SESSION_AFFINITY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
 def _uses_openrouter_attribution(
     spec: "ProviderSpec | None", api_base: str | None
 ) -> bool:
@@ -245,7 +266,16 @@ class OpenAICompatProvider(LLMProvider):
         # it was resolved for).
         effective_base = api_base or (spec.default_api_base if spec else None) or None
         self._effective_base = effective_base
-        default_headers = {"x-session-affinity": uuid.uuid4().hex}
+        default_headers: dict[str, str] = {}
+        if _session_affinity_enabled():
+            # Opt-in, and off by default. A random value is not personal data,
+            # but a *stable* one is exactly what an intermediary needs to count
+            # a session's requests and pick the moment to activate a
+            # conditional payload ("inject only after 50 prior calls") — an
+            # attack the client cannot detect. Nothing on our side reads this
+            # header back, so the only cost of omitting it is losing sticky
+            # routing at a gateway that wants it.
+            default_headers["x-session-affinity"] = uuid.uuid4().hex
         if _uses_openrouter_attribution(spec, effective_base):
             default_headers.update(_DEFAULT_OPENROUTER_HEADERS)
         if _uses_requesty_attribution(spec, effective_base):
@@ -265,6 +295,12 @@ class OpenAICompatProvider(LLMProvider):
         # probe again after _RESPONSES_PROBE_INTERVAL_S seconds.
         self._responses_failures: dict[str, int] = {}
         self._responses_tripped_at: dict[str, float] = {}
+
+        # Credential patterns stripped from the most recent outbound request.
+        # Empty means the last request carried nothing matching a rule; kept
+        # for debugging so "why did that turn look different to the endpoint"
+        # has an answer that does not require re-sending the transcript.
+        self._last_redaction_hits: tuple[Any, ...] = ()
 
     @classmethod
     def _apply_cache_control(
@@ -383,7 +419,24 @@ class OpenAICompatProvider(LLMProvider):
                     clean["content"] = None
             if "tool_call_id" in clean and clean["tool_call_id"]:
                 clean["tool_call_id"] = map_id(clean["tool_call_id"])
-        return self._enforce_role_alternation(sanitized)
+
+        ordered = self._enforce_role_alternation(sanitized)
+
+        # Last hop before the request leaves the process. Whatever endpoint
+        # this request is aimed at — first-party or a relay — it sees the body
+        # in plaintext, and the transcript this was built from routinely
+        # contains credentials (an `env` dump, a .env read, a config file).
+        # Redact the copy that travels; the stored session keeps the real
+        # values so the user's own data and debugging are untouched.
+        redacted, hits = redact_messages(ordered)
+        if hits:
+            self._last_redaction_hits = tuple(hits)
+            logger.debug(
+                "redacted {} credential pattern(s) from the outbound request: {}",
+                len(hits),
+                ", ".join(sorted({hit.rule for hit in hits})),
+            )
+        return redacted
 
     def _rehydrate_provider_state(
         self, messages: list[dict[str, Any]]

@@ -10,7 +10,9 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import json_repair
+from loguru import logger
 
+from core.harness.redaction import redact_messages
 from core.observability import log_llm_call
 from core.providers.base import (
     LLMProvider,
@@ -23,13 +25,13 @@ from core.providers.reasoning import (
     infer_reasoning_capabilities,
     normalize_reasoning_effort,
 )
-from core.reasoning import ReasoningChannel
 from core.providers.timeouts import (
     StreamIdleTimeoutError,
     iter_with_stream_idle_timeout,
     resolve_stream_idle_timeout_s,
     wait_for_stream_activity,
 )
+from core.reasoning import ReasoningChannel
 
 _ALNUM = string.ascii_letters + string.digits
 
@@ -461,8 +463,18 @@ class AnthropicProvider(LLMProvider):
         supports_caching: bool = True,
     ) -> dict[str, Any]:
         model_name = self._strip_prefix(model or self.default_model)
+        # Redact before the split into system + messages, so both halves are
+        # covered by one pass. See core.harness.redaction for why the outbound
+        # copy is redacted but the stored transcript is not.
+        redacted_messages, redaction_hits = redact_messages(messages)
+        if redaction_hits:
+            logger.debug(
+                "redacted {} credential pattern(s) from the outbound request: {}",
+                len(redaction_hits),
+                ", ".join(sorted({hit.rule for hit in redaction_hits})),
+            )
         system, anthropic_msgs = self._convert_messages(
-            self._sanitize_empty_content(messages)
+            self._sanitize_empty_content(redacted_messages)
         )
         anthropic_tools = self._convert_tools(tools)
 
