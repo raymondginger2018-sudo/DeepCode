@@ -35,6 +35,10 @@ unsupported platform; it degrades.
 Network is denied by default (``allow_network=False``) on the seatbelt and
 bwrap backends; the Windows Job Object backend does not gate the network
 (honest boundary above).
+
+Command *strings* are run through :func:`default_shell`, which resolves a real
+interpreter instead of assuming a POSIX layout (``/bin/bash`` cannot be spawned
+by native Windows Python). Set ``DEEPCODE_SHELL`` to pin a specific shell.
 """
 
 from __future__ import annotations
@@ -44,9 +48,52 @@ import platform
 import shutil
 import tempfile
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 # Absolute path — never resolved via PATH (PATH-injection defense).
 _MACOS_SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+# Shell used to run command *strings*. ``/bin/bash`` is a path relative to a POSIX
+# filesystem root, so it is only meaningful where such a root exists. Native
+# Windows Python does not honour an MSYS mount table: ``/bin/bash`` resolves to a
+# literal ``C:\bin\bash`` that does not exist, so the spawn fails with
+# ``WinError 2`` *before* the shell ever reads the command — leaving the bash tool
+# unusable on Windows (both with the sandbox on, where the job wrapper cannot
+# start the inner command, and off, where the spawn itself fails). Probe a real
+# interpreter instead of assuming a POSIX layout.
+_POSIX_SHELL = "/bin/bash"
+_SHELL_ENV_VAR = "DEEPCODE_SHELL"
+
+
+@lru_cache(maxsize=1)
+def _probe_shell() -> str:
+    """Best executable shell for this platform, probed once per process."""
+    if os.name != "nt":
+        return _POSIX_SHELL
+    # Git for Windows ships bash outside the POSIX layout (…\Git\usr\bin\bash.exe);
+    # PATH lookup is the only portable way to find it.
+    for candidate in ("bash", "sh"):
+        found = shutil.which(candidate)
+        if found:
+            return found
+    # Nothing usable found. Keep the POSIX default rather than silently
+    # substituting a different shell language: the failure then surfaces at the
+    # spawn site with the offending path in the message.
+    return _POSIX_SHELL
+
+
+def default_shell() -> str:
+    """Resolve the shell used to run command strings.
+
+    ``DEEPCODE_SHELL`` wins when set — an explicit override for a bash that PATH
+    cannot see (WSL interop, a portable Git, a different MSYS root). Otherwise a
+    real interpreter is probed: ``/bin/bash`` on POSIX, and a PATH-resolved
+    ``bash``/``sh`` on Windows, where a bare ``/bin/bash`` cannot be spawned.
+    """
+    override = os.environ.get(_SHELL_ENV_VAR, "").strip()
+    if override:
+        return override
+    return _probe_shell()
 
 
 @dataclass(frozen=True)
@@ -340,7 +387,7 @@ def wrap_shell_command(
     command: str,
     policy: SandboxPolicy,
     *,
-    shell: str = "/bin/bash",
+    shell: str | None = None,
 ) -> WrappedCommand:
     """Wrap a shell ``command`` string so it runs inside the sandbox.
 
@@ -348,8 +395,12 @@ def wrap_shell_command(
     argv falls back to ``[shell, -c, command]`` with ``backend="none"`` —
     the caller is responsible for degrading safely (e.g. requiring approval
     or refusing network-touching commands).
+
+    ``shell`` defaults to :func:`default_shell`. Pass a value only to pin a
+    specific interpreter (the sandbox design notes say the shell path is part of
+    the argv contract, so tests and non-POSIX callers may want it explicit).
     """
-    return wrap_argv_command([shell, "-c", command], policy)
+    return wrap_argv_command([shell or default_shell(), "-c", command], policy)
 
 
 def sandbox_available() -> bool:
@@ -381,7 +432,7 @@ def build_exec_command(
     argv: list[str] | None = None,
     workspace: str | os.PathLike[str],
     allow_network: bool = True,
-    shell: str = "/bin/bash",
+    shell: str | None = None,
     enabled: bool | None = None,
 ) -> WrappedCommand:
     """Build the (possibly sandboxed) command a tool executor should run.
@@ -395,21 +446,31 @@ def build_exec_command(
     downloads, so the executor keeps the filesystem write-fence (the high-
     value, low-breakage protection) while leaving the network open. Callers
     that want strict isolation pass ``allow_network=False``.
+
+    ``shell`` defaults to :func:`default_shell` — resolved rather than assumed,
+    because a hard-coded ``/bin/bash`` cannot be spawned by native Windows
+    Python (see the module-level note). It is resolved once here so both the
+    sandboxed and the unsandboxed path are guaranteed to use the same
+    interpreter; a value passed in is never rewritten.
     """
     if (command is None) == (argv is None):
         raise ValueError("provide exactly one of command= or argv=")
+
+    resolved_shell = shell or default_shell()
 
     # ``enabled`` is the immutable per-execution value used by product access
     # presets.  ``None`` intentionally retains the legacy env/default behavior
     # for direct embedders that have not adopted ExecutionSecurityProfile yet.
     effective_enabled = sandbox_enabled() if enabled is None else enabled
     if not effective_enabled:
-        bare = [shell, "-c", command] if command is not None else list(argv or [])
+        bare = (
+            [resolved_shell, "-c", command] if command is not None else list(argv or [])
+        )
         return WrappedCommand(argv=bare, backend="disabled")
 
     policy = SandboxPolicy.for_workspace(workspace, allow_network=allow_network)
     if command is not None:
-        return wrap_shell_command(command, policy, shell=shell)
+        return wrap_shell_command(command, policy, shell=resolved_shell)
     return wrap_argv_command(list(argv or []), policy)
 
 

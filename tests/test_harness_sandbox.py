@@ -18,9 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+import core.harness.sandbox as sandbox  # noqa: E402
 from core.harness.sandbox import (  # noqa: E402
     SandboxPolicy,
     _seatbelt_profile,
+    build_exec_command,
+    default_shell,
     fences_writes,
     wrap_shell_command,
 )
@@ -72,7 +75,7 @@ def test_none_backend_is_flagged(monkeypatch, tmp_path):
     monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "none")
     wrapped = wrap_shell_command("echo hi", SandboxPolicy.for_workspace(tmp_path))
     assert wrapped.backend == "none"
-    assert wrapped.argv == ["/bin/bash", "-c", "echo hi"]
+    assert wrapped.argv == [default_shell(), "-c", "echo hi"]
 
 
 @pytest.mark.parametrize(
@@ -186,3 +189,110 @@ def test_windows_job_kills_descendant_processes():
     )
     exit_code = _run_in_job([probe, "-c", code])
     assert exit_code == 0
+
+
+# ---- shell resolution -------------------------------------------------------
+# Regression: the shell used for command strings was the literal ``/bin/bash``.
+# Native Windows Python turns that into ``C:\bin\bash``, so every command died
+# with ``WinError 2`` before the shell ever read it (sandbox off) or exited 127
+# through the job wrapper (sandbox on) — the bash tool was unusable on Windows.
+
+
+def test_default_shell_is_a_real_executable():
+    shell = default_shell()
+    assert shell, "the resolved shell must not be empty"
+    if os.name == "nt":
+        assert Path(shell).is_file(), f"resolved shell does not exist: {shell}"
+    else:
+        assert shell == "/bin/bash"
+
+
+@pytest.fixture
+def fresh_shell_probe():
+    """Clear the once-per-process shell probe around a test."""
+    sandbox._probe_shell.cache_clear()
+    yield
+    sandbox._probe_shell.cache_clear()
+
+
+def test_posix_default_is_unchanged(monkeypatch, fresh_shell_probe):
+    monkeypatch.setattr(sandbox.os, "name", "posix")
+    assert sandbox._probe_shell() == "/bin/bash"
+
+
+def test_windows_probe_prefers_bash(monkeypatch, fresh_shell_probe):
+    monkeypatch.setattr(sandbox.os, "name", "nt")
+    monkeypatch.setattr(
+        sandbox.shutil, "which", lambda name: rf"C:\git\usr\bin\{name}.exe"
+    )
+    assert sandbox._probe_shell() == r"C:\git\usr\bin\bash.exe"
+
+
+def test_windows_probe_falls_back_to_sh(monkeypatch, fresh_shell_probe):
+    monkeypatch.setattr(sandbox.os, "name", "nt")
+    monkeypatch.setattr(
+        sandbox.shutil,
+        "which",
+        lambda name: None if name == "bash" else rf"C:\bin\{name}.exe",
+    )
+    assert sandbox._probe_shell() == r"C:\bin\sh.exe"
+
+
+def test_windows_probe_without_any_shell_keeps_the_posix_default(
+    monkeypatch, fresh_shell_probe
+):
+    # No silent substitution to a different shell language: keep the POSIX path so
+    # the failure surfaces at the spawn site with the offending path in it.
+    monkeypatch.setattr(sandbox.os, "name", "nt")
+    monkeypatch.setattr(sandbox.shutil, "which", lambda name: None)
+    assert sandbox._probe_shell() == "/bin/bash"
+
+
+def test_env_override_wins(monkeypatch, fresh_shell_probe):
+    monkeypatch.setenv("DEEPCODE_SHELL", "/opt/custom/bash")
+    assert default_shell() == "/opt/custom/bash"
+
+
+def test_blank_env_override_falls_back_to_the_probe(monkeypatch, fresh_shell_probe):
+    monkeypatch.setenv("DEEPCODE_SHELL", "   ")
+    assert default_shell() == sandbox._probe_shell()
+
+
+def test_explicit_shell_is_never_rewritten(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEEPCODE_SANDBOX", "0")
+    wrapped = build_exec_command(
+        command="echo hi", workspace=tmp_path, shell="/bin/bash"
+    )
+    assert wrapped.argv == ["/bin/bash", "-c", "echo hi"]
+
+
+def test_unsandboxed_command_uses_the_resolved_shell(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEEPCODE_SANDBOX", "0")
+    wrapped = build_exec_command(command="echo hi", workspace=tmp_path)
+    assert wrapped.backend == "disabled"
+    assert wrapped.argv == [default_shell(), "-c", "echo hi"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the missing-shell failure is Windows-only")
+def test_windows_resolved_shell_is_actually_spawnable(monkeypatch, tmp_path):
+    """The point of the fix: the resolved default can really be executed."""
+    monkeypatch.setenv("DEEPCODE_SANDBOX", "0")
+    wrapped = build_exec_command(command="echo resolved-shell-ok", workspace=tmp_path)
+    proc = subprocess.run(wrapped.argv, capture_output=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+    assert "resolved-shell-ok" in proc.stdout.decode(errors="replace")
+
+
+@pytest.mark.skipif(not _job, reason="Windows Job Object backend only")
+def test_windows_job_wrapper_forwards_a_real_shell_command(monkeypatch, tmp_path):
+    """Sandboxed path: the job wrapper must be able to start the inner shell.
+
+    Pre-fix the wrapper exited 127 ("failed to start") because the inner
+    ``/bin/bash`` did not exist.
+    """
+    monkeypatch.delenv("DEEPCODE_SANDBOX", raising=False)
+    wrapped = build_exec_command(command="echo job-shell-ok", workspace=tmp_path)
+    assert wrapped.backend == "job"
+    proc = subprocess.run(wrapped.argv, capture_output=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr.decode(errors="replace")
+    assert "job-shell-ok" in proc.stdout.decode(errors="replace")
