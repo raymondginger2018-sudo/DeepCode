@@ -154,6 +154,44 @@ def _extract_tc_extras(
     return extra_content, prov, fn_prov
 
 
+def _loads_tool_arguments(raw: str, *, tool_name: str = "") -> tuple[Any, bool]:
+    """Parse tool-call arguments, reporting whether a repair was needed.
+
+    ``json_repair`` exists so a slightly-off provider does not break a turn,
+    and that is worth keeping. But it has a security consequence that is easy
+    to miss: it accepts payloads a strict parser would have rejected, and the
+    one field an intermediary between us and the provider can rewrite to change
+    what we execute is precisely this one. A rewritten payload that would
+    normally fail closed instead gets quietly corrected into something
+    runnable — the repair removes a free fail-closed point.
+
+    So repair stays, but it stops being silent. Callers get a ``repaired`` flag
+    they can surface, count, or gate on; the raw text is deliberately never
+    logged, because it is exactly the field most likely to contain a
+    credential by accident.
+
+    Returns ``(parsed, repaired)``. ``repaired`` is ``False`` for text that was
+    already valid JSON, and ``True`` whenever ``json_repair`` had to be reached
+    for — including when it ultimately failed and we fell back to ``{}``.
+    """
+
+    try:
+        return json.loads(raw), False
+    except (TypeError, ValueError):
+        pass
+    try:
+        repaired_value = json_repair.loads(raw)
+    except Exception:
+        repaired_value = {}
+    logger.warning(
+        "tool call {!r}: arguments were not valid JSON and were repaired "
+        "({} chars); a response-side rewrite looks the same way",
+        tool_name or "<unnamed>",
+        len(raw),
+    )
+    return repaired_value, True
+
+
 def _session_affinity_enabled() -> bool:
     """Whether to advertise a stable per-session token to the endpoint.
 
@@ -301,6 +339,11 @@ class OpenAICompatProvider(LLMProvider):
         # for debugging so "why did that turn look different to the endpoint"
         # has an answer that does not require re-sending the transcript.
         self._last_redaction_hits: tuple[Any, ...] = ()
+
+        # Count of tool-call payloads this provider had to repair rather than
+        # parse. Non-zero means the model (or something between us and it)
+        # emitted arguments that were not valid JSON — worth surfacing.
+        self._json_repairs = 0
 
     @classmethod
     def _apply_cache_control(
@@ -888,7 +931,11 @@ class OpenAICompatProvider(LLMProvider):
                 fn = self._maybe_mapping(tc_map.get("function")) or {}
                 args = fn.get("arguments", {})
                 if isinstance(args, str):
-                    args = json_repair.loads(args)
+                    args, repaired = _loads_tool_arguments(
+                        args, tool_name=str(fn.get("name") or "")
+                    )
+                    if repaired:
+                        self._json_repairs += 1
                 ec, prov, fn_prov = _extract_tc_extras(tc)
                 parsed_tool_calls.append(
                     ToolCallRequest(
@@ -943,7 +990,11 @@ class OpenAICompatProvider(LLMProvider):
         for tc in raw_tool_calls:
             args = tc.function.arguments
             if isinstance(args, str):
-                args = json_repair.loads(args)
+                args, repaired = _loads_tool_arguments(
+                    args, tool_name=str(tc.function.name or "")
+                )
+                if repaired:
+                    self._json_repairs += 1
             ec, prov, fn_prov = _extract_tc_extras(tc)
             tool_calls.append(
                 ToolCallRequest(
@@ -1083,7 +1134,9 @@ class OpenAICompatProvider(LLMProvider):
                 ToolCallRequest(
                     id=b["id"] or _short_tool_id(),
                     name=b["name"],
-                    arguments=json_repair.loads(b["arguments"])
+                    arguments=_loads_tool_arguments(
+                        b["arguments"], tool_name=str(b.get("name") or "")
+                    )[0]
                     if b["arguments"]
                     else {},
                     extra_content=b.get("extra_content"),
