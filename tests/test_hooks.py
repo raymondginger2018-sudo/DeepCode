@@ -30,7 +30,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _handler(event, command, *, matcher=None, order=0, timeout=30):
+def _handler(event, command, *, matcher=None, order=0, timeout=30, priority=0):
     return Handler(
         event_name=event,
         matcher=matcher,
@@ -39,6 +39,7 @@ def _handler(event, command, *, matcher=None, order=0, timeout=30):
         source="project",
         source_path="/tmp/hooks.json",
         display_order=order,
+        priority=priority,
     )
 
 
@@ -111,7 +112,11 @@ def test_discovery_parses_and_orders(tmp_path):
             }
         )
     )
-    result = discover_hooks(str(tmp_path), home=str(tmp_path / "nonexistent_home"))
+    result = discover_hooks(
+        str(tmp_path),
+        home=str(tmp_path / "nonexistent_home"),
+        project_trusted=True,
+    )
     assert result.warnings == []
     assert [
         (h.event_name, h.matcher, h.command, h.display_order) for h in result.handlers
@@ -147,7 +152,9 @@ def test_discovery_skips_unsupported_and_warns(tmp_path):
             }
         )
     )
-    result = discover_hooks(str(tmp_path), home=str(tmp_path / "no_home"))
+    result = discover_hooks(
+        str(tmp_path), home=str(tmp_path / "no_home"), project_trusted=True
+    )
     assert result.handlers == []
     assert any("invalid matcher" in w for w in result.warnings)
     assert any("prompt" in w for w in result.warnings)
@@ -179,7 +186,9 @@ def test_userprompt_matcher_forced_none(tmp_path):
             }
         )
     )
-    result = discover_hooks(str(tmp_path), home=str(tmp_path / "no_home"))
+    result = discover_hooks(
+        str(tmp_path), home=str(tmp_path / "no_home"), project_trusted=True
+    )
     # UserPromptSubmit ignores matchers, so the invalid "[" is dropped, not rejected.
     assert result.warnings == []
     assert result.handlers[0].matcher is None
@@ -891,3 +900,258 @@ def test_blocked_prompt_ends_turn_without_calling_the_model():
     # No model turn happened: history holds only the user message.
     assert [m["role"] for m in session.history] == ["user"]
     assert session._busy is False
+
+
+# -- handler priority (higher speaks first; declaration order breaks ties) -----
+
+
+def _block(reason):
+    return {"decision": "block", "reason": reason}
+
+
+def _context(text):
+    return {"hookSpecificOutput": {"additionalContext": text}}
+
+
+def _deny(reason):
+    return {"hookSpecificOutput": {"decision": {"behavior": "deny", "message": reason}}}
+
+
+def _emitter(tmp_path, name, payload):
+    """Write a JSON emitter and return a quote-free command that runs it.
+
+    The rest of this file drives handlers with ``echo '{"json"}'``, which only
+    decodes under a POSIX shell — cmd.exe keeps the single quotes, so the payload
+    never parses. A real file plus a bare ``python <name>.py`` carries no quotes and
+    no spaces on the command line, whichever shell ``run_command`` picked. The caller
+    passes ``cwd=tmp_path`` so the bare filename resolves without a path either.
+    """
+    (tmp_path / name).write_text(
+        "import json\nprint(json.dumps(%r))\n" % (payload,), encoding="utf-8"
+    )
+    return f"python {name}"
+
+
+def test_priority_overrides_declaration_order_for_blocks(tmp_path):
+    # The default-priority block is declared FIRST, but the handler that raised its
+    # priority must get the first word: priority is a total order above declaration.
+    eng = _engine(
+        [
+            _handler(
+                "PreToolUse",
+                _emitter(tmp_path, "block_low.py", _block("low")),
+                matcher="*",
+                order=0,
+            ),
+            _handler(
+                "PreToolUse",
+                _emitter(tmp_path, "block_high.py", _block("high")),
+                matcher="*",
+                order=1,
+                priority=7,
+            ),
+        ],
+        cwd=str(tmp_path),
+    )
+    res = asyncio.run(eng.run_pre_tool_use("Bash", {}))
+    assert res.block is True
+    assert res.block_reason == "high"
+
+
+def test_equal_priority_keeps_declaration_order(tmp_path):
+    # Backward compatibility: every handler at the default priority ⇒ byte-for-byte
+    # the old declaration-order behaviour.
+    eng = _engine(
+        [
+            _handler(
+                "PreToolUse",
+                _emitter(tmp_path, "block_first.py", _block("first")),
+                matcher="*",
+                order=0,
+            ),
+            _handler(
+                "PreToolUse",
+                _emitter(tmp_path, "block_second.py", _block("second")),
+                matcher="*",
+                order=1,
+            ),
+        ],
+        cwd=str(tmp_path),
+    )
+    res = asyncio.run(eng.run_pre_tool_use("Bash", {}))
+    assert res.block_reason == "first"
+
+
+def test_priority_orders_additional_context(tmp_path):
+    eng = _engine(
+        [
+            _handler(
+                "PostToolUse",
+                _emitter(tmp_path, "ctx_low.py", _context("low")),
+                matcher="*",
+                order=0,
+            ),
+            _handler(
+                "PostToolUse",
+                _emitter(tmp_path, "ctx_high.py", _context("high")),
+                matcher="*",
+                order=1,
+                priority=5,
+            ),
+        ],
+        cwd=str(tmp_path),
+    )
+    res = asyncio.run(eng.run_post_tool_use("Bash", {}, "output"))
+    assert res.additional_contexts == ["high", "low"]
+
+
+def test_priority_picks_the_deny_reason_on_the_permission_path(tmp_path):
+    eng = _engine(
+        [
+            _handler(
+                "PermissionRequest",
+                _emitter(tmp_path, "deny_low.py", _deny("low")),
+                matcher="*",
+                order=0,
+            ),
+            _handler(
+                "PermissionRequest",
+                _emitter(tmp_path, "deny_high.py", _deny("high")),
+                matcher="*",
+                order=1,
+                priority=9,
+            ),
+        ],
+        cwd=str(tmp_path),
+    )
+    res = asyncio.run(eng.run_permission_request("Bash", {}))
+    assert res.decision == "deny"
+    assert res.message == "high"
+
+
+def test_discovery_parses_priority(tmp_path):
+    (tmp_path / ".deepcode").mkdir()
+    (tmp_path / ".deepcode" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"hooks": [{"type": "command", "command": "echo a"}]},
+                        {
+                            "hooks": [
+                                {"type": "command", "command": "echo b", "priority": 7}
+                            ]
+                        },
+                    ]
+                }
+            }
+        )
+    )
+    result = discover_hooks(
+        str(tmp_path),
+        home=str(tmp_path / "nonexistent_home"),
+        project_trusted=True,
+    )
+    assert result.warnings == []
+    assert [h.priority for h in result.handlers] == [0, 7]
+
+
+def test_discovery_priority_defaults_to_zero_on_junk(tmp_path):
+    # Mirrors how `timeout` is coerced: junk falls back to the default silently
+    # rather than dropping an otherwise-runnable handler.
+    (tmp_path / ".deepcode").mkdir()
+    (tmp_path / ".deepcode" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "echo a",
+                                    "priority": "high",
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        )
+    )
+    result = discover_hooks(
+        str(tmp_path),
+        home=str(tmp_path / "nonexistent_home"),
+        project_trusted=True,
+    )
+    assert [h.priority for h in result.handlers] == [0]
+
+
+def test_discovery_blocks_project_hooks_when_project_untrusted(tmp_path):
+    # Project config is workspace-supplied code, user config is the operator's own
+    # machine: only the former is gated. Blocked handlers stay discoverable so a
+    # caller can show what the workspace is asking for.
+    (tmp_path / ".deepcode").mkdir()
+    (tmp_path / ".deepcode" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"hooks": [{"type": "command", "command": "echo p"}]}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    home = tmp_path / "home"
+    (home / ".deepcode").mkdir(parents=True)
+    (home / ".deepcode" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"hooks": [{"type": "command", "command": "echo u"}]}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = discover_hooks(str(tmp_path), home=str(home))
+
+    assert [(h.command, h.source, h.blocked) for h in result.handlers] == [
+        ("echo u", "user", False),
+        ("echo p", "project", True),
+    ]
+    assert any("blocked" in warning for warning in result.warnings)
+
+    engine, _warnings = HooksEngine.discover(str(tmp_path), "sess", home=str(home))
+    assert engine is not None
+    assert engine.has_event("PreToolUse")
+    assert not any(h.blocked for h in engine._handlers)
+
+
+def test_discovery_is_dormant_when_every_handler_is_blocked(tmp_path):
+    # A project with only untrusted hooks must cost exactly what no hooks cost.
+    (tmp_path / ".deepcode").mkdir()
+    (tmp_path / ".deepcode" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"hooks": [{"type": "command", "command": "echo p"}]}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    engine, warnings = HooksEngine.discover(
+        str(tmp_path), "sess", home=str(tmp_path / "nonexistent_home")
+    )
+
+    assert engine is None
+    assert any("blocked" in warning for warning in warnings)

@@ -177,7 +177,7 @@ def test_session_end_discovery_uses_bounded_exit_timeout(tmp_path):
         encoding="utf-8",
     )
 
-    result = discover_hooks(str(workspace), str(home))
+    result = discover_hooks(str(workspace), str(home), project_trusted=True)
 
     assert [handler.timeout_sec for handler in result.handlers] == [2, 60]
 

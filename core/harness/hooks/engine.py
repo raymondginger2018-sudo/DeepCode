@@ -96,7 +96,9 @@ class HooksEngine:
         model: str = "",
         permission_mode: str = "default",
     ) -> None:
-        self._handlers = list(handlers)
+        # Blocked handlers exist for reporting only; the engine never dispatches
+        # them, so it only ever holds runnable ones.
+        self._handlers = [handler for handler in handlers if not handler.blocked]
         self._cwd = cwd
         self._session_id = session_id
         self._model = model
@@ -111,10 +113,20 @@ class HooksEngine:
         *,
         model: str = "",
         permission_mode: str = "default",
+        project_trusted: bool = False,
     ):
-        """Build an engine for ``workspace``, or ``None`` if no hooks configured."""
-        result = discover_hooks(workspace, home=home)
-        if not result.handlers:
+        """Build an engine for ``workspace``, or ``None`` if no hooks configured.
+
+        ``project_trusted`` gates workspace-supplied config: handlers from an
+        untrusted project are discovered but marked blocked, and are therefore
+        never dispatched (see :func:`discover_hooks`).
+        """
+        result = discover_hooks(workspace, home=home, project_trusted=project_trusted)
+        if all(handler.blocked for handler in result.handlers):
+            # Nothing runnable — including the "no hooks configured" case, where
+            # the list is empty. Behave exactly like the dormant feature so the
+            # caller skips hook wiring entirely. Warnings are still returned so a
+            # blocked project reports *why* its hooks did not run.
             return None, result.warnings
         engine = cls(
             result.handlers,
@@ -299,11 +311,13 @@ class HooksEngine:
 
     async def _run_handlers(
         self, event_name: str, matcher_input: str | None, payload_fields: dict
-    ) -> list[tuple[int, HandlerDecision]]:
+    ) -> list[tuple[tuple[int, int], HandlerDecision]]:
         """Select, execute (concurrently), and return per-handler decisions.
 
-        Returns ``(display_order, decision)`` pairs in completion order — the
-        caller folds them. Empty when no handler matches.
+        Returns ``(sort_key, decision)`` pairs in completion order — the caller
+        folds them. ``sort_key`` is ``(-priority, display_order)``: the negation
+        encodes "higher priority speaks first" for a plain ascending sort, while
+        declaration order still breaks every tie. Empty when no handler matches.
         """
         selected = self._select(event_name, matcher_input)
         if not selected:
@@ -317,14 +331,16 @@ class HooksEngine:
             **payload_fields,
         }
         payload_json = json.dumps(payload)
-        completions: list[tuple[int, HandlerDecision]] = []
+        completions: list[tuple[tuple[int, int], HandlerDecision]] = []
 
         async def _run_one(handler: Handler) -> None:
             result = await run_command(handler, payload_json, self._cwd)
-            if (
-                os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower()
-                in {"1", "true", "yes", "on"}
-            ):
+            if os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }:
                 from loguru import logger as _perf_logger
 
                 _perf_logger.info(
@@ -335,13 +351,18 @@ class HooksEngine:
                     result.duration_ms,
                 )
             completions.append(
-                (handler.display_order, parse_handler_output(event_name, result))
+                (
+                    (-handler.priority, handler.display_order),
+                    parse_handler_output(event_name, result),
+                )
             )
 
-        _perf_enabled = (
-            os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower()
-            in {"1", "true", "yes", "on"}
-        )
+        _perf_enabled = os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
         _t0 = time.monotonic() if _perf_enabled else 0.0
         await asyncio.gather(*(_run_one(h) for h in selected))
         if _perf_enabled:
@@ -363,12 +384,15 @@ class HooksEngine:
         )
 
     @staticmethod
-    def _fold(completions: list[tuple[int, HandlerDecision]]) -> _FoldedOutcome:
+    def _fold(
+        completions: list[tuple[tuple[int, int], HandlerDecision]],
+    ) -> _FoldedOutcome:
         folded = _FoldedOutcome()
-        # Reason / context fold in declaration order (stable reporting); the
-        # updatedInput rewrite follows completion order (last writer wins).
-        by_declaration = sorted(completions, key=lambda item: item[0])
-        for _order, decision in by_declaration:
+        # Reason / context fold by priority (higher first, declaration order breaking
+        # ties — stable reporting); the updatedInput rewrite follows completion order
+        # (last writer wins).
+        by_priority = sorted(completions, key=lambda item: item[0])
+        for _order, decision in by_priority:
             if decision.system_message:
                 folded.system_messages.append(decision.system_message)
             if decision.invalid_reason:

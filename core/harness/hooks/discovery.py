@@ -53,8 +53,14 @@ class Handler:
     source: str  # "user" | "project" — for reporting only
     source_path: str
     display_order: int
+    # Explicit ordering above declaration order: higher speaks first. Default 0 keeps
+    # every pre-existing config byte-for-byte on declaration order (see ``_fold``).
+    priority: int = 0
     status_message: str | None = None
     env: dict[str, str] = field(default_factory=dict)
+    # Workspace-supplied config from an untrusted project: discovered so callers
+    # can show what the workspace is asking for, never dispatched by the engine.
+    blocked: bool = False
 
 
 @dataclass(slots=True)
@@ -74,12 +80,26 @@ def _hook_source_files(workspace: str, home: str | None) -> list[tuple[Path, str
     ]
 
 
-def discover_hooks(workspace: str, home: str | None = None) -> DiscoveryResult:
+def discover_hooks(
+    workspace: str,
+    home: str | None = None,
+    *,
+    project_trusted: bool = False,
+) -> DiscoveryResult:
     """Discover all configured hook handlers for ``workspace``.
 
     Returns a :class:`DiscoveryResult`; an empty ``handlers`` list means the
     feature is dormant (no config files), which callers use to skip hook wiring
     entirely so a project with no hooks pays zero cost.
+
+    Project-level config (``<workspace>/.deepcode/hooks.json`` and
+    ``<workspace>/.claude/settings.json``) is *workspace-supplied code*, so it is
+    only executable when the project is trusted. Untrusted project handlers are
+    still discovered and reported — callers can show what the workspace is asking
+    for — but they carry ``blocked=True`` and the engine refuses to dispatch them.
+    This mirrors how MCP servers from an untrusted project are listed with
+    ``configuration_state="blocked"`` rather than hidden. User-level config
+    (``~/.deepcode/hooks.json``) is the operator's own machine and is never gated.
     """
     handlers: list[Handler] = []
     warnings: list[str] = []
@@ -88,13 +108,29 @@ def discover_hooks(workspace: str, home: str | None = None) -> DiscoveryResult:
         events = _load_hook_events(path, warnings)
         if not events:
             continue
+        blocked = source == "project" and not project_trusted
+        blocked_reported = False
         for event_name, groups in events.items():
             if event_name not in HOOK_EVENT_NAMES:
                 continue  # ignore unknown event keys, don't warn (forward-compat)
             for group in groups:
+                before = len(handlers)
                 order = _append_group(
-                    handlers, warnings, event_name, group, source, path, order
+                    handlers,
+                    warnings,
+                    event_name,
+                    group,
+                    source,
+                    path,
+                    order,
+                    blocked=blocked,
                 )
+                if blocked and len(handlers) > before and not blocked_reported:
+                    blocked_reported = True
+                    warnings.append(
+                        f"project hooks in {path} are blocked: "
+                        "the project is not trusted"
+                    )
     return DiscoveryResult(handlers=handlers, warnings=warnings)
 
 
@@ -121,6 +157,7 @@ def _append_group(
     source: str,
     path: Path,
     order: int,
+    blocked: bool = False,
 ) -> int:
     """Append every command handler in one matcher-group; return the next order."""
     if not isinstance(group, dict):
@@ -165,6 +202,12 @@ def _append_group(
             timeout_sec = default_timeout
         if event_name == "SessionEnd":
             timeout_sec = min(timeout_sec, _SESSION_END_MAX_TIMEOUT_SEC)
+        # Junk falls back to 0 silently, mirroring ``timeout`` above: a bad priority
+        # must not drop a handler that is otherwise perfectly runnable.
+        try:
+            priority = int(handler.get("priority", 0))
+        except (TypeError, ValueError):
+            priority = 0
         status_message = handler.get("statusMessage") or handler.get("status_message")
         handlers.append(
             Handler(
@@ -175,9 +218,11 @@ def _append_group(
                 source=source,
                 source_path=str(path),
                 display_order=order,
+                priority=priority,
                 status_message=status_message
                 if isinstance(status_message, str)
                 else None,
+                blocked=blocked,
             )
         )
         order += 1

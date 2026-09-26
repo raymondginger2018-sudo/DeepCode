@@ -233,7 +233,9 @@ def _legacy_execution_profile(
         max_tokens=min(max_tokens, max_output_tokens),
         temperature=float(temperature),
         reasoning_effort=(
-            os.environ.get("DEEPCODE_REASONING_EFFORT")  # per-run override (low/high/max)
+            os.environ.get(
+                "DEEPCODE_REASONING_EFFORT"
+            )  # per-run override (low/high/max)
             or getattr(profile, "reasoning_effort", None)
             or getattr(generation, "reasoning_effort", None)
         ),
@@ -403,6 +405,7 @@ def build_agent_session(
         session_id=uuid.uuid4().hex,
         model=resolved_model,
         permission_mode=getattr(engine.mode, "value", str(engine.mode)),
+        project_trusted=project_trusted,
     )
     for warning in hook_warnings:
         logger.warning("hooks config: {}", warning)

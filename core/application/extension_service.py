@@ -7,6 +7,7 @@ from pathlib import Path
 
 from core.application.errors import InvalidArgumentError
 from core.application.project_service import ProjectService
+from core.domain.project import TrustState
 from core.harness.hooks import discover_hooks
 from core.application.skill_service import (
     SkillDetail,
@@ -29,6 +30,9 @@ class HookInfo:
     source_path: str
     display_order: int
     status_message: str | None
+    # True when the project is untrusted: the workspace declares this hook, but
+    # no session will run it (mirrors MCP's "blocked" configuration state).
+    blocked: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,8 +56,12 @@ class ExtensionService:
         return self._skills.read(project_id, identifier)
 
     def hooks(self, project_id: str) -> HookDiscovery:
+        project = self.projects.read(project_id)
         root = self._project_root(project_id)
-        discovery = discover_hooks(str(root))
+        discovery = discover_hooks(
+            str(root),
+            project_trusted=project.trust_state is TrustState.TRUSTED,
+        )
         visible = discovery.handlers[:MAX_HOOK_HANDLERS]
         return HookDiscovery(
             hooks=tuple(
@@ -66,6 +74,7 @@ class ExtensionService:
                     source_path=handler.source_path,
                     display_order=handler.display_order,
                     status_message=handler.status_message,
+                    blocked=handler.blocked,
                 )
                 for handler in visible
             ),
