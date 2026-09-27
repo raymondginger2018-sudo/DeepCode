@@ -27,6 +27,12 @@ ignore = ["E402"]
 # Bundled Skills are pinned, provenance-tracked upstream packages. Lint the
 # DeepCode host around them without silently rewriting vendor workflows.
 "core/skills/builtin/**" = ["ALL"]
+# 本机小脑基础设施（钩子脚本 + 共享调度器）：2026-09-27 纳入 git 跟踪，好让它们是
+# 「git clone 后仍存活」的一部分。它们不是随包发布的代码，也从未按本仓 lint 标准维护；
+# 一次性清债（17 条 lint + ruff-format 重排版 ~317 行）与本改动无关，故先整体豁免，
+# 清债另开一次可评审的提交。
+".deepcode/hooks/*.py" = ["ALL"]
+".dsh/cerebellum-scheduler/scheduler.py" = ["ALL"]
 
 [tool.check-manifest]
 # The Python sdist contains the shared Agent runtime and CLI. Desktop, tests,

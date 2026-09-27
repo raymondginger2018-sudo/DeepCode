@@ -1,0 +1,53 @@
+{
+  "//": "DEEPCODE cerebellum hooks — 2026-08-26 创建。引擎只从这里(以及 .claude/settings.json、~/.deepcode/hooks.json)发现 hooks，**不读 .deepcode/settings.json 里的 hooks 块**（那份是遗留副本：schema 也不同——它用扁平 {name,type,command}，引擎只认嵌套 {matcher,hooks:[...]}；2026-09-27 又在 JS bundle 里取证 SessionStart/PreCompact/PostToolUse/hooks.json 计数全为 0 ⇒ 两个读端都不消费它，见该文件 //hooks-note）。2026-09-27 补齐 SessionEnd 与 PostToolUse 失败信号，并实测验证：真引擎派发 → 钩子进程收到 stdin JSON → 调度器写库。字段口径：timeout 单位是**秒**(core/harness/hooks/discovery.py:12,210)，而 .claude/settings.json 里写的是毫秒；命令只能靠 stdin 拿 JSON，命令串里没有占位符替换；钩子的 stdout 为空 = no-op，exit 2 才是 block。2026-09-27 起四条命令统一经 hooks/cerebellum_dispatch.py 中转：那一层把 CEREBELLUM_DB 钉到**本宿主自己的库**(.deepcode/.../cerebellum.db)再转交调度器 —— 决策 (b)「各宿主各库」，避免『钩子写的库 ≠ MCP 读的库』。2026-09-27 又把命令从绝对路径改成**相对路径**：引擎以 workspace 为 cwd 执行钩子(core/harness/hooks/engine.py:131 `discover(workspace, ...)` → `self._cwd = workspace`，create_subprocess_exec(cwd=workspace))，而 project 级配置只能发现自 <workspace>/.deepcode/hooks.json ⇒ 相对路径恒等价，且让本文件可被 git 跟踪(= clone 后钩子即存活)。**切勿改回绝对路径**：绝对路径会被 scripts/check_local_paths.py 拦下，且换机/换盘即失效。",
+  "hooks": {
+    "PreCompact": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .deepcode/hooks/cerebellum_dispatch.py pre_compact",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .deepcode/hooks/cerebellum_dispatch.py session_start",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .deepcode/hooks/cerebellum_dispatch.py session_end",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 .deepcode/hooks/cerebellum_failure_signal.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

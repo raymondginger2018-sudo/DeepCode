@@ -16,7 +16,7 @@ repos:
         # Keep byte-stable legacy client/kernel files outside the Desktop
         # rebuild. New and actively modified architecture code is formatted.
         exclude: >-
-          ^(cli/mcp_server\.py|tools/code_indexer\.py|workflows/agents/code_implementation_agent\.py|workflows/agents/memory_agent_concise\.py)$
+          ^(cli/mcp_server\.py|tools/code_indexer\.py|workflows/agents/code_implementation_agent\.py|workflows/agents/memory_agent_concise\.py|\.deepcode/hooks/[^/]+\.py|\.dsh/cerebellum-scheduler/scheduler\.py)$
 
   - repo: https://github.com/mgedmin/check-manifest
     rev: "0.49"
