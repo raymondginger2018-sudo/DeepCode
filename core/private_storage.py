@@ -92,23 +92,18 @@ def _windows_icacls() -> str | None:
 
 
 _ICACLS_TIMEOUT_SECONDS = 15.0
-# ``subprocess.run(timeout=...)`` only starts counting once the child exists:
-# ``_winapi.CreateProcess`` itself is unbounded, and under sustained
-# process-creation pressure (a Windows security product filtering every spawn,
-# thousands of spawns in one run) it has been observed to block for minutes —
-# the timeout never fires and the caller is wedged for good. The spawn therefore
-# runs on a worker thread this module is willing to abandon, so a stuck creation
-# degrades to "ACLs left as they are" — the fail-safe the rest of this module
-# already promises — instead of hanging the process that called us.
+# How long the caller waits for the whole spawn before giving up and leaving the
+# ACLs as they are.  See _run_icacls for why that wait has to exist.
 _ICACLS_ABANDON_AFTER_SECONDS = _ICACLS_TIMEOUT_SECONDS + 5.0
 
 
 def _run_icacls(executable: str, path: Path, *arguments: str) -> bool:
     """Run one bounded icacls operation and report whether it succeeded.
 
-    Bounded end to end: both the child's run *and* its creation are covered,
-    because the caller must never be able to hang here (minute-long
-    ``CreateProcess`` stalls reproduce on Windows under spawn pressure).
+    Bounded end to end: both the child's run *and* its creation are covered, because
+    the caller must never be able to hang here.  ``subprocess``'s own ``timeout``
+    only starts once the process exists, and ``CreateProcess`` itself is unbounded,
+    so the spawn runs on a daemon worker thread that may be abandoned mid-flight.
     """
 
     completed = threading.Event()
@@ -124,6 +119,10 @@ def _run_icacls(executable: str, path: Path, *arguments: str) -> bool:
                 errors="replace",
                 timeout=_ICACLS_TIMEOUT_SECONDS,
                 check=True,
+                # A detached service has no console to inherit. Avoid allocating
+                # a new console for every ACL helper it launches.
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+                stdin=subprocess.DEVNULL,
             )
             succeeded.append(True)
         except (OSError, subprocess.SubprocessError):
@@ -350,3 +349,30 @@ __all__ = [
     "open_existing_private_file",
     "open_private_file",
 ]
+
+
+def atomic_write_private_json(path: Path, value: object) -> None:
+    """Publish private JSON durably; callers own any cross-process mutation lock."""
+    import json
+    import uuid
+
+    ensure_private_directory(path.parent)
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    payload = (
+        json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    ).encode()
+    descriptor = open_private_file(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+        if os.name != "nt":
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        temporary.unlink(missing_ok=True)

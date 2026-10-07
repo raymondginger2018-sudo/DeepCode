@@ -12,6 +12,12 @@
  * which keeps components free of appearance conditionals.
  */
 
+import {
+  applyImportedTheme,
+  sanitizeImportedTheme,
+  type ImportedTheme,
+} from "./importedTheme";
+
 const STORAGE_KEY = "deepcode.desktop.appearance.v1";
 
 /**
@@ -30,7 +36,8 @@ export type ThemePreference =
   | "midnight"
   | "claude"
   | "claude-dark"
-  | "contrast";
+  | "contrast"
+  | "imported";
 
 export const THEME_PREFERENCES: readonly ThemePreference[] = [
   "system",
@@ -41,6 +48,7 @@ export const THEME_PREFERENCES: readonly ThemePreference[] = [
   "claude",
   "claude-dark",
   "contrast",
+  "imported",
 ];
 
 export interface AppearanceState {
@@ -55,6 +63,8 @@ export interface AppearanceState {
    * fixed list would be both wrong and stale. Empty means "use the default".
    */
   fontFamily: string;
+  /** Complete, normalized palette imported from one local VS Code theme. */
+  importedTheme: ImportedTheme | null;
 }
 
 export const APPEARANCE_DEFAULTS: AppearanceState = {
@@ -62,6 +72,7 @@ export const APPEARANCE_DEFAULTS: AppearanceState = {
   theme: "system",
   fontSize: 14,
   fontFamily: "",
+  importedTheme: null,
 };
 
 /**
@@ -89,6 +100,18 @@ function clampNumber(value: unknown, min: number, max: number, fallback: number)
   return Math.min(max, Math.max(min, Math.round(parsed)));
 }
 
+/**
+ * The conversation column's own slider domain. Exported because the drag
+ * handle that resizes the same column reads its floor, ceiling and step from
+ * here rather than restating them.
+ */
+export const CONVERSATION_WIDTH_RANGE = {
+  min: 40,
+  max: 100,
+  step: 5,
+  unit: "%",
+} as const;
+
 const CONVERSATION_WIDTH: AppearanceSetting<"conversationWidth"> = {
   key: "conversationWidth",
   label: "Conversation width",
@@ -96,9 +119,14 @@ const CONVERSATION_WIDTH: AppearanceSetting<"conversationWidth"> = {
     "How much of the window the conversation column fills. The default keeps " +
     "lines short for readability; widen it to use more of a large display.",
   cssVariable: "--conversation-width",
-  range: { min: 40, max: 100, step: 5, unit: "%" },
+  range: CONVERSATION_WIDTH_RANGE,
   sanitize: (value) =>
-    clampNumber(value, 40, 100, APPEARANCE_DEFAULTS.conversationWidth),
+    clampNumber(
+      value,
+      CONVERSATION_WIDTH_RANGE.min,
+      CONVERSATION_WIDTH_RANGE.max,
+      APPEARANCE_DEFAULTS.conversationWidth,
+    ),
   // 100% restores the built-in cap rather than stretching edge to edge, so
   // the default stays exactly what it was before this setting existed.
   toCss: (value) => (value >= 100 ? "min(820px, 100%)" : `${value}%`),
@@ -153,13 +181,17 @@ export const APPEARANCE_SETTINGS = [
 export function sanitizeAppearance(value: unknown): AppearanceState {
   const raw = typeof value === "object" && value !== null ? value : {};
   const source = raw as Record<string, unknown>;
-  return APPEARANCE_SETTINGS.reduce(
+  const importedTheme = sanitizeImportedTheme(source.importedTheme);
+  const state = APPEARANCE_SETTINGS.reduce<AppearanceState>(
     (state, setting) => ({
       ...state,
       [setting.key]: setting.sanitize(source[setting.key]),
     }),
-    { ...APPEARANCE_DEFAULTS },
+    { ...APPEARANCE_DEFAULTS, importedTheme },
   );
+  return state.theme === "imported" && !importedTheme
+    ? { ...state, theme: "system" }
+    : state;
 }
 
 export function readAppearance(): AppearanceState {
@@ -183,17 +215,42 @@ export function writeAppearance(state: AppearanceState): void {
  * Push the state onto `root`, clearing anything left at its default so the
  * stylesheet's own value shows through instead of a duplicate copy of it.
  */
+/**
+ * Push one setting onto `root`, clearing it when it sits at its default so the
+ * stylesheet's own value shows through instead of a duplicate copy of it.
+ *
+ * Exported for the conversation pane's drag handle (#151): a drag previews its
+ * own setting on every pointermove, and that preview must not restyle the theme
+ * dozens of times a second to move one column.
+ */
+export function applyAppearanceSetting<K extends keyof AppearanceState>(
+  key: K,
+  value: AppearanceState[K],
+  root: HTMLElement,
+): void {
+  // Matched by key, so narrowing the table's union to this key is sound.
+  const setting = APPEARANCE_SETTINGS.find((candidate) => candidate.key === key) as
+    | AppearanceSetting<K>
+    | undefined;
+  if (!setting?.cssVariable) return;
+  const rendered = setting.toCss ? setting.toCss(value) : String(value);
+  if (rendered === "" || value === APPEARANCE_DEFAULTS[key]) {
+    root.style.removeProperty(setting.cssVariable);
+  } else {
+    root.style.setProperty(setting.cssVariable, rendered);
+  }
+}
+
+/**
+ * Push the state onto `root` — one pass over the table, in table order.
+ */
 export function applyAppearance(state: AppearanceState, root: HTMLElement): void {
   for (const setting of APPEARANCE_SETTINGS) {
     if (!setting.cssVariable) continue;
-    const value = state[setting.key] as never;
-    const rendered = setting.toCss ? setting.toCss(value) : String(value);
-    if (rendered === "" || value === APPEARANCE_DEFAULTS[setting.key]) {
-      root.style.removeProperty(setting.cssVariable);
-    } else {
-      root.style.setProperty(setting.cssVariable, rendered);
-    }
+    applyAppearanceSetting(setting.key, state[setting.key], root);
   }
+
+  applyImportedTheme(state.theme === "imported" ? state.importedTheme : null, root);
 
   if (state.theme === "system") {
     root.removeAttribute("data-theme");

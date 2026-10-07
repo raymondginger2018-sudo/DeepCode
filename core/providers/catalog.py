@@ -123,6 +123,18 @@ _REASONING_ALWAYS_ON = ModelReasoningCapabilities(
     mandatory=True,
 )
 
+# Bedrock exposes the same Claude release through direct, geography-scoped,
+# and global inference IDs. Keep these exact spellings in the offline catalog:
+# the dots are part of the IDs and cannot be removed by the slash normalizer.
+_BEDROCK_CLAUDE_SONNET_46_IDS = (
+    "anthropic.claude-sonnet-4-6",
+    "us.anthropic.claude-sonnet-4-6",
+    "eu.anthropic.claude-sonnet-4-6",
+    "au.anthropic.claude-sonnet-4-6",
+    "jp.anthropic.claude-sonnet-4-6",
+    "global.anthropic.claude-sonnet-4-6",
+)
+
 # --------------------------------------------------------------------------
 # Seed catalog — exact ids DeepCode targets, curated from models.dev.
 # Context/output are the vendor-published limits; costs are list price per 1M.
@@ -186,6 +198,14 @@ _SEED: dict[str, ModelInfo] = {
     "claude-haiku-4-5": ModelInfo(
         "claude-haiku-4-5", 200_000, 64_000, 1.0, 5.0, reasoning=_REASONING_ANTHROPIC
     ),
+    # Amazon Bedrock Claude Sonnet 4.6 inference IDs. Bedrock publishes a 1M
+    # context window for this release. Pricing is deliberately absent because
+    # it is account/region/service-tier dependent, and the OpenAI-compatible
+    # surface does not publish DeepCode's semantic reasoning-effort ladder.
+    **{
+        model_id: ModelInfo(model_id, 1_000_000, 64_000)
+        for model_id in _BEDROCK_CLAUDE_SONNET_46_IDS
+    },
     # Dotted spellings of the same Anthropic releases. Listed rather than
     # normalised away, because the dot is meaningful elsewhere in this table
     # (``gpt-5.4``, ``kimi-k2.5`` are distinct models, not separator noise).
@@ -235,18 +255,15 @@ _SEED: dict[str, ModelInfo] = {
         "deepseek-r1", 128_000, 65_536, 0.55, 2.19, reasoning=_REASONING_ALWAYS_ON
     ),
     # DeepSeek V4 — source: https://api-docs.deepseek.com/quick_start/pricing
-    # (read 2026-09-27). It supersedes the hand-kept ¥ table in
-    # ``core/mcp_servers/router_mcp_server.py``, whose output price does not
-    # match the vendor's in:out = 1:4. The ``deepseek`` family rule got two
-    # things wrong for every V4 id:
-    #   * window — V4 is 1M with 384K max output, not V3's 128K / 8K. Handing
-    #     compaction 128K makes it fire ~8x too early on the model this CLI runs.
-    #   * price — V3's 0.27/1.10 was inherited by *both* tiers, so the pro/flash
-    #     split vanished from the cost ledger (``scripts/cost_census.py`` ④ read
-    #     a day of gateway traffic as "one model, one price").
+    # (read 2026-09-27). Every V4 id used to fall through to the ``deepseek``
+    # family rule below, which got two things wrong:
+    #   * window — V4 is 1M with 384K max output, not V3's 128K / 8K, so
+    #     anything compacting against this catalog fired ~8x too early.
+    #   * price — V3's 0.27/1.10 was inherited by *both* tiers, so a pro/flash
+    #     split was invisible to anything that accounts by model id.
     # V4 is priced by time of day and a row holds one number, so the **peak**
-    # rate is used: the upper bound is what the census reports ("$上界") and the
-    # safe direction for a budget guard. Off-peak is exactly half.
+    # rate is used: the upper bound is the safe direction for a budget guard.
+    # Off-peak is exactly half.
     # ``deepseek-flash`` is the vendor's current name for V4.1-Flash;
     # ``deepseek-v4-flash`` is a retired alias that still resolves and is billed
     # at the Flash price (vendor footnote 1) — same row, both ids.
@@ -337,9 +354,9 @@ _FAMILY_RULES: tuple[tuple[str, ModelInfo], ...] = (
     ("deepseek-r", _SEED["deepseek-r1"]),
     # V4 tiers are seeded now, so an unseen point release inherits the
     # **cheapest** tier rather than silently taking v3's rate — over-charging a
-    # cheap model is the failure mode that matters for a budget guard, and the
-    # wrong-tier case is exactly what the seeded rows fixed. The vendor's current
-    # name gets its own rule so ``deepseek-flash-*`` does not fall to v3 either.
+    # cheap model is the failure mode that matters for a budget guard. The
+    # vendor's current name gets its own rule so ``deepseek-flash-*`` cannot
+    # fall to v3 either.
     ("deepseek-flash", _SEED["deepseek-flash"]),
     ("deepseek-v4", _SEED["deepseek-v4-flash"]),
     ("deepseek", _SEED["deepseek-v3"]),

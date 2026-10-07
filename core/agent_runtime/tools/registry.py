@@ -6,6 +6,7 @@ from contextlib import AsyncExitStack
 from typing import Any
 
 from core.agent_runtime.tools.base import Tool
+from core.agent_runtime.tools.semantic_hint import build_miss_message
 
 
 class ToolRegistry:
@@ -82,20 +83,18 @@ class ToolRegistry:
 
         tool = self._tools.get(name)
         if not tool:
-            # P2-A7: semantic candidates for a hallucinated/misremembered name
-            # (lesson 17 Taskweaver plugin discovery). Execution still requires
-            # the exact registered name + permission engine — the hint only
-            # helps the model recover.
-            try:
-                from core.agent_runtime.tools.semantic_hint import build_miss_message
-
-                message = build_miss_message(name, self.tool_names)
-            except Exception:  # noqa: BLE001 - hint must never break the call
-                message = (
-                    f"Error: Tool '{name}' not found. "
+            # A misremembered name gets the closest registered names first;
+            # the full list still follows so the model can pick from it. The
+            # hint never widens what is callable: execution still needs the
+            # exact registered name.
+            return (
+                None,
+                params,
+                (
+                    f"Error: {build_miss_message(name, self.tool_names)} "
                     f"Available: {', '.join(self.tool_names)}"
-                )
-            return (None, params, message)
+                ),
+            )
 
         cast_params = tool.cast_params(params)
         errors = tool.validate_params(cast_params)

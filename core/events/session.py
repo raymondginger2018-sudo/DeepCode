@@ -19,6 +19,7 @@ Design:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
@@ -406,9 +407,11 @@ class AgentSession:
         tool_filter: Any | None = None,
         closure_callback: Any | None = None,
         mcp_runtime: McpSessionRuntime | None = None,
+        provider_cleanup: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
         self._runner = AgentRunner(provider)
         self._provider = provider
+        self._provider_cleanup = provider_cleanup
         self._tools = tools
         self._model = model
         self._system_prompt = system_prompt
@@ -622,7 +625,12 @@ class AgentSession:
         # ratio is what tells us prompt caching is actually working.
         import os as _os
 
-        if _os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+        if _os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
             from loguru import logger as _lg
 
             _hit = (
@@ -630,9 +638,8 @@ class AgentSession:
                 or usage.get("cache_read_input_tokens")
                 or usage.get("cached_tokens")
             )
-            _miss = (
-                usage.get("prompt_cache_miss_tokens")
-                or usage.get("cache_creation_input_tokens")
+            _miss = usage.get("prompt_cache_miss_tokens") or usage.get(
+                "cache_creation_input_tokens"
             )
             _lg.info(
                 "perf prompt={} completion={} cache_hit={} cache_miss={} latency_s={}",
@@ -745,6 +752,9 @@ class AgentSession:
         if self._mcp_runtime is not None:
             await self._mcp_runtime.aclose()
         await self._tools.aclose()
+        if self._provider_cleanup is not None:
+            await self._provider_cleanup()
+            self._provider_cleanup = None
 
     async def _cancel_turn_subagents(self) -> None:
         """Stop delegated work without letting repeated Stop interrupt teardown."""
@@ -859,7 +869,12 @@ class AgentSession:
         import time as _time
 
         _turn_t0 = _time.perf_counter()
-        if _os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+        if _os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
             from loguru import logger as _lg
 
             _lg.info("perf-turn user_input_start")
@@ -877,10 +892,18 @@ class AgentSession:
                         stop_reason="mcp_startup_failed",
                     )
                     return
-            if _os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+            if _os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }:
                 from loguru import logger as _lg
 
-                _lg.info("perf-turn mcp_ready elapsed_s={}", round(_time.perf_counter() - _turn_t0, 2))
+                _lg.info(
+                    "perf-turn mcp_ready elapsed_s={}",
+                    round(_time.perf_counter() - _turn_t0, 2),
+                )
             if self._skill_runtime is not None:
                 try:
                     skill_context, skill_token = self._skill_runtime.begin_turn(
@@ -911,10 +934,18 @@ class AgentSession:
                     )
                     return
 
-            if _os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+            if _os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+                "1",
+                "true",
+                "yes",
+                "on",
+            }:
                 from loguru import logger as _lg
 
-                _lg.info("perf-turn skills_ready elapsed_s={}", round(_time.perf_counter() - _turn_t0, 2))
+                _lg.info(
+                    "perf-turn skills_ready elapsed_s={}",
+                    round(_time.perf_counter() - _turn_t0, 2),
+                )
             invocations = (
                 skill_context.snapshot.invocations if skill_context is not None else ()
             )
@@ -980,16 +1011,32 @@ class AgentSession:
                     stop_reason="blocked_by_hook",
                 )
 
-        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
             from loguru import logger as _lg
 
-            _lg.info("perf-turn exe_after_hooks elapsed_s={}", round(__import__("time").perf_counter() - _et_t0, 2))
+            _lg.info(
+                "perf-turn exe_after_hooks elapsed_s={}",
+                round(__import__("time").perf_counter() - _et_t0, 2),
+            )
         self._sync_environment_context()
         self._history.append({"role": "user", "content": text})
-        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
             from loguru import logger as _lg
 
-            _lg.info("perf-turn exe_ctx elapsed_s={}", round(__import__("time").perf_counter() - _et_t0, 2))
+            _lg.info(
+                "perf-turn exe_ctx elapsed_s={}",
+                round(__import__("time").perf_counter() - _et_t0, 2),
+            )
 
         initial: list[dict[str, Any]] = []
         if self._system_prompt:
@@ -1010,10 +1057,18 @@ class AgentSession:
             mcp_context = self._mcp_runtime.instruction_context()
             if mcp_context:
                 turn_context_messages.append({"role": "system", "content": mcp_context})
-        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
             from loguru import logger as _lg
 
-            _lg.info("perf-turn exe_messages elapsed_s={}", round(__import__("time").perf_counter() - _et_t0, 2))
+            _lg.info(
+                "perf-turn exe_messages elapsed_s={}",
+                round(__import__("time").perf_counter() - _et_t0, 2),
+            )
 
         pre_tool_hook = post_tool_hook = permission_request_hook = stop_hook = None
         pre_compact_hook = post_compact_hook = None
@@ -1106,10 +1161,18 @@ class AgentSession:
             if self.execution_profile is not None
             else None
         )
-        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {"1", "true", "yes", "on"}:
+        if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
             from loguru import logger as _lg
 
-            _lg.info("perf-turn exe_hooks elapsed_s={}", round(__import__("time").perf_counter() - _et_t0, 2))
+            _lg.info(
+                "perf-turn exe_hooks elapsed_s={}",
+                round(__import__("time").perf_counter() - _et_t0, 2),
+            )
         spec = AgentRunSpec(
             initial_messages=initial,
             tools=self._tools,

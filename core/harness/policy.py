@@ -37,6 +37,13 @@ __all__ = [
     "resolve_permission_mode",
 ]
 
+__all__ = [
+    "build_permission_engine",
+    "describe_security_posture",
+    "resolve_execution_security_profile",
+    "resolve_permission_mode",
+]
+
 
 def resolve_permission_mode(
     config_mode: str | PermissionMode | None = None,

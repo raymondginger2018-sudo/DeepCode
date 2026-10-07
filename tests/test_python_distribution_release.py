@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
-
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPOSITORY_ROOT / "scripts" / "verify_python_distribution.py"
@@ -97,3 +98,64 @@ def test_distribution_metadata_rejects_a_version_mismatch(tmp_path):
 def test_release_tag_must_match_the_canonical_version(tmp_path):
     with pytest.raises(release.DistributionVerificationError, match="does not match"):
         release.verify_artifacts(tmp_path, release_tag="v1.3.0")
+
+
+def test_packaged_web_manifest_requires_its_entry_assets():
+    files = {
+        "web/web-build.json": json.dumps(
+            {"version": "2.2.0", "buildId": "build"}
+        ).encode(),
+        "web/index.html": b'<script src="/assets/app.js"></script>',
+        "web/assets/app.js": b"console.log('test')",
+    }
+    release.verify_web_assets(files.__getitem__, list(files), "web/", "2.2.0")
+    del files["web/assets/app.js"]
+    with pytest.raises(release.DistributionVerificationError, match="resource missing"):
+        release.verify_web_assets(files.__getitem__, list(files), "web/", "2.2.0")
+
+
+def test_smoke_failure_reports_output_that_the_reader_cannot_decode(tmp_path):
+    """A rejected byte used to wipe out the whole diagnostic.
+
+    Reading without ``encoding`` decoded the child with the locale codec, so a
+    rejected byte raised inside subprocess's reader thread; the thread died, the
+    process result stayed clean, and ``_run`` reported the command with no
+    output at all. ``0x91`` is invalid UTF-8 and cp936, so the byte is rejected
+    on every runner.
+    """
+
+    code = (
+        "import sys; "
+        "sys.stdout.buffer.write(b'partial \\x91 output\\n'); "
+        "sys.stdout.buffer.flush(); "
+        "sys.exit(3)"
+    )
+    with pytest.raises(release.DistributionVerificationError) as failure:
+        release._run([sys.executable, "-c", code], cwd=tmp_path)
+
+    message = str(failure.value)
+    assert "partial" in message
+    assert "output" in message
+    assert "\ufffd" in message
+
+
+def test_smoke_children_are_told_to_write_utf8(monkeypatch, tmp_path):
+    """The read side declares UTF-8, so the child has to speak it too.
+
+    Otherwise CJK output from pip or the CLI degrades into replacement
+    characters that the release report cannot be read from.
+    """
+
+    observed = {}
+
+    def fake_run(command, **kwargs):
+        observed.update(kwargs)
+        raise subprocess.CalledProcessError(1, command, output="out", stderr="err")
+
+    monkeypatch.setattr(release.subprocess, "run", fake_run)
+    with pytest.raises(release.DistributionVerificationError, match="boom"):
+        release._run(["boom"], cwd=tmp_path)
+
+    assert observed["encoding"] == "utf-8"
+    assert observed["errors"] == "replace"
+    assert observed["env"]["PYTHONIOENCODING"] == "utf-8"

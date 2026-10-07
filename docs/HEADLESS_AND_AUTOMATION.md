@@ -72,8 +72,6 @@ deepcode exec "Review this change" \
 - `--skill` is repeatable and selects Skills for this Turn.
 - `--resume` keeps the original Session and stored workspace unless an explicit
   `--workspace` override is supplied for this process.
-- `--max-iterations` is a diagnostic sampling limit; it is unlimited by
-  default.
 
 In non-interactive **Ask** mode, an approval that cannot be answered is denied.
 Use `--access read-only` for inspection. Use `--access full-access` only in a
@@ -105,8 +103,6 @@ deepcode loop --resume <session-id>
 
 Connection, model, and Thinking overrides affect only the next Turn started by
 the command. `--token-budget` is optional; omit it for an unbudgeted Goal.
-`--max-iterations` remains an optional diagnostic limit rather than a product
-default.
 
 ### Automation management
 
@@ -148,7 +144,7 @@ deepcode automation delete <automation-id>
 `automation run` accepts `--request-id <key>` as an idempotency key when a
 caller may retry the same request. Deleting an Automation retires its
 definition while retaining its durable Run history. Interval schedules execute
-while a scheduler-enabled Desktop or App Server runtime is active; disabling an
+while the background service is running, including with all clients closed; disabling an
 interval does not remove the **Run now** path.
 
 Add `--json` to Automation commands for machine-readable output. List and Run
@@ -176,6 +172,19 @@ deepcode provider set work-openrouter \
   --template openrouter \
   --api-key-env OPENROUTER_API_KEY
 ```
+
+On a workstation you can keep a key in the operating system keychain instead.
+Install the optional `keyring` package, set `DEEPCODE_KEYRING=1`, and store the
+key under the service `deepcode` with the connection id as the user name:
+
+```console
+python -m pip install keyring
+keyring set deepcode work-openrouter
+```
+
+DeepCode reads the keychain only when the credential store has no key for that
+connection, and never writes to it; `--api-key` still saves to the credential
+store. Any keychain error falls back to the next source instead of failing.
 
 Connect an OpenAI-compatible gateway:
 
@@ -248,6 +257,11 @@ deepcode mcp list
 deepcode mcp add local-tools --approval writes --command python3 server.py
 deepcode mcp remove local-tools
 ```
+
+`mcp list` flags each server that is disabled, is missing a required
+environment variable, or is handed a stored credential, and ends with a one-line
+count of enabled servers that still expose every tool or add no MCP approval
+gate (`auto` or `approve`).
 
 Place `--command` last because the remaining values are passed to the stdio
 server. Use `--workspace <path> --scope project --trust` for an explicitly
@@ -345,7 +359,6 @@ deepcode exec "检查本次修改" \
 - `--skill` 可以重复传入，为本 Turn 选择多个 Skills。
 - `--resume` 保留原 Session 与记录的 workspace；只有显式传入
   `--workspace` 才会为本进程临时覆盖执行目录。
-- `--max-iterations` 是可选诊断限制，默认不限制。
 
 无交互的 **Ask** 模式无法回答审批时会拒绝该工具调用。只读检查请使用
 `--access read-only`。只有明确接受本地无限制执行风险时才使用
@@ -374,8 +387,7 @@ deepcode loop --resume <session-id>
 ```
 
 连接、模型和 Thinking 覆盖只影响该命令启动的下一个 Turn。
-`--token-budget` 是可选项；不传入就是无预算 Goal。`--max-iterations` 同样只是
-可选诊断限制，不是产品默认上限。
+`--token-budget` 是可选项；不传入就是无预算 Goal。
 
 ### Automation 管理
 
@@ -442,6 +454,17 @@ deepcode provider set work-openrouter \
   --api-key-env OPENROUTER_API_KEY
 ```
 
+在个人电脑上，也可以把密钥放在操作系统钥匙串里。安装可选的 `keyring` 包，设置
+`DEEPCODE_KEYRING=1`，再以 `deepcode` 为服务名、连接 ID 为用户名保存密钥：
+
+```console
+python -m pip install keyring
+keyring set deepcode work-openrouter
+```
+
+只有凭据存储里没有该连接的密钥时，DeepCode 才会读取钥匙串，而且从不写入钥匙串；
+`--api-key` 仍然保存到凭据存储。钥匙串出错时会回退到下一个来源，不会导致失败。
+
 接入 OpenAI-compatible 网关：
 
 ```console
@@ -507,6 +530,10 @@ deepcode mcp list
 deepcode mcp add local-tools --approval writes --command python3 server.py
 deepcode mcp remove local-tools
 ```
+
+`mcp list` 会标出已停用、缺少必需环境变量或被传入已存凭据的 server，并在末尾
+用一行统计仍然暴露全部工具、或没有额外 MCP 审批关口（`auto` 或 `approve`）的
+已启用 server 数量。
 
 `--command` 之后的参数会原样传给 stdio server，因此应放在最后。用户凭据用
 `--credential-env NAME=connection-id` 绑定，不要把 secret 写进 JSON。Desktop

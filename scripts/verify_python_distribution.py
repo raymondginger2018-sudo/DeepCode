@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import venv
@@ -21,6 +23,20 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import InvalidVersion, Version
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+
+# ``python scripts/verify_python_distribution.py`` puts ``scripts/`` on
+# ``sys.path``, so the repository root is added explicitly before importing the
+# shared subprocess policy. Duplicating that policy here is how the verifier and
+# the runtime it checks would drift apart.
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
+
+from core.platform_compat import (
+    configure_utf8_stdio,
+    subprocess_env,
+    subprocess_text_kwargs,
+)
+
 PACKAGE_NAME = "deepcode-hku"
 MINIMUM_MCP_VERSION = Version("1.29")
 UNSUPPORTED_MCP_VERSION = Version("2")
@@ -243,7 +259,43 @@ def verify_artifacts(
         expected_version=expected_version,
         source=sdist,
     )
+    with zipfile.ZipFile(wheel) as archive:
+        verify_web_assets(
+            archive.read, archive.namelist(), "app_server/web_assets/", expected_version
+        )
+    with tarfile.open(sdist, "r:gz") as archive:
+        names = archive.getnames()
+        root = names[0].split("/", 1)[0]
+
+        def read(name):
+            member = archive.extractfile(name)
+            if member is None:
+                raise DistributionVerificationError(f"missing web resource: {name}")
+            return member.read()
+
+        verify_web_assets(
+            read, names, root + "/app_server/web_assets/", expected_version
+        )
     return VerifiedArtifacts(wheel=wheel, sdist=sdist, version=expected_version)
+
+
+def verify_web_assets(read, names, prefix: str, version: str) -> None:
+    """A release containing only the Python API is not a complete Web release."""
+    try:
+        manifest = json.loads(read(prefix + "web-build.json"))
+        index = read(prefix + "index.html").decode()
+        if manifest.get("version") != version or not manifest.get("buildId"):
+            raise ValueError("web build/version mismatch")
+        resources = re.findall(r'(?:src|href)="/(assets/[^"<>]+)"', index)
+        if not any(path.endswith(".js") for path in resources):
+            raise ValueError("web entry script is missing")
+        for resource in resources:
+            if prefix + resource not in names:
+                raise ValueError(f"web resource missing: {resource}")
+    except (KeyError, OSError, ValueError) as exc:
+        raise DistributionVerificationError(
+            f"packaged browser client is invalid: {exc}"
+        ) from exc
 
 
 def _venv_python(root: Path) -> Path:
@@ -257,11 +309,12 @@ def _run(
     stdin=None,
     timeout: int = 180,
 ) -> None:
-    environment = {
-        **os.environ,
-        "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-        "PYTHONNOUSERSITE": "1",
-    }
+    environment = subprocess_env(
+        {
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+            "PYTHONNOUSERSITE": "1",
+        }
+    )
     try:
         subprocess.run(
             command,
@@ -270,7 +323,7 @@ def _run(
             stdin=stdin,
             check=True,
             capture_output=True,
-            text=True,
+            **subprocess_text_kwargs(),
             timeout=timeout,
         )
     except subprocess.CalledProcessError as exc:
@@ -344,6 +397,7 @@ def smoke_installed_wheel(wheel: Path) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    configure_utf8_stdio()
     parser = argparse.ArgumentParser(
         description="Verify DeepCode Python artifacts and their installed runtime."
     )

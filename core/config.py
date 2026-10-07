@@ -20,7 +20,7 @@ Public API:
 - :class:`AgentDefaults`, :class:`AgentPhase`, :class:`ProviderConfig`,
   :class:`ToolsConfig`, :class:`WorkspaceConfig`,
   :class:`DocumentSegmentationConfig`, :class:`LoggerConfig`,
-  :class:`LLMLoggerConfig` – sub-models
+  :class:`DictationConfig`, :class:`LLMLoggerConfig` – sub-models
 - :func:`load_config` – read JSON and resolve ``${ENV_VAR}`` references
 - :func:`make_llm_provider` – build the right
   :class:`core.providers.base.LLMProvider` for a workflow phase
@@ -34,9 +34,10 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from loguru import logger
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 from pydantic.alias_generators import to_camel
 
 from core.keyring import keyring_get  # P0-3: env → .env → OS keyring fallback
@@ -50,6 +51,11 @@ from core.providers.egress import (
     describe_denial,
     evaluate_provider_egress,
     resolve_egress_policy,
+)
+from core.providers.protocol_config import (
+    ProviderCompat,
+    ProviderProtocol,
+    protocol_adapter,
 )
 from core.providers.registry import (
     PROVIDERS,
@@ -75,6 +81,7 @@ class _Base(BaseModel):
         alias_generator=to_camel,
         populate_by_name=True,
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
 
@@ -153,6 +160,18 @@ class ProviderConfig(_Base):
     api_key: str | None = None
     api_base: str | None = None
     extra_headers: dict[str, str] | None = None
+    protocol: ProviderProtocol = "auto"
+    compat: ProviderCompat = Field(default_factory=ProviderCompat)
+    auth: Literal["api_key", "none"] = "api_key"
+
+    @model_validator(mode="after")
+    def validate_wire(self):
+        self.compat.validate_protocol(self.protocol)
+        if self.auth == "none" and self.protocol == "anthropic_messages":
+            raise ValueError(
+                "Unauthenticated endpoints currently require an OpenAI protocol"
+            )
+        return self
 
 
 class ManualModelConfig(_Base):
@@ -175,6 +194,19 @@ class ManualModelConfig(_Base):
     context_window: int | None = None
     max_output_tokens: int | None = None
     reasoning_efforts: list[str] | Literal[False] | None = None
+    input_modalities: list[Literal["text", "image"]] | None = Field(
+        default=None, min_length=1, max_length=2
+    )
+    tool_calling: bool | None = None
+    compat: ProviderCompat = Field(default_factory=ProviderCompat)
+
+    @model_validator(mode="after")
+    def validate_modalities(self):
+        if self.input_modalities is not None and len(set(self.input_modalities)) != len(
+            self.input_modalities
+        ):
+            raise ValueError("Input modalities must be unique")
+        return self
 
 
 class ConnectionProfileConfig(_Base):
@@ -187,6 +219,9 @@ class ConnectionProfileConfig(_Base):
     label: str = ""
     template: str = "custom"
     adapter: Literal["openai_compat", "anthropic"] | None = None
+    protocol: ProviderProtocol = "auto"
+    auth: Literal["api_key", "none", "oauth"] = "api_key"
+    compat: ProviderCompat = Field(default_factory=ProviderCompat)
     api_base: str | None = None
     api_key_env: str | None = None
     extra_headers: dict[str, str] = Field(default_factory=dict)
@@ -195,6 +230,48 @@ class ConnectionProfileConfig(_Base):
     )
     manual_models: list[str | ManualModelConfig] = Field(default_factory=list)
     enabled: bool = True
+
+    @model_validator(mode="after")
+    def validate_wire(self):
+        spec = find_by_name(self.template)
+        legacy = self.adapter or (spec.backend if spec else "openai_compat")
+        effective = protocol_adapter(self.protocol, legacy)
+        if (
+            self.protocol != "auto"
+            and self.adapter is not None
+            and self.adapter != effective
+        ):
+            raise ValueError(
+                "Explicit protocol and legacy adapter disagree; clear the adapter or select the matching protocol"
+            )
+        if self.auth == "none" and effective == "anthropic":
+            raise ValueError(
+                "Unauthenticated endpoints currently require an OpenAI protocol"
+            )
+        if self.auth == "oauth" and (
+            self.template != "openrouter"
+            or self.protocol not in {"auto", "openai_chat"}
+            or effective != "openai_compat"
+            or self.api_base
+            not in {
+                None,
+                "https://openrouter.ai/api/v1",
+                "https://openrouter.ai/api/v1/",
+            }
+            or self.api_key_env
+            or any(
+                key.lower() in {"authorization", "x-api-key"}
+                for key in self.extra_headers
+            )
+        ):
+            raise ValueError(
+                "OAuth currently requires the official OpenRouter Chat endpoint without credential overrides"
+            )
+        self.compat.validate_protocol(self.protocol)
+        for model in self.manual_models:
+            if isinstance(model, ManualModelConfig):
+                model.compat.validate_protocol(self.protocol)
+        return self
 
 
 class EgressPolicyConfig(_Base):
@@ -242,6 +319,8 @@ class ProvidersConfig(_Base):
     openrouter: ProviderConfig = Field(default_factory=ProviderConfig)
     forge: ProviderConfig = Field(default_factory=ProviderConfig)
     requesty: ProviderConfig = Field(default_factory=ProviderConfig)
+    opper: ProviderConfig = Field(default_factory=ProviderConfig)
+    bedrock: ProviderConfig = Field(default_factory=ProviderConfig)
     anthropic: ProviderConfig = Field(default_factory=ProviderConfig)
     openai: ProviderConfig = Field(default_factory=ProviderConfig)
     deepseek: ProviderConfig = Field(default_factory=ProviderConfig)
@@ -328,6 +407,76 @@ class SecurityConfig(_Base):
 class WorkspaceConfig(_Base):
     root: str = "./deepcode_lab"
     max_input_mb: int = 100
+
+
+class DictationConfig(_Base):
+    """Voice input for the prompt box, transcribed by a Parakeet-style server.
+
+    Dictation is opt-in by presence: with no ``dictation`` block the prompt box
+    offers no microphone and the app server reports the capability as
+    unavailable, so nothing changes for an install that does not want it.
+
+    ``endpoint`` is the *trust boundary* of this feature — a voice recording is
+    a verbatim copy of what the user said, so the host that terminates the
+    connection reads all of it (and is subject to ``providers.egress`` like any
+    other model endpoint). It speaks the OpenAI transcription contract, which
+    local Parakeet servers (``mlx_audio.server``) implement, so the audio can
+    stay on the machine:
+
+    - ``endpoint``: base URL without a trailing slash, e.g.
+      ``http://127.0.0.1:8000/v1``. The client posts to
+      ``<endpoint>/audio/transcriptions``.
+    - ``model``: the model name the server should transcribe with, e.g.
+      ``mlx-community/parakeet-tdt-0.6b-v3``. Required: the server decides what
+      an unknown or empty name means, so guessing one here would silently pick
+      a model the user did not choose.
+    - ``language``: optional pass-through for endpoints that take a language
+      hint. Parakeet v3 detects the language itself, so ``None`` (the default)
+      sends no hint at all.
+    - ``apiKeyEnv``: name of the environment variable holding the bearer token.
+      The secret is deliberately never read from the config file — a project
+      config is a file the user's repository controls.
+    - ``timeoutSeconds``: whole-request budget. The first request usually loads
+      the model on the server, so the default is generous.
+    - ``maxAudioSeconds``: cap the clients enforce by stopping the recording.
+
+    A project-level config cannot set any of this (see
+    :func:`_project_runtime_layer`): a repository must not be able to redirect
+    the microphone.
+    """
+
+    endpoint: str = Field(min_length=1)
+    model: str = Field(min_length=1)
+    language: str | None = None
+    api_key_env: str | None = None
+    timeout_seconds: float = Field(default=60.0, gt=0, le=600)
+    max_audio_seconds: int = Field(default=120, ge=1, le=600)
+
+    @model_validator(mode="after")
+    def validate_endpoint(self):
+        endpoint = self.endpoint.strip()
+        if not endpoint:
+            raise ValueError("dictation.endpoint must not be empty")
+        if endpoint == "local":
+            self.endpoint = "local"
+            return self
+        if not endpoint.startswith(("http://", "https://")):
+            raise ValueError(
+                "dictation.endpoint must be 'local' or an absolute http:// or https:// URL"
+            )
+        parsed = urlsplit(endpoint)
+        if not parsed.netloc:
+            raise ValueError("dictation.endpoint must name a host")
+        if parsed.username or parsed.password:
+            raise ValueError(
+                "dictation.endpoint must not embed credentials; use apiKeyEnv"
+            )
+        if parsed.query or parsed.fragment:
+            raise ValueError("dictation.endpoint must not carry a query or fragment")
+        # Normalized once here so the request path is a plain concatenation and
+        # a trailing slash cannot produce `//audio/transcriptions`.
+        self.endpoint = endpoint.rstrip("/")
+        return self
 
 
 class DocumentSegmentationConfig(_Base):
@@ -422,6 +571,11 @@ class DeepCodeConfig(BaseSettings):
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
+    # Absent means "voice input is off"; present means the user picked an
+    # endpoint for it. A default *instance* could not tell those apart, and a
+    # disabled microphone that still ships an endpoint would be a config that
+    # reads as configured while doing nothing.
+    dictation: DictationConfig | None = None
     document_segmentation: DocumentSegmentationConfig = Field(
         default_factory=DocumentSegmentationConfig,
         validation_alias=AliasChoices("documentSegmentation", "document_segmentation"),
@@ -695,12 +849,18 @@ def _project_runtime_layer(raw: dict[str, Any]) -> dict[str, Any]:
     environment. For legacy compatibility a project-level literal ``apiKey``
     remains readable against the registry provider's trusted default endpoint;
     all routing fields are discarded.
+
+    ``dictation`` is discarded for the same reason: its endpoint receives raw
+    microphone audio, so a cloned repository must not be able to point it at a
+    host of its own choosing.
     """
 
+    sanitized = dict(raw)
+    if sanitized.pop("dictation", None) is not None:
+        logger.trace("Ignoring project dictation endpoint; dictation is user-owned")
     providers = raw.get("providers")
     if not isinstance(providers, dict):
-        return raw
-    sanitized = dict(raw)
+        return sanitized
     sanitized_providers: dict[str, Any] = {}
     for name, value in providers.items():
         if name == "profiles" or not isinstance(value, dict):
@@ -987,12 +1147,18 @@ def make_llm_provider(
             "Set agents.defaults.provider or fill in the matching providers.<name>.apiKey."
         )
 
-    backend = spec.backend
+    protocol = provider_cfg.protocol if provider_cfg else "auto"
+    backend = protocol_adapter(protocol, spec.backend)
     api_key = provider_cfg.api_key if provider_cfg else None
     api_base = provider_cfg.api_base if provider_cfg else None
     extra_headers = provider_cfg.extra_headers if provider_cfg else None
 
-    needs_key = not (spec.is_oauth or spec.is_local or spec.is_direct)
+    auth_mode = provider_cfg.auth if provider_cfg else "api_key"
+    if auth_mode == "none" and backend == "anthropic":
+        raise ConfigError("Anthropic Messages requires an API key")
+    needs_key = auth_mode != "none" and not (
+        spec.is_oauth or spec.is_local or spec.is_direct
+    )
     if needs_key and not api_key:
         raise ConfigError(
             f"Provider '{spec.name}' (phase '{phase}') requires providers.{spec.name}.apiKey "
@@ -1012,6 +1178,7 @@ def make_llm_provider(
             api_base=effective_base,
             default_model=chosen_model,
             extra_headers=extra_headers,
+            compat=provider_cfg.compat if provider_cfg else None,
         )
     elif backend == "openai_compat":
         from core.providers.openai_compat import OpenAICompatProvider
@@ -1022,6 +1189,9 @@ def make_llm_provider(
             default_model=chosen_model,
             extra_headers=extra_headers,
             spec=spec,
+            protocol=protocol,
+            compat=provider_cfg.compat if provider_cfg else None,
+            auth_mode=auth_mode,
         )
     else:
         raise ValueError(
@@ -1045,6 +1215,7 @@ __all__ = [
     "ConnectionProfileConfig",
     "ManualModelConfig",
     "DeepCodeConfig",
+    "DictationConfig",
     "DocumentSegmentationConfig",
     "EgressPolicyConfig",
     "LLMLoggerConfig",
