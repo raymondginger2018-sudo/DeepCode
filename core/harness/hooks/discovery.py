@@ -112,7 +112,19 @@ def discover_hooks(
         blocked_reported = False
         for event_name, groups in events.items():
             if event_name not in HOOK_EVENT_NAMES:
-                continue  # ignore unknown event keys, don't warn (forward-compat)
+                # Still not dispatched -- a config written for a newer engine must
+                # not break this one -- but no longer silent.  Measured 2026-09-27:
+                # this project declared a cerebellum failure-signal hook under
+                # ``OnError``, a key the engine never dispatches, so the hook was
+                # dead config: ``skill_signals`` stayed 0 and the whole
+                # self-evolution chain behind it (proposals, gate runs, lineage)
+                # was empty, with no symptom anywhere a user would look.
+                warnings.append(
+                    f"{path}: hook event {event_name!r} is never dispatched by this "
+                    f"engine, so its hooks cannot run (known events: "
+                    f"{', '.join(HOOK_EVENT_NAMES)})"
+                )
+                continue
             for group in groups:
                 before = len(handlers)
                 order = _append_group(

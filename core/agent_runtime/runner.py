@@ -85,8 +85,10 @@ from core.reasoning import ReasoningChannel
 _DEFAULT_ERROR_MESSAGE = "Sorry, I encountered an error calling the AI model."
 _PERSISTED_MODEL_ERROR_PLACEHOLDER = "[Assistant reply unavailable due to model error.]"
 _DEFAULT_MAX_ITERATIONS_MESSAGE = (
-    "I reached the maximum number of tool call iterations ({max_iterations}) "
-    "without completing the task. You can try breaking the task into smaller steps."
+    "I reached the maximum number of tool call iterations ({max_iterations}) and "
+    "stopped here. Those iterations ran {tool_calls} tool calls, and any file "
+    "changes they made are still in place — so check the current state before "
+    "assuming the work is unfinished. To continue, ask me to carry on from here."
 )
 _MAX_EMPTY_RETRIES = 2
 _MAX_LENGTH_RECOVERIES = 3
@@ -538,7 +540,24 @@ class AgentRunner:
                     template = (
                         spec.max_iterations_message or _DEFAULT_MAX_ITERATIONS_MESSAGE
                     )
-                    final_content = template.format(max_iterations=spec.max_iterations)
+                    # The ceiling ends the *sampling*, not the work. The runner
+                    # cannot see whether what is on disk already solves the task
+                    # (a cancelled run with a passing patch is a known outcome),
+                    # so it reports what it does know — the budget is spent,
+                    # this many tool calls ran, their effects persist — instead
+                    # of asserting an outcome it never inspected.
+                    final_content = template.format(
+                        max_iterations=spec.max_iterations,
+                        tool_calls=len(tools_used),
+                    )
+                    logger.info(
+                        "Run hit the iteration ceiling for {}: {} iterations, "
+                        "{} tool calls executed; stopping without inspecting "
+                        "whether the work is complete",
+                        spec.session_key or "default",
+                        spec.max_iterations,
+                        len(tools_used),
+                    )
                     self._append_final_message(messages, final_content)
                     break
 

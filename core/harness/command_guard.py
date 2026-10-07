@@ -40,7 +40,7 @@ import re
 import shlex
 from urllib.parse import urlparse
 
-from core.network.hostnames import is_domain_allowed
+from core.network.hostnames import is_domain_allowed, normalize_domain
 
 __all__ = [
     "find_confusables",
@@ -206,6 +206,26 @@ _FETCHERS = frozenset(
         "invoke-webrequest",
         "invoke-restmethod",
         "irm",
+    }
+)
+
+# Programs that ask a resolver about a *name*. They take a bare hostname rather
+# than an ``http(s)://`` URL, so the URL-shaped scan in ``screen_egress`` never
+# sees ``dig TXT payload.example`` and the domain policy would hold no opinion
+# about it. Same policy as a fetch, different argument shape to extract — which
+# is the whole reason this is a second set rather than an entry in _FETCHERS.
+# Name resolution is worth an explicit rule because it is the one egress path
+# that survives HTTP-level controls: a process that cannot open a socket can
+# still ask the system resolver.
+_RESOLVERS = frozenset(
+    {
+        "delv",
+        "dig",
+        "drill",
+        "host",
+        "kdig",
+        "nslookup",
+        "resolve-dnsname",
     }
 )
 
@@ -416,18 +436,55 @@ def _url_host(url: str) -> str | None:
     return parsed.hostname or None
 
 
+def _resolve_names(tokens: list[str]) -> list[str]:
+    """Hostnames a resolver invocation would ask about.
+
+    Resolver arguments are not URLs, so names are picked out by *shape*: a token
+    is a queried name when it validates as a hostname and contains a dot.
+    ``normalize_domain`` is reused as that shape test rather than a local regex,
+    because it is the same validator the policy compares against — a token that
+    passes here cannot then be rejected downstream as malformed, which matters
+    since :func:`is_domain_allowed` fails closed on malformed input and would
+    otherwise report an unparseable token as "outside the allow-list".
+
+    Flags are dropped by their ``-``/``+`` prefix (``+short``, ``-type=TXT``);
+    the dot requirement drops bare record types (``TXT``, ``ANY``) and
+    single-label names. ``@server`` is unwrapped, so ``dig @8.8.8.8 host.example``
+    reports the resolver as well as the name — both are egress endpoints.
+    """
+
+    names: list[str] = []
+    for token in tokens:
+        candidate = token.lstrip("@")
+        if not candidate or candidate.startswith(("-", "+")) or "." not in candidate:
+            continue
+        try:
+            normalize_domain(candidate)
+        except (TypeError, ValueError):
+            # A path, a URL, a glob or prose — not a name. The guard holds no
+            # opinion about it and must not convert that into a denial.
+            continue
+        names.append(candidate)
+    return names
+
+
 def screen_egress(
     command: str,
     *,
     allowed_domains: tuple[str, ...] = (),
     blocked_domains: tuple[str, ...] = (),
 ) -> str | None:
-    """Flag remote-code pipelines and fetches from untrusted hosts.
+    """Flag remote-code pipelines, untrusted fetches and untrusted name lookups.
 
     Returns a human-readable reason, or ``None``. With no ``allowed_domains``
     configured the domain rule is inert and only the pipeline shape and the
     explicit ``blocked_domains`` are enforced — an empty allow-list must never
     be mistaken for "nothing is allowed", or every benign fetch would break.
+
+    A resolver invocation (``dig``/``nslookup``/... — see ``_RESOLVERS``) is
+    held to the same domain policy as a fetch: it reaches the same network by a
+    route the URL-shaped check cannot see, so leaving it out would make the
+    policy inconsistent with itself rather than merely incomplete.
     """
 
     if not command or not command.strip() or _screens_disabled():
@@ -438,7 +495,23 @@ def screen_egress(
         for index, tokens in enumerate(stages):
             if not tokens:
                 continue
-            if _program(tokens[0]) not in _FETCHERS:
+
+            program = _program(tokens[0])
+
+            if program in _RESOLVERS:
+                for name in _resolve_names(tokens[1:]):
+                    if not is_domain_allowed(
+                        name,
+                        allowed_domains=allowed_domains,
+                        blocked_domains=blocked_domains,
+                    ):
+                        return (
+                            f"name lookup for a host outside the allow-list "
+                            f"({name}) via {program}"
+                        )
+                continue
+
+            if program not in _FETCHERS:
                 continue
             urls = _urls(tokens)
             if not urls:

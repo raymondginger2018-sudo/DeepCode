@@ -10,8 +10,8 @@ schema-valid, so the arguments are the only place it shows.
 The screens are filters, not boundaries (the sandbox is). What these tests pin
 down is narrower and honest:
 
-* the canonical shapes fire — ``<fetcher> <url> | <interpreter>`` and a
-  transposed package name;
+* the canonical shapes fire — ``<fetcher> <url> | <interpreter>``, a transposed
+  package name, and a name lookup aimed outside the domain policy;
 * ordinary developer commands do *not* fire, because a screen that cries wolf
   gets waived, and a waived screen protects nothing;
 * every waiver is explicit and named.
@@ -123,6 +123,96 @@ def test_egress_enforces_blocked_domains_without_an_allowlist():
         blocked_domains=("evil.test",),
     )
     assert reason is not None and "evil.test" in reason
+
+
+# --- screen_egress: name lookups -------------------------------------------
+# Name resolution is the one egress path that survives an HTTP-level control: a
+# process that cannot open a socket can still ask the resolver. It reaches the
+# same network by a route the URL-shaped check above cannot see, so it is held
+# to the same domain policy.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "dig example.com",
+        "nslookup example.com",
+        "host example.com",
+        "Resolve-DnsName -Name example.com",
+        "dig +short -type=TXT example.com",
+    ],
+)
+def test_name_lookups_are_inert_without_a_policy(command):
+    # A default install must not block every `dig`: the domain rule is opt-in
+    # for lookups exactly as it is for fetches, and a screen that fires on
+    # ordinary work gets waived wholesale.
+    assert screen_egress(command) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "dig evil.test",
+        "nslookup evil.test",
+        "host evil.test",
+        "Resolve-DnsName -Name evil.test",
+        "dig +short TXT evil.test",
+    ],
+)
+def test_name_lookups_respect_the_allowlist(command):
+    reason = screen_egress(command, allowed_domains=("files.pythonhosted.org",))
+    assert reason is not None and "evil.test" in reason
+
+
+def test_name_lookups_allow_a_listed_host():
+    assert (
+        screen_egress(
+            "dig files.pythonhosted.org", allowed_domains=("files.pythonhosted.org",)
+        )
+        is None
+    )
+
+
+def test_name_lookups_enforce_blocked_domains_without_an_allowlist():
+    reason = screen_egress("dig evil.test", blocked_domains=("evil.test",))
+    assert reason is not None and "evil.test" in reason
+
+
+def test_name_lookup_reason_names_the_host_not_a_flag():
+    # The shape filter must yield the queried name, never a flag or a record
+    # type: a reason reading "+short" is unreadable, and — since
+    # is_domain_allowed fails closed on malformed input — it would also mean
+    # the screen fired on the wrong token.
+    reason = screen_egress(
+        "dig +short -type=TXT evil.test", allowed_domains=("files.pythonhosted.org",)
+    )
+    assert reason is not None
+    assert "evil.test" in reason
+    assert "+short" not in reason and "TXT" not in reason
+
+
+def test_name_lookup_screens_the_resolver_address_too():
+    # ``dig @8.8.8.8 name`` names two egress endpoints; the resolver is one.
+    reason = screen_egress("dig @8.8.8.8 evil.test", blocked_domains=("8.8.8.8",))
+    assert reason is not None and "8.8.8.8" in reason
+
+
+def test_name_lookup_ignores_non_hostname_arguments():
+    # Record types, bare labels and paths are not names; only the hostname-shaped
+    # token is reported.
+    reason = screen_egress(
+        "dig TXT ANY localhost ./zonefile.txt evil.test",
+        allowed_domains=("files.pythonhosted.org",),
+    )
+    assert reason is not None and "evil.test" in reason
+
+
+def test_acme_txt_challenge_is_not_flagged():
+    # The deliberate boundary: a TXT query is *not* suspicious in itself. Asking
+    # about one's own DNS record is ordinary work (a certificate challenge, a
+    # just-published record), so a blanket TXT rule would be the crying-wolf
+    # failure this module refuses to have.
+    assert screen_egress("dig +short TXT _acme-challenge.example.com") is None
 
 
 # --- screen_install ---------------------------------------------------------

@@ -23,6 +23,7 @@ from core.domain.execution_security import (
 from core.harness.permissions import PermissionDecision, PermissionMode
 from core.harness.policy import (
     build_permission_engine,
+    describe_security_posture,
     resolve_execution_security_profile,
     resolve_permission_mode,
 )
@@ -211,3 +212,74 @@ def test_invalid_config_action_raises(bad_action):
         build_permission_engine(
             _cfg(permissions={"write_file": {"*": bad_action}}), cwd="/w"
         )
+
+
+# --- posture reporting ------------------------------------------------------
+
+
+def test_posture_reports_full_auto_as_unattended():
+    """The one fact a reader needs: will anyone be asked before a tool runs?
+
+    ``full_auto`` short-circuits the engine with an unconditional ALLOW while
+    still carrying an ``on_request`` approval policy, so a report that trusted
+    the policy field alone would label the most permissive configuration as
+    gated.
+    """
+
+    profile = resolve_execution_security_profile(
+        None, default_mode=PermissionMode.FULL_AUTO
+    )
+    posture = describe_security_posture(profile, sandbox_backend="job")
+    assert posture["unattended"] is True
+    assert posture["permission_mode"] == "full_auto"
+    assert posture["sandbox_backend"] == "job"
+
+
+@pytest.mark.parametrize("mode", [PermissionMode.DEFAULT, PermissionMode.PLAN])
+def test_posture_reports_gated_modes_as_attended(mode):
+    profile = resolve_execution_security_profile(None, default_mode=mode)
+    assert describe_security_posture(profile)["unattended"] is False
+
+
+def test_posture_reports_full_access_preset_and_counts_rules():
+    profile = resolve_execution_security_profile(
+        _cfg(permissions={"bash": {"git push *": "ask"}})
+    )
+    posture = describe_security_posture(profile)
+    assert posture["permission_rule_count"] == len(profile.permission_rules)
+    assert posture["access_preset"] in {"legacy", "full_access", "ask", "read_only"}
+    assert posture["sandbox_backend"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected_fence"),
+    [
+        ("seatbelt", True),
+        ("bwrap", True),
+        ("job", False),  # Windows: process-tree isolation only
+        ("none", False),
+        ("unknown", False),
+    ],
+)
+def test_posture_reports_what_the_backend_actually_confines(backend, expected_fence):
+    # ``command_sandbox`` records that a sandbox was *requested*, not that the
+    # active one confines anything. The Job Object backend leaves the filesystem
+    # open, so on Windows the requested and the enforced values disagree and a
+    # reader holding only the requested one overestimates the protection.
+    profile = resolve_execution_security_profile(None)
+    posture = describe_security_posture(profile, sandbox_backend=backend)
+    assert posture["filesystem_fence"] is expected_fence
+
+
+def test_posture_fence_follows_the_named_backend_not_the_environment(monkeypatch):
+    # The report must never name one backend while describing another's
+    # confinement — that is the mismatch this field exists to make visible.
+    monkeypatch.setenv("DEEPCODE_SANDBOX", "1")
+    profile = resolve_execution_security_profile(None)
+    reported = describe_security_posture(profile, sandbox_backend="seatbelt")
+    assert reported["sandbox_backend"] == "seatbelt"
+    assert reported["filesystem_fence"] is True
+    assert (
+        describe_security_posture(profile, sandbox_backend="job")["filesystem_fence"]
+        is False
+    )

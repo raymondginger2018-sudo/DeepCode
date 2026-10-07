@@ -364,10 +364,11 @@ async def test_explicit_sampling_limit_remains_available_for_diagnostics() -> No
                 content="",
                 tool_calls=[
                     ToolCallRequest(
-                        id=f"c{index}",
+                        id=f"c{index}{suffix}",
                         name="echo",
-                        arguments={"text": str(index)},
+                        arguments={"text": f"{index}{suffix}"},
                     )
+                    for suffix in ("a", "b")
                 ],
                 finish_reason="tool_calls",
             )
@@ -380,6 +381,16 @@ async def test_explicit_sampling_limit_remains_available_for_diagnostics() -> No
     assert result.stop_reason == "max_iterations"
     assert provider.calls == 3
     assert "maximum number of tool call iterations (3)" in (result.final_content or "")
+    # The ceiling ends the *sampling*, not the work. Two tool calls per iteration
+    # across three iterations is what actually ran, and that is the number the
+    # message reports — deliberately distinct from the iteration limit, so this
+    # assertion cannot pass by echoing the limit back.
+    assert len(result.tools_used) == 6
+    assert "6 tool calls" in (result.final_content or "")
+    # And it must not assert an outcome it never inspected: a truncated run may
+    # already have done the work (cancelled runs whose patch passes the tests are
+    # a documented SWE-bench outcome), so claiming otherwise is a false report.
+    assert "without completing the task" not in (result.final_content or "")
 
 
 @pytest.mark.asyncio

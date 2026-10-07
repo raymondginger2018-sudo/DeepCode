@@ -8,6 +8,11 @@ tests. An instance is *resolved* iff
 * every ``fail_to_pass`` test now passes, **and**
 * every ``pass_to_pass`` test still passes.
 
+and the patch cannot buy that score by editing the tests it is graded by: hunks
+touching test artefacts are dropped before the patch is applied, which is how
+the official harness's separate gold test patch is reproduced without Docker
+(see :func:`eval.swebench.predict.strip_test_hunks`).
+
 The official Verified set is scored by the ``swebench`` Docker harness
 instead (:mod:`eval.swebench.run`); this path is for fast iteration on the
 local benchmark where a real resolved-rate can be produced without Docker.
@@ -21,7 +26,7 @@ import tempfile
 from pathlib import Path
 
 from eval.swebench.instance import Instance
-from eval.swebench.predict import prepare_workspace
+from eval.swebench.predict import prepare_workspace, strip_test_hunks
 from eval.swebench.report import ResultRow
 
 
@@ -80,25 +85,39 @@ def evaluate_local(
             detail=f"setup failed: {exc}",
         )
 
-    applied = _apply_patch(str(eval_dir), patch)
+    # The graded tests are the instrument, not part of the answer: any chunk
+    # that rewrites them is dropped before the patch is applied, so a score
+    # cannot be bought by editing the measurement. The prediction record keeps
+    # the untouched patch; only this application is filtered.
+    applicable, dropped = strip_test_hunks(patch)
+    applied = _apply_patch(str(eval_dir), applicable)
     if not applied:
+        if not patch_generated:
+            detail = "empty patch"
+        elif dropped and not applicable.strip():
+            detail = f"patch only touched test artefacts ({', '.join(dropped)})"
+        else:
+            detail = "patch did not apply"
         return ResultRow(
             instance_id=instance.instance_id,
             resolved=False,
             fail_to_pass_ok=False,
             pass_to_pass_ok=False,
             patch_generated=patch_generated,
-            detail="empty patch" if not patch_generated else "patch did not apply",
+            detail=detail,
         )
 
     f2p_ok, f2p_detail = _pytest(str(eval_dir), instance.fail_to_pass)
     p2p_ok, p2p_detail = _pytest(str(eval_dir), instance.pass_to_pass)
     resolved = f2p_ok and p2p_ok
+    detail = f"FAIL_TO_PASS: {f2p_detail} | PASS_TO_PASS: {p2p_detail}"
+    if dropped:
+        detail += f" | dropped test-path hunks: {', '.join(dropped)}"
     return ResultRow(
         instance_id=instance.instance_id,
         resolved=resolved,
         fail_to_pass_ok=f2p_ok,
         pass_to_pass_ok=p2p_ok,
         patch_generated=patch_generated,
-        detail=f"FAIL_TO_PASS: {f2p_detail} | PASS_TO_PASS: {p2p_detail}",
+        detail=detail,
     )

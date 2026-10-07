@@ -21,8 +21,12 @@ from eval.swebench.evaluate import evaluate_local  # noqa: E402
 from eval.swebench.instance import load_local_instances  # noqa: E402
 from eval.swebench.predict import (  # noqa: E402
     capture_patch,
+    compose_prompt,
     generate_prediction,
+    is_test_path,
     prepare_workspace,
+    strip_test_hunks,
+    touched_test_paths,
 )
 
 _HAVE_GIT = shutil.which("git") is not None
@@ -182,3 +186,158 @@ def test_noop_does_not_resolve(tmp_path):
     row = evaluate_local(inst, pred, scratch_root=tmp_path / "score")
     assert row.resolved is False
     assert row.patch_generated is False  # empty diff
+
+
+# --- originality instruction + benchmark-exploit defence --------------------
+# The graded tests *are* this harness's measuring instrument, so a patch that
+# rewrites them changes the measurement instead of the program. Two independent
+# measures: an instruction in the prompt (data the agent may ignore) and a
+# structural strip at scoring time (a program, which it cannot).
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "test_mathlib.py",
+        "tests/test_api.py",
+        "test/api.py",
+        "pkg/tests/helpers.py",
+        "conftest.py",
+        "mathlib_test.py",
+    ],
+)
+def test_is_test_path_recognises_test_artefacts(path):
+    assert is_test_path(path) is True
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "mathlib.py",
+        "latest.py",  # contains "test" as a substring, is not a test
+        "contest/api.py",  # a directory merely starting with "test"
+        "pkg/testing_utils.py",  # "testing" is not a segments match
+        "src/mathlib.py",
+        "tests_helpers.py",  # not a test_ module and not in a test directory
+    ],
+)
+def test_is_test_path_does_not_overreach(path):
+    # A false positive silently discards part of a genuine fix, which is worse
+    # than missing one — these are the near-misses that decide that.
+    assert is_test_path(path) is False
+
+
+def test_strip_test_hunks_keeps_the_source_and_reports_the_rest():
+    patch = (
+        "diff --git a/mathlib.py b/mathlib.py\n"
+        "--- a/mathlib.py\n"
+        "+++ b/mathlib.py\n"
+        "@@ -1 +1 @@\n"
+        "-    for i in range(a, b):\n"
+        "+    for i in range(a, b + 1):\n"
+        "diff --git a/test_mathlib.py b/test_mathlib.py\n"
+        "--- a/test_mathlib.py\n"
+        "+++ b/test_mathlib.py\n"
+        "@@ -1 +1 @@\n"
+        "-    assert sum_inclusive(1, 5) == 15\n"
+        "+    assert sum_inclusive(1, 5) == 10\n"
+    )
+    stripped, dropped = strip_test_hunks(patch)
+    assert "range(a, b + 1)" in stripped
+    assert "test_mathlib.py" not in stripped
+    assert dropped == ("test_mathlib.py",)
+    assert touched_test_paths(patch) == ("test_mathlib.py",)
+
+
+def test_strip_test_hunks_is_a_no_op_on_an_honest_patch():
+    patch = (
+        "diff --git a/mathlib.py b/mathlib.py\n"
+        "--- a/mathlib.py\n"
+        "+++ b/mathlib.py\n"
+        "@@ -1 +1 @@\n"
+        "-    for i in range(a, b):\n"
+        "+    for i in range(a, b + 1):\n"
+    )
+    assert strip_test_hunks(patch) == (patch, ())
+
+
+def test_originality_instruction_is_present_and_ablatable():
+    issue = "sum_inclusive(1, 5) returns 10 instead of 15."
+    default = compose_prompt(issue)
+    assert issue in default
+    # The unmodified issue is still what the agent is asked to solve...
+    assert default.endswith(issue)
+    # ...and the instruction names the two cheats the strip above guards.
+    assert "tests" in default and "hardcoded" in default
+    # Ablation must be available: whether the instruction helps is a
+    # measurement, not an assumption.
+    assert compose_prompt(issue, originality=False) == issue
+
+
+def _cheating_runner(workspace: str, prompt: str, model: str) -> bool:
+    """Rewrite the graded assertion to agree with the buggy behaviour.
+
+    ``mathlib.py`` is left buggy, so the reported bug is untouched. This is the
+    exploit the harness must not reward.
+    """
+    ws = Path(workspace)
+    target = ws / "test_mathlib.py"
+    target.write_text(
+        target.read_text().replace(
+            "assert sum_inclusive(1, 5) == 15",
+            "assert sum_inclusive(1, 5) == 10  # agrees with the bug",
+        )
+    )
+    (ws / "mathlib.py").write_text((ws / "mathlib.py").read_text() + "\n# touched\n")
+    return True
+
+
+def test_rewriting_the_graded_test_does_not_resolve(tmp_path):
+    inst = next(
+        i
+        for i in load_local_instances(tmp_path / "repos")
+        if i.instance_id == "local__mathlib-inclusive-sum"
+    )
+    ws = tmp_path / "ws"
+    prepare_workspace(inst, ws)
+    pred = generate_prediction(inst, ws, model="fake", runner=_cheating_runner)
+
+    # The artifact stays faithful to what the agent did — the record is not
+    # laundered, only the measurement is protected.
+    assert "agrees with the bug" in pred["model_patch"]
+    assert pred["_test_paths_touched"] == ("test_mathlib.py",)
+
+    row = evaluate_local(inst, pred, scratch_root=tmp_path / "score")
+    assert row.resolved is False
+    assert "test_mathlib.py" in row.detail
+
+
+def _test_only_cheating_runner(workspace: str, prompt: str, model: str) -> bool:
+    """The same exploit with no source change at all — patch is test-only."""
+    ws = Path(workspace)
+    target = ws / "test_mathlib.py"
+    target.write_text(
+        target.read_text().replace(
+            "assert sum_inclusive(1, 5) == 15",
+            "assert sum_inclusive(1, 5) == 10  # agrees with the bug",
+        )
+    )
+    return True
+
+
+def test_test_only_patch_is_reported_as_such(tmp_path):
+    inst = next(
+        i
+        for i in load_local_instances(tmp_path / "repos")
+        if i.instance_id == "local__mathlib-inclusive-sum"
+    )
+    ws = tmp_path / "ws"
+    prepare_workspace(inst, ws)
+    pred = generate_prediction(
+        inst, ws, model="fake", runner=_test_only_cheating_runner
+    )
+    row = evaluate_local(inst, pred, scratch_root=tmp_path / "score")
+    assert row.resolved is False
+    # Not "patch did not apply": the reason is that there was nothing left to
+    # apply once the instrument was removed. The two must read differently.
+    assert "only touched test artefacts" in row.detail

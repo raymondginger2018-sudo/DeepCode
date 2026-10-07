@@ -97,7 +97,11 @@ def _parse_frontmatter(text: str) -> dict[str, str]:
 
 
 def audit_root(root: Path) -> dict:
-    result = {"root": root.relative_to(ROOT).as_posix(), "skills": [], "missing_skill_md": []}
+    result = {
+        "root": root.relative_to(ROOT).as_posix(),
+        "skills": [],
+        "missing_skill_md": [],
+    }
     if not root.is_dir():
         return result
     for child in sorted(root.iterdir()):
@@ -138,7 +142,9 @@ def _skill_hash(root: Path, name: str) -> str | None:
 
 def audit_mirrors() -> dict:
     """Name asymmetry + SKILL.md drift, canonical treated as the source of truth."""
-    present = [(label, root, kind) for label, root, kind in MIRROR_ROOTS if root.is_dir()]
+    present = [
+        (label, root, kind) for label, root, kind in MIRROR_ROOTS if root.is_dir()
+    ]
     sets = {label: _skill_names(root) for label, root, _ in present}
     kinds = {label: kind for label, _, kind in present}
     canonical = sets.get("canonical", set())
@@ -254,6 +260,40 @@ def audit_bloat(roots: list[Path]) -> list[dict]:
     return findings
 
 
+# --------------------------------------------------------------------------- index registration
+
+
+INDEX_PATH = ROOT / ".deepcode" / "skills" / "INDEX.md"
+INDEX_ROOT = ROOT / ".deepcode" / "skills"
+
+
+def audit_index_registration() -> list[str]:
+    """Skill dirs on disk that the skills ``INDEX.md`` never names.
+
+    Landing a skill directory is only half of landing the capability: the
+    catalogue is how a skill is discovered at all, so an unregistered skill is
+    one nobody invokes.  Found by measurement rather than by reading -- 13 of the
+    143 project skills were present on disk and absent from the index, one of
+    them (``verification-baseline``) in active use.
+
+    Only the project root is checked, since that is the tree ``INDEX.md``
+    describes.  The front-matter ``name`` matched the directory name for every
+    skill inspected, so matching on the directory name is a fair test here
+    rather than a guess at which of the two the index would have used.
+    """
+    if not INDEX_PATH.is_file() or not INDEX_ROOT.is_dir():
+        return []
+    index = INDEX_PATH.read_text(encoding="utf-8", errors="replace")
+    return sorted(
+        child.name
+        for child in INDEX_ROOT.iterdir()
+        if child.is_dir()
+        and not child.name.startswith(".")
+        and (child / "SKILL.md").is_file()
+        and child.name not in index
+    )
+
+
 # --------------------------------------------------------------------------- baseline
 
 
@@ -271,9 +311,14 @@ def _load_baseline() -> set[str]:
     return entries
 
 
-def _collect_hygiene(reports: list[dict]) -> list[tuple[str, str, str]]:
+def _collect_hygiene(
+    reports: list[dict], unregistered: list[str] | None = None
+) -> list[tuple[str, str, str]]:
     """(baseline_id, detail, severity) for every hygiene violation found."""
     out = []
+    for name in unregistered or ():
+        path = f".deepcode/skills/{name}"
+        out.append((f"index-unregistered|{path}", f"not in INDEX.md: {path}/", "fail"))
     for report in reports:
         for name in report["missing_skill_md"]:
             path = f"{report['root']}/{name}"
@@ -282,7 +327,13 @@ def _collect_hygiene(reports: list[dict]) -> list[tuple[str, str, str]]:
             if skill["missing"]:
                 key = f"missing-meta|{skill['path']}"
                 out.append(
-                    (key, "missing {}: {}".format(",".join(skill["missing"]), skill["path"]), "fail")
+                    (
+                        key,
+                        "missing {}: {}".format(
+                            ",".join(skill["missing"]), skill["path"]
+                        ),
+                        "fail",
+                    )
                 )
     return out
 
@@ -305,7 +356,8 @@ def main() -> int:
             names.setdefault(skill["name"], []).append(skill["path"])
     duplicates = {name: paths for name, paths in names.items() if len(paths) > 1}
 
-    hygiene = _collect_hygiene(reports)
+    unregistered = audit_index_registration()
+    hygiene = _collect_hygiene(reports, unregistered)
     mirrors = audit_mirrors()
     pins = audit_pins()
     bloat = audit_bloat(roots)
@@ -334,7 +386,9 @@ def main() -> int:
         for name in drifted:
             mirror_warns.append(f"SKILL.md drift (canonical vs {label}): {name}")
     pin_warns = [
-        "unpinned package: {} -> {}".format(p["server"], p["spec"]) for p in pins if not p["pinned"]
+        "unpinned package: {} -> {}".format(p["server"], p["spec"])
+        for p in pins
+        if not p["pinned"]
     ]
 
     if want_json:
@@ -343,6 +397,7 @@ def main() -> int:
                 {
                     "roots": [r.as_posix() for r in roots],
                     "reports": reports,
+                    "index_unregistered": unregistered,
                     "duplicates": duplicates,
                     "hygiene": {"known": knowndebt, "new": newdebt},
                     "mirrors": mirrors,
@@ -358,12 +413,20 @@ def main() -> int:
     total_skills = sum(len(r["skills"]) for r in reports)
     total_missing_md = sum(len(r["missing_skill_md"]) for r in reports)
     total_missing_meta = sum(1 for r in reports for s in r["skills"] if s["missing"])
+    # ``knowndebt`` now holds more than one kind of hygiene entry, so its length
+    # can no longer stand in for the "missing SKILL.md" baseline: counting per
+    # kind keeps each line honest about what it is reporting.
+    baselined_md = sum(1 for key, _ in knowndebt if key.startswith("no-skill-md|"))
+    baselined_index = sum(
+        1 for key, _ in knowndebt if key.startswith("index-unregistered|")
+    )
     print("== 1) skill hygiene ==")
     print(f"Skill roots scanned : {len(roots)}")
     print(f"Skills found        : {total_skills}")
-    print(f"Missing SKILL.md    : {total_missing_md}  (baselined {len(knowndebt)})")
+    print(f"Missing SKILL.md    : {total_missing_md}  (baselined {baselined_md})")
     print(f"Missing frontmatter : {total_missing_meta}")
     print(f"Duplicate names     : {len(duplicates)}")
+    print(f"Not in INDEX.md     : {len(unregistered)}  (baselined {baselined_index})")
     for key, detail in knowndebt:
         print(f"  [BASELINED] {detail}")
     for key, detail in newdebt:
@@ -397,7 +460,9 @@ def main() -> int:
         print("  (no package-launched MCP servers found)")
 
     print("\n== 4) skill budget (SkillBloat 2608.21929) ==")
-    print(f"  budget per skill: {SKILL_MAX_BYTES // (1024 * 1024)} MiB / {SKILL_MAX_FILES} files")
+    print(
+        f"  budget per skill: {SKILL_MAX_BYTES // (1024 * 1024)} MiB / {SKILL_MAX_FILES} files"
+    )
     if bloat:
         for found in bloat[:CAP]:
             reasons = []
@@ -419,13 +484,17 @@ def main() -> int:
     else:
         print(f"  [PASS] hygiene: no new violations ({len(knowndebt)} baselined)")
     warn_count = len(mirror_warns) + len(pin_warns) + len(bloat)
-    print(f"  [{'FAIL' if strict else 'WARN'}] mirrors+pins+bloat: {warn_count} finding(s)")
+    print(
+        f"  [{'FAIL' if strict else 'WARN'}] mirrors+pins+bloat: {warn_count} finding(s)"
+    )
 
     if report_only:
         return 0
     if newdebt:
-        print("\n[X] Fix the new hygiene violations, or add a justified line to "
-              f"{BASELINE_PATH.name}.")
+        print(
+            "\n[X] Fix the new hygiene violations, or add a justified line to "
+            f"{BASELINE_PATH.name}."
+        )
         return 1
     if strict and warn_count:
         print("\n[X] --strict: mirror/pin/bloat findings must be zero.")

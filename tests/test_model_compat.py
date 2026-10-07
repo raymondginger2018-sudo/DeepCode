@@ -24,6 +24,7 @@ from core.providers.registry import find_by_name  # noqa: E402
 
 OPENAI = find_by_name("openai")
 DASHSCOPE = find_by_name("dashscope")
+DEEPSEEK = find_by_name("deepseek")
 
 
 # ---- primitives ------------------------------------------------------------
@@ -126,3 +127,60 @@ def test_no_spec_is_safe():
     assert c.model_name == "whatever"
     assert c.token_limit_field == "max_tokens"
     assert c.include_temperature is True
+
+
+# ---- deepseek: thinking-by-default endpoints still need the echo ------------
+
+
+def test_thinking_endpoint_echoes_even_when_no_effort_was_requested():
+    """A thinking-by-default endpoint must get the echo without an effort.
+
+    Regression (2026-09-19): gating the empty ``reasoning_content`` echo on
+    "we asked for thinking" meant that with ``reasoning_effort=None`` we sent
+    no thinking body while the server thought anyway. Whenever turn 1 happened
+    to emit no trace, the replayed assistant turn carried no
+    ``reasoning_content`` at all and the provider rejected the *next* request:
+
+        400 The `reasoning_content` in the thinking mode must be passed back
+            to the API
+
+    ...which killed every turn-2 tool result, i.e. most agentic runs.
+    """
+
+    for effort in (None, "auto"):
+        c = resolve_model_compat(
+            model_name="deepseek-v4-flash", spec=DEEPSEEK, reasoning_effort=effort
+        )
+        # We are not asking the server to think...
+        assert c.thinking_extra_body is None
+        # ...but it may think anyway, so the field must be present.
+        assert c.inject_empty_reasoning_content is True
+
+
+def test_the_echo_still_needs_a_capable_model_and_a_dialect():
+    """Controls: no thinking mode, or no endpoint dialect, still means no echo."""
+
+    assert (
+        resolve_model_compat(
+            model_name="gpt-4o", spec=DEEPSEEK, reasoning_effort=None
+        ).inject_empty_reasoning_content
+        is False
+    )
+    assert (
+        resolve_model_compat(
+            model_name="deepseek-v4-flash", spec=OPENAI, reasoning_effort=None
+        ).inject_empty_reasoning_content
+        is False
+    )
+
+
+def test_explicit_none_skips_the_echo():
+    """An explicit ``none`` tells the endpoint to stop thinking — measured
+    against the live API, ``thinking={"type": "disabled"}`` is honored — so no
+    echo is needed there."""
+
+    c = resolve_model_compat(
+        model_name="deepseek-v4-flash", spec=DEEPSEEK, reasoning_effort="none"
+    )
+    assert c.thinking_extra_body == {"thinking": {"type": "disabled"}}
+    assert c.inject_empty_reasoning_content is False

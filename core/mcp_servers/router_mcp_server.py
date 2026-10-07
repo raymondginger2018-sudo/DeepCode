@@ -5,28 +5,27 @@
 
 Router MCP · 通用智能路由引擎（纯付费 · 已移除所有免费模型）
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  轻量问答   → V4 Flash   (¥1)   ⚡
-  复杂分析   → V4 Pro     (¥3)   🧠
-  缠论推演   → V4 Pro     (¥3)   📐
+  轻量问答   → V4 Flash   (¥2)   ⚡   ← ¥/百万 tokens 输入价，官方**高峰**价（闲时×0.5）
+  复杂分析   → V4 Pro     (¥9)   🧠
+  缠论推演   → V4 Pro     (¥9)   📐
   日常数据   → 本地计算   (¥0)   💻
 
 注意：所有免费外部 API 模型已于 2026-08-21 移除（用户要求）。
 分层路由中 grunt/code/deep 层不再有免费通道，直接走付费兜底。
-local 层保留（本机 Ollama，隐私任务数据不出网）。
+local 层保留（本机 FreeToken 35B-A3B 优先，Ollama 系列兜底，隐私任务数据不出网）。
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """
+
 import os
 import re
 import json
 import math
 import asyncio
-import traceback
-from datetime import datetime, date, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 import httpx
-import pandas as pd
 from mcp.server.fastmcp import FastMCP
 
 # 本地小脑级联 + 语义缓存（自包含模块，缺失/出错时自动降级为纯路由模式）
@@ -51,7 +50,7 @@ def _load_env_key(name: str) -> str:
     与 router_mcp_gateway._load_api_key 同一套约定：MCP 服务器进程由 Harness
     spawn，只注入 DEEPSEEK_API_KEY；其余 Provider Key 由本函数自 .env 补齐。
     .env 可能是 GBK/ANSI 编码（Windows 中文环境），需编码回退。
-    
+
     安全改进：
     1. 限制向上遍历的目录层数（从6层减少到3层）
     2. 只允许加载特定的环境变量（白名单）
@@ -59,18 +58,25 @@ def _load_env_key(name: str) -> str:
     key = os.environ.get(name, "").strip()
     if key:
         return key
-    
+
     # 安全的环境变量白名单 - 只允许加载这些变量
     ALLOWED_ENV_VARS = {
-        "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "TUSHARE_TOKEN",
-        "GITHUB_PERSONAL_ACCESS_TOKEN", "NVIDIA_API_KEY", "ZHIPU_API_KEY",
-        "SILICONFLOW_API_KEY", "SCNET_TP_API_KEY", "AGNES_API_KEY"
+        "DEEPSEEK_API_KEY",
+        "DEEPSEEK_BASE_URL",
+        "TUSHARE_TOKEN",
+        "GITHUB_PERSONAL_ACCESS_TOKEN",
+        "NVIDIA_API_KEY",
+        "ZHIPU_API_KEY",
+        "SILICONFLOW_API_KEY",
+        "SCNET_TP_API_KEY",
+        "AGNES_API_KEY",
+        "XIAOMI_TOKEN_PLAN_CN_API_KEY",
     }
-    
+
     # 只允许加载白名单中的环境变量
     if name not in ALLOWED_ENV_VARS:
         return ""
-    
+
     # 向上逐级找 .env：core 部署在 C:/DEEPCODE/core/mcp_servers（3 级上），
     # .dsh 部署在 C:/DEEPCODE/.dsh/mcp-servers/router（4 级上），都收敛到 C:/DEEPCODE/.env
     candidates = []
@@ -107,59 +113,104 @@ def _load_env_key(name: str) -> str:
             continue
     return ""
 
+
 # DEEPSEEK_API_KEY 兜底：环境变量缺失时自 .env 读取（DEEPCODE 等客户端
 # 若未注入该变量，服务器也能从项目 .env 自举，避免 import 期崩溃）
 if not API_KEY:
     API_KEY = _load_env_key("DEEPSEEK_API_KEY")
 if not API_KEY:
-    raise RuntimeError("DEEPSEEK_API_KEY 未设置。请创建 .env 文件并添加 DEEPSEEK_API_KEY=your_key")
+    raise RuntimeError(
+        "DEEPSEEK_API_KEY 未设置。请创建 .env 文件并添加 DEEPSEEK_API_KEY=your_key"
+    )
 
 # ── Provider API Key（仅保留付费 Key；免费模型已全部移除）──
 ZHIPU_API_KEY = _load_env_key("ZHIPU_API_KEY")
 SILICONFLOW_API_KEY = _load_env_key("SILICONFLOW_API_KEY")
 SCNET_TP_API_KEY = _load_env_key("SCNET_TP_API_KEY")
+# 小米官网 MiMo Token Plan（tp- 专属密钥）。⚠ 与 SCNET 的 MIMO-V2.5-PRO 无关：
+# 那是另一渠道的模型名，实测已 422 Model Not Exist；本变量供「小米官网直连」用。
+XIAOMI_TOKEN_PLAN_CN_API_KEY = _load_env_key("XIAOMI_TOKEN_PLAN_CN_API_KEY")
 
 # Provider API Base
 ZHIPU_BASE = "https://open.bigmodel.cn/api/paas/v4"
 SILICONFLOW_BASE = "https://api.siliconflow.cn/v1"
 SCNET_BASE = "https://api.scnet.cn/api/llm/v1"
+XIAOMI_BASE = "https://token-plan-cn.xiaomimimo.com/v1"
 
 # 本地 Ollama server（隐私/NDA 兜底；Ollama OpenAI 兼容端点 11434 常驻，无需手动起 llama-server）
 LOCAL_LLAMA_BASE = "http://127.0.0.1:11434/v1"
 
+# 本地 FreeToken（MoE 推理引擎，OpenAI 兼容端点 1919；需手动 `freetoken serve` 拉起，
+# 未启动时 local 层自动回落到 Ollama —— 2026-09-27 接入）
+FREETOKEN_BASE = "http://127.0.0.1:1919/v1"
+FREETOKEN_MODEL = "Qwen3.6-35B-A3B-NVFP4"
+
 # 成本表（¥/百万 tokens）— 与 deepseek-direct 合并后统一口径
-# cache_hit 为 DeepSeek 前缀缓存命中价（逆向恢复官方 CNY 牌价，v4-flash 1:50:100、v4-pro 1:120:240）
+# 数据来源 = 厂商官方页 https://api-docs.deepseek.com/zh-cn/quick_start/pricing（2026-09-27 读取）。
+# 官方为**分时定价**：空闲时段 = 高峰时段 ×0.5；高峰 = 北京时间周一至周五 9:00-12:00、14:00-18:00
+# （不含中国法定节假日）。一行只能写一个数 ⇒ 本表取**高峰价（上界）**，对预算守卫是安全方向，
+# 与 core/providers/catalog.py 的 deepseek-v4 行**同一口径**。
+# ⚠️ 旧值（flash ¥1/¥2、pro ¥3/¥6，注释自称"逆向恢复官方 CNY 牌价"）与官方页对不上：
+#   真值比价 命中:输入:输出 = flash 1:50:200、pro 1:30:90 ⇒ 已改正。仓内的表/注释都不构成价格证据。
 MODEL_COSTS = {
-    "deepseek-v4-flash": {"in": 1,  "out": 2,  "cache_hit": 0.02,  "emoji": "⚡", "label": "V4 Flash", "note": "官方牌价 ¥1/¥2，缓存命中 ¥0.02"},
-    "deepseek-v4-pro":   {"in": 3,  "out": 6,  "cache_hit": 0.025, "emoji": "🧠", "label": "V4 Pro",   "note": "官方牌价 ¥3/¥6，缓存命中 ¥0.025"},
-    "deepseek-r1":       {"in": 3,  "out": 6,  "cache_hit": 0.025, "emoji": "🔴", "label": "R1→V4 Pro", "note": "R1 已下线，深度推理/极限推理自动落到 V4 Pro（成本按 V4 Pro 计）"},
+    "deepseek-v4-flash": {
+        "in": 2,
+        "out": 8,
+        "cache_hit": 0.04,
+        "emoji": "⚡",
+        "label": "V4 Flash",
+        "note": "官方高峰价 ¥2/¥8，缓存命中 ¥0.04（闲时×0.5；退役别名 deepseek-v4-flash 同价）",
+    },
+    "deepseek-v4-pro": {
+        "in": 9,
+        "out": 27,
+        "cache_hit": 0.30,
+        "emoji": "🧠",
+        "label": "V4 Pro",
+        "note": "官方高峰价 ¥9/¥27，缓存命中 ¥0.30（闲时×0.5）",
+    },
+    "deepseek-r1": {
+        "in": 9,
+        "out": 27,
+        "cache_hit": 0.30,
+        "emoji": "🔴",
+        "label": "R1→V4 Pro",
+        "note": "R1 已下线，深度推理/极限推理自动落到 V4 Pro（成本按 V4 Pro 计 ⇒ 取 Pro 高峰价）",
+    },
 }
 
 # 模型 ID 映射（API 实际使用的模型名）
 # 注意：DeepSeek 已迁移 v4 系列，官方仅支持 deepseek-v4-pro / deepseek-v4-flash；
 #       deepseek-reasoner 别名已废弃（实际返回 v4-flash），故 deepseek-r1 映射到 v4-pro。
 MODEL_ID_MAP = {
-    "deepseek-v4-pro":   "deepseek-v4-pro",
+    "deepseek-v4-pro": "deepseek-v4-pro",
     "deepseek-v4-flash": "deepseek-v4-flash",
-    "deepseek-r1":       "deepseek-v4-pro",
+    "deepseek-r1": "deepseek-v4-pro",
 }
 
 # ── effort→模型 统一映射（单一事实来源，合并自 deepcode-telemetry/provider_router.py）──
 # effort 表达「用户期望的思考深度」；classify() 表达「内容复杂度」。
 # 优先级: force_model > effort > force_route/classify 自动分类
 EFFORT_MODEL_MAP = {
-    "low":    "deepseek-v4-flash",
+    "low": "deepseek-v4-flash",
     "medium": "deepseek-v4-flash",
-    "high":   "deepseek-v4-pro",
-    "xhigh":  "deepseek-r1",
-    "max":    "deepseek-r1",
+    "high": "deepseek-v4-pro",
+    "xhigh": "deepseek-r1",
+    "max": "deepseek-r1",
 }
 EFFORT_MAX_TOKENS = {
-    "low": 2048, "medium": 4096, "high": 8192, "xhigh": 16384, "max": 32768,
+    "low": 2048,
+    "medium": 4096,
+    "high": 8192,
+    "xhigh": 16384,
+    "max": 32768,
 }
 EFFORT_LABELS = {
-    "low": "⚡ 快速（Flash）", "medium": "⚡ 标准（Flash）", "high": "🧠 深度（Pro）",
-    "xhigh": "🔴 推理（R1）", "max": "🔴 极限推理（R1）",
+    "low": "⚡ 快速（Flash）",
+    "medium": "⚡ 标准（Flash）",
+    "high": "🧠 深度（Pro）",
+    "xhigh": "🔴 推理（R1）",
+    "max": "🔴 极限推理（R1）",
 }
 
 # ════════════════════════════════════════════════════════════════
@@ -167,61 +218,142 @@ EFFORT_LABELS = {
 # ════════════════════════════════════════════════════════════════
 # 所有免费外部模型已于 2026-08-21 移除（用户要求「没鸟用」）。
 # 各层仅保留付费兜底通道，不再有免费重试链。
-#   grunt 打杂   → V4 Flash (¥1)  直接付费
-#   code  代码活 → V4 Flash (¥1)  直接付费
-#   main  主力   → 硅基 V4-Flash → V4 Flash (¥1)  双付费通道
-#   deep  攻坚   → V4 Pro   (¥3)  直接付费
-#   local 本地   → Qwen2.5-3B（本机 Ollama，隐私/NDA，数据不出网）
+#   grunt 打杂   → V4 Flash (¥2)  直接付费    ← 括号内 = 官方**高峰**输入价（¥/百万 tokens）
+#   code  代码活 → V4 Flash (¥2)  直接付费
+#   main  主力   → 硅基 V4-Flash → V4 Flash (¥2)  双付费通道
+#   deep  攻坚   → V4 Pro   (¥9)  直接付费
+#   local 本地   → FreeToken Qwen3.6-35B-A3B (1919) → Ollama 系列 (11434) 兜底
 TIER_POLICY = {
     "grunt": {
         "label": "打杂（翻译/格式化/抽取/摘要/整理）",
         "emoji": "🧹",
         "channels": [
-            {"provider": "deepseek", "model": "deepseek-v4-flash", "cost": 1, "timeout": 90,
-             "note": "付费兜底 ¥1/¥2"},
+            {
+                "provider": "deepseek",
+                "model": "deepseek-v4-flash",
+                "cost": 2,
+                "cost_out": 8,
+                "timeout": 90,
+                "note": "付费兜底 ¥2/¥8",
+            },
         ],
     },
     "code": {
         "label": "代码活（代码审查/PoC 起草/模式匹配）",
         "emoji": "🔧",
         "channels": [
-            {"provider": "deepseek", "model": "deepseek-v4-flash", "cost": 1, "timeout": 90,
-             "note": "付费兜底 ¥1/¥2"},
+            {
+                "provider": "deepseek",
+                "model": "deepseek-v4-flash",
+                "cost": 2,
+                "cost_out": 8,
+                "timeout": 90,
+                "note": "付费兜底 ¥2/¥8",
+            },
         ],
     },
     "main": {
         "label": "主力（复杂分析/多轮迭代/长文档）",
         "emoji": "⚡",
         "channels": [
-            {"provider": "scnet", "model": "DeepSeek-V4-Flash", "cost": 1, "timeout": 90,
-             "note": "SCNet Token Plan · V4-Flash · 套餐额度抵扣（缓存命中更省）"},
-            {"provider": "siliconflow-dsv4flash", "model": "deepseek-ai/DeepSeek-V4-Flash", "cost": 1,
-             "timeout": 90,
-             "note": "硅基流动 V4-Flash · 同模型国内直连 · 余额不足(30001)自动降级官方"},
-            {"provider": "deepseek", "model": "deepseek-v4-flash", "cost": 1, "timeout": 90,
-             "note": "V4 Flash · ¥1/¥2 · 快且稳"},
-            ],
+            {
+                "provider": "scnet",
+                "model": "DeepSeek-V4-Flash",
+                "cost": 1,
+                "timeout": 90,
+                "note": "SCNet Token Plan · V4-Flash · 套餐额度抵扣（缓存命中更省）",
+            },
+            {
+                "provider": "xiaomi",
+                "model": "mimo-v2.6-flash",
+                "cost": 0,
+                "timeout": 180,
+                "note": "小米官网 MiMo Token Plan · V2.6-Flash · 套餐额度（tp- 密钥直连，非 SCNET）",
+            },
+            {
+                "provider": "siliconflow-dsv4flash",
+                "model": "deepseek-ai/DeepSeek-V4-Flash",
+                "cost": 1,
+                "timeout": 90,
+                "note": "硅基流动 V4-Flash · 同模型国内直连 · 余额不足(30001)自动降级官方",
+            },
+            {
+                "provider": "deepseek",
+                "model": "deepseek-v4-flash",
+                "cost": 2,
+                "cost_out": 8,
+                "timeout": 90,
+                "note": "V4 Flash · ¥2/¥8 · 快且稳",
+            },
+        ],
     },
     "deep": {
         "label": "攻坚（利用链推演/深度推理/报告评审）",
         "emoji": "🔴",
         "channels": [
-            {"provider": "scnet", "model": "GLM-5.2", "cost": 6, "timeout": 180,
-             "note": "SCNet Token Plan · GLM-5.2 · 1M ctx 攻坚（套餐额度）"},
-            {"provider": "scnet", "model": "MIMO-V2.5-PRO", "cost": 6, "timeout": 180,
-             "note": "SCNet · MiMo-V2.5-Pro · 1.1M ctx 推理旗舰（套餐额度）"},
-            {"provider": "deepseek", "model": "deepseek-v4-pro", "cost": 3, "timeout": 120,
-             "note": "付费兜底 ¥3/¥6"},
+            {
+                "provider": "scnet",
+                "model": "GLM-5.2",
+                "cost": 6,
+                "timeout": 180,
+                "note": "SCNet Token Plan · GLM-5.2 · 1M ctx 攻坚（套餐额度）",
+            },
+            {
+                "provider": "scnet",
+                "model": "MIMO-V2.5-PRO",
+                "cost": 6,
+                "timeout": 180,
+                "note": "SCNet · MiMo-V2.5-Pro · 1.1M ctx 推理旗舰（套餐额度）",
+            },
+            {
+                "provider": "xiaomi",
+                "model": "mimo-v2.6-pro",
+                "cost": 0,
+                "timeout": 180,
+                "note": "小米官网 MiMo Token Plan · V2.6-Pro · 1M ctx 推理旗舰（tp- 密钥直连，非 SCNET）",
+            },
+            {
+                "provider": "deepseek",
+                "model": "deepseek-v4-pro",
+                "cost": 9,
+                "cost_out": 27,
+                "timeout": 120,
+                "note": "付费兜底 ¥9/¥27",
+            },
         ],
     },
     "local": {
         "label": "本地隐私（NDA/敏感任务，数据不出网）",
         "emoji": "🖥️",
         "channels": [
-            {"provider": "gpt-oss", "model": "gpt-oss:20b", "cost": 0, "timeout": 600,
-             "note": "Ollama GPT-OSS-20B · 本机11434 · 20B参数 · 中等复杂度（数据不出网）"},
-            {"provider": "local", "model": "qwen2.5:3b", "cost": 0, "timeout": 600,
-             "note": "Ollama Qwen2.5-3B · 本机11434常驻 · 快且隐私（数据不出网）"},
+            {
+                "provider": "freetoken",
+                "model": FREETOKEN_MODEL,
+                "cost": 0,
+                "timeout": 600,
+                "note": "FreeToken Qwen3.6-35B-A3B MoE · 本机1919 · 更强且隐私（数据不出网）",
+            },
+            {
+                "provider": "local",
+                "model": "qwen3.8:27b",
+                "cost": 0,
+                "timeout": 600,
+                "note": "Ollama Qwen3.8-27B · 本机11434 · 27B参数 · 高质量推理（数据不出网）",
+            },
+            {
+                "provider": "gpt-oss",
+                "model": "gpt-oss:20b",
+                "cost": 0,
+                "timeout": 600,
+                "note": "Ollama GPT-OSS-20B · 本机11434 · 20B参数 · 中等复杂度（数据不出网）",
+            },
+            {
+                "provider": "local",
+                "model": "qwen2.5:3b",
+                "cost": 0,
+                "timeout": 600,
+                "note": "Ollama Qwen2.5-3B · 本机11434常驻 · 快且隐私（数据不出网）",
+            },
         ],
     },
 }
@@ -238,7 +370,7 @@ _tier_stats = {
     "paid_calls": 0,
     "fallbacks": 0,
     "per_tier": {},
-    "per_channel": {},   # f"{tier}::{provider}::{model}" → {"ok": n, "fail": n}
+    "per_channel": {},  # f"{tier}::{provider}::{model}" → {"ok": n, "fail": n}
     "last": None,
 }
 
@@ -275,6 +407,7 @@ from enum import Enum  # noqa: E402
 # 优先使用 certifi 的 CA bundle，缺失时回退系统默认。
 try:
     import certifi  # noqa: E402
+
     _PROVIDER_SSL_CTX = ssl.create_default_context(cafile=certifi.where())
 except Exception:  # noqa: BLE001 — certifi 缺失/损坏时回退默认
     _PROVIDER_SSL_CTX = None
@@ -321,8 +454,13 @@ class BaseProvider:
     def __init__(self, config: ProviderConfig):
         self.config = config
 
-    def chat(self, messages: list, model: str = "", max_tokens: int = 0,
-             temperature: float = 0.0) -> ProviderResponse:
+    def chat(
+        self,
+        messages: list,
+        model: str = "",
+        max_tokens: int = 0,
+        temperature: float = 0.0,
+    ) -> ProviderResponse:
         raise NotImplementedError
 
     def health_check(self) -> bool:
@@ -332,8 +470,13 @@ class BaseProvider:
 class OpenAICompatibleProvider(BaseProvider):
     """OpenAI 兼容协议（DeepSeek / Zhipu / SiliconFlow / NVIDIA NIM / OpenRouter / 本地 vLLM 等）"""
 
-    def chat(self, messages: list, model: str = "", max_tokens: int = 0,
-             temperature: float = 0.0) -> ProviderResponse:
+    def chat(
+        self,
+        messages: list,
+        model: str = "",
+        max_tokens: int = 0,
+        temperature: float = 0.0,
+    ) -> ProviderResponse:
         cfg = self.config
         model = model or cfg.model
         max_tokens = max_tokens or cfg.max_tokens
@@ -363,11 +506,15 @@ class OpenAICompatibleProvider(BaseProvider):
         t0 = datetime.now()
         try:
             req = urllib.request.Request(
-                url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
             )
             if _PROVIDER_SSL_CTX is not None:
-                with urllib.request.urlopen(req, timeout=cfg.timeout,
-                                            context=_PROVIDER_SSL_CTX) as resp:
+                with urllib.request.urlopen(
+                    req, timeout=cfg.timeout, context=_PROVIDER_SSL_CTX
+                ) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
             else:
                 with urllib.request.urlopen(req, timeout=cfg.timeout) as resp:
@@ -375,10 +522,17 @@ class OpenAICompatibleProvider(BaseProvider):
             usage = data.get("usage", {})
             msg = (data.get("choices") or [{}])[0].get("message", {})
             # 推理型模型（gpt-oss / deepseek think 等）把回复放 reasoning_content/reasoning
-            content = (msg.get("content") or msg.get("reasoning_content")
-                       or msg.get("reasoning") or "")
+            content = (
+                msg.get("content")
+                or msg.get("reasoning_content")
+                or msg.get("reasoning")
+                or ""
+            )
             return ProviderResponse(
-                ok=True, content=content, model=model, usage=usage,
+                ok=True,
+                content=content,
+                model=model,
+                usage=usage,
                 latency_ms=int((datetime.now() - t0).total_seconds() * 1000),
             )
         except urllib.error.HTTPError as e:  # 4xx/5xx — 单独捕获以读取 Retry-After
@@ -399,7 +553,8 @@ class OpenAICompatibleProvider(BaseProvider):
             )
         except Exception as e:  # noqa: BLE001 — 统一吞异常返回错误响应
             return ProviderResponse(
-                ok=False, error=str(e),
+                ok=False,
+                error=str(e),
                 latency_ms=int((datetime.now() - t0).total_seconds() * 1000),
             )
 
@@ -407,8 +562,13 @@ class OpenAICompatibleProvider(BaseProvider):
 class AnthropicProvider(BaseProvider):
     """Anthropic Messages API（OpenAI 格式消息入参 → 自动转换）"""
 
-    def chat(self, messages: list, model: str = "", max_tokens: int = 0,
-             temperature: float = 0.0) -> ProviderResponse:
+    def chat(
+        self,
+        messages: list,
+        model: str = "",
+        max_tokens: int = 0,
+        temperature: float = 0.0,
+    ) -> ProviderResponse:
         cfg = self.config
         model = model or cfg.model
         max_tokens = max_tokens or cfg.max_tokens
@@ -439,19 +599,30 @@ class AnthropicProvider(BaseProvider):
         t0 = datetime.now()
         try:
             req = urllib.request.Request(
-                url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+                url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers=headers,
+                method="POST",
             )
             with urllib.request.urlopen(req, timeout=60) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            content = "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
+            content = "".join(
+                b.get("text", "")
+                for b in data.get("content", [])
+                if b.get("type") == "text"
+            )
             usage = data.get("usage", {})
             return ProviderResponse(
-                ok=True, content=content, model=model, usage=usage,
+                ok=True,
+                content=content,
+                model=model,
+                usage=usage,
                 latency_ms=int((datetime.now() - t0).total_seconds() * 1000),
             )
         except Exception as e:  # noqa: BLE001
             return ProviderResponse(
-                ok=False, error=str(e),
+                ok=False,
+                error=str(e),
                 latency_ms=int((datetime.now() - t0).total_seconds() * 1000),
             )
 
@@ -466,68 +637,139 @@ class ProviderRouter:
 
     def _build_defaults(self) -> None:
         # DeepSeek — 复用主服务 API_KEY（唯一事实来源，不再重复硬编码）
-        self.register(ProviderConfig(
-            name="deepseek", type=ProviderType.DEEPSEEK,
-            api_base=DEEPSEEK_BASE, api_key=API_KEY, model="deepseek-chat", timeout=90,
-        ))
+        self.register(
+            ProviderConfig(
+                name="deepseek",
+                type=ProviderType.DEEPSEEK,
+                api_base=DEEPSEEK_BASE,
+                api_key=API_KEY,
+                model="deepseek-chat",
+                timeout=90,
+            )
+        )
         # Anthropic — 环境变量存在才自动注册（修复原 provider-router 硬编码/占位符失效问题）
         anth_key = os.environ.get("ANTHROPIC_API_KEY")
         if anth_key:
-            self.register(ProviderConfig(
-                name="anthropic", type=ProviderType.ANTHROPIC,
-                api_base="https://api.anthropic.com", api_key=anth_key,
-                model="claude-sonnet-4-20250514",
-            ))
+            self.register(
+                ProviderConfig(
+                    name="anthropic",
+                    type=ProviderType.ANTHROPIC,
+                    api_base="https://api.anthropic.com",
+                    api_key=anth_key,
+                    model="claude-sonnet-4-20250514",
+                )
+            )
         if ZHIPU_API_KEY:
             # 智谱官方 · GLM-5.2 付费旗舰（1M ctx / 128K out；深度思考默认开，
             # 用 thinking={"type":"enabled"} + reasoning_effort high|max；冷启动慢，timeout 放宽）
-            self.register(ProviderConfig(
-                name="zhipu-glm52", type=ProviderType.OPENAI,
-                api_base=ZHIPU_BASE, api_key=ZHIPU_API_KEY,
-                model="glm-5.2", timeout=180,
-            ))
+            self.register(
+                ProviderConfig(
+                    name="zhipu-glm52",
+                    type=ProviderType.OPENAI,
+                    api_base=ZHIPU_BASE,
+                    api_key=ZHIPU_API_KEY,
+                    model="glm-5.2",
+                    timeout=180,
+                )
+            )
         # 硅基流动 — 国内直连快（移除免费 Qwen2.5-7B，仅保留付费模型）
         if SILICONFLOW_API_KEY:
             # 硅基流动 · GLM-5.2 付费旗舰（消费代金券用；推理型模型冷启动慢，timeout 放宽）
-            self.register(ProviderConfig(
-                name="siliconflow-glm52", type=ProviderType.OPENAI,
-                api_base=SILICONFLOW_BASE, api_key=SILICONFLOW_API_KEY,
-                model="zai-org/GLM-5.2", timeout=180,
-            ))
+            self.register(
+                ProviderConfig(
+                    name="siliconflow-glm52",
+                    type=ProviderType.OPENAI,
+                    api_base=SILICONFLOW_BASE,
+                    api_key=SILICONFLOW_API_KEY,
+                    model="zai-org/GLM-5.2",
+                    timeout=180,
+                )
+            )
             # 硅基流动 · DeepSeek V4 Flash（settings.json 已声明 deepseek-ai/DeepSeek-V4-Flash；
             # 账户余额不足时 API 返回 30001，分层路由自动降级官方通道）
-            self.register(ProviderConfig(
-                name="siliconflow-dsv4flash", type=ProviderType.OPENAI,
-                api_base=SILICONFLOW_BASE, api_key=SILICONFLOW_API_KEY,
-                model="deepseek-ai/DeepSeek-V4-Flash", timeout=90,
-            ))
+            self.register(
+                ProviderConfig(
+                    name="siliconflow-dsv4flash",
+                    type=ProviderType.OPENAI,
+                    api_base=SILICONFLOW_BASE,
+                    api_key=SILICONFLOW_API_KEY,
+                    model="deepseek-ai/DeepSeek-V4-Flash",
+                    timeout=90,
+                )
+            )
         # 国家超算互联网 SCNet · Token Plan 套餐（sk-tp- 专属密钥，套餐额度抵扣；
         # GLM-5.2 等套餐内模型有折扣；K3/Qwen3.8-Max 不在套餐抵扣表，勿走本通道）
         if SCNET_TP_API_KEY:
-            self.register(ProviderConfig(
-                name="scnet", type=ProviderType.OPENAI,
-                api_base=SCNET_BASE, api_key=SCNET_TP_API_KEY,
-                model="GLM-5.2", timeout=180,
-            ))
+            self.register(
+                ProviderConfig(
+                    name="scnet",
+                    type=ProviderType.OPENAI,
+                    api_base=SCNET_BASE,
+                    api_key=SCNET_TP_API_KEY,
+                    model="GLM-5.2",
+                    timeout=180,
+                )
+            )
+        # 小米官网 MiMo Token Plan（tp- 密钥 + token-plan-cn 端点；套餐额度抵扣，cost 记 0）。
+        # ⚠ 勿与上面 SCNET 的 MIMO-V2.5-PRO 混淆：那是另一渠道且实测 422 Model Not Exist。
+        # 推理型模型（会先出 reasoning_content），tier 层已给足 max_tokens。
+        if XIAOMI_TOKEN_PLAN_CN_API_KEY:
+            self.register(
+                ProviderConfig(
+                    name="xiaomi",
+                    type=ProviderType.OPENAI,
+                    api_base=XIAOMI_BASE,
+                    api_key=XIAOMI_TOKEN_PLAN_CN_API_KEY,
+                    model="mimo-v2.6-pro",
+                    timeout=180,
+                )
+            )
         # 本地 Ollama（隐私/NDA 层；11434 常驻，无需手动启动）
-        self.register(ProviderConfig(
-            name="local", type=ProviderType.OPENAI,
-            api_base=LOCAL_LLAMA_BASE, api_key="ollama", model="qwen2.5:3b",
-            timeout=600, temperature=0.4,
-        ))
+        self.register(
+            ProviderConfig(
+                name="local",
+                type=ProviderType.OPENAI,
+                api_base=LOCAL_LLAMA_BASE,
+                api_key="ollama",
+                model="qwen3.8:27b",
+                timeout=600,
+                temperature=0.4,
+            )
+        )
+        # 本地 FreeToken（35B-A3B MoE · 1919 端口 · 未启动时 chat_via 连接拒绝 → 回落 local）
+        self.register(
+            ProviderConfig(
+                name="freetoken",
+                type=ProviderType.OPENAI,
+                api_base=FREETOKEN_BASE,
+                api_key="freetoken",
+                model=FREETOKEN_MODEL,
+                timeout=600,
+                temperature=0.4,
+            )
+        )
         # 本地 GPT-OSS-20B（更大更强的本地模型，适合中等复杂度任务）
-        self.register(ProviderConfig(
-            name="gpt-oss", type=ProviderType.OPENAI,
-            api_base=LOCAL_LLAMA_BASE, api_key="ollama", model="gpt-oss:20b",
-            timeout=600, temperature=0.4,
-        ))
+        self.register(
+            ProviderConfig(
+                name="gpt-oss",
+                type=ProviderType.OPENAI,
+                api_base=LOCAL_LLAMA_BASE,
+                api_key="ollama",
+                model="gpt-oss:20b",
+                timeout=600,
+                temperature=0.4,
+            )
+        )
 
     def register(self, cfg: ProviderConfig) -> None:
         self._providers[cfg.name] = cfg
 
     def switch(self, name: str) -> dict:
         if name not in self._providers:
-            return {"ok": False, "error": f"未注册 Provider: {name}，可用: {list(self._providers)}"}
+            return {
+                "ok": False,
+                "error": f"未注册 Provider: {name}，可用: {list(self._providers)}",
+            }
         self._active = name
         return {"ok": True, "active": name}
 
@@ -548,16 +790,23 @@ class ProviderRouter:
     def list_providers(self) -> list[dict]:
         out = []
         for name, cfg in self._providers.items():
-            out.append({
-                "name": name, "type": cfg.type.value, "model": cfg.model,
-                "active": name == self._active, "api_base": cfg.api_base,
-            })
+            out.append(
+                {
+                    "name": name,
+                    "type": cfg.type.value,
+                    "model": cfg.model,
+                    "active": name == self._active,
+                    "api_base": cfg.api_base,
+                }
+            )
         return out
 
     def status(self) -> dict:
         return {"active": self._active, "providers": self.list_providers()}
 
-    def chat(self, messages: list, model: str = "", max_tokens: int = 0) -> ProviderResponse:
+    def chat(
+        self, messages: list, model: str = "", max_tokens: int = 0
+    ) -> ProviderResponse:
         cfg = self.active_config
         if not cfg:
             return ProviderResponse(ok=False, error="无活跃 Provider")
@@ -568,8 +817,14 @@ class ProviderRouter:
         )
         return provider.chat(messages, model=model, max_tokens=max_tokens)
 
-    def chat_via(self, name: str, messages: list, model: str = "",
-                 max_tokens: int = 0, temperature: float = 0.0) -> ProviderResponse:
+    def chat_via(
+        self,
+        name: str,
+        messages: list,
+        model: str = "",
+        max_tokens: int = 0,
+        temperature: float = 0.0,
+    ) -> ProviderResponse:
         """按名称直连指定 Provider（分层策略用），不切换活跃 Provider。"""
         cfg = self._providers.get(name)
         if not cfg:
@@ -579,8 +834,9 @@ class ProviderRouter:
             if cfg.type == ProviderType.ANTHROPIC
             else OpenAICompatibleProvider(cfg)
         )
-        return provider.chat(messages, model=model, max_tokens=max_tokens,
-                             temperature=temperature)
+        return provider.chat(
+            messages, model=model, max_tokens=max_tokens, temperature=temperature
+        )
 
     def recommend_model(self, effort: str = "high") -> dict:
         """effort → 模型推荐（单一事实来源: EFFORT_MODEL_MAP）"""
@@ -594,9 +850,9 @@ _stats = {
     "total_queries": 0,
     "routes": {"simple": 0, "complex": 0, "chan_theory": 0, "data_query": 0},
     "total_cost_yuan": 0.0,
-    "prompt_cache_hit_tokens": 0,    # DeepSeek 前缀缓存命中 tokens（免费羊毛）
-    "prompt_cache_miss_tokens": 0,   # 前缀缓存未命中 tokens
-    "cache_saved_yuan": 0.0,         # 缓存命中累计省钱金额 (DSH 借鉴)
+    "prompt_cache_hit_tokens": 0,  # DeepSeek 前缀缓存命中 tokens（免费羊毛）
+    "prompt_cache_miss_tokens": 0,  # 前缀缓存未命中 tokens
+    "cache_saved_yuan": 0.0,  # 缓存命中累计省钱金额 (DSH 借鉴)
     "last_query": None,
 }
 
@@ -616,37 +872,29 @@ DATA_QUERY_PATTERNS = [
     r"今天\s*(?:日期|星期|几号|周[一二三四五六日])",
     r"现在\s*(?:时间|几点)",
     r"当前\s*(?:时间|日期|时刻)",
-
     # 数学计算（含函数）
     r"^\s*[\d\s+\-*/().,%^]+\s*=\s*$",
     r"计算[：:]?\s*[\d\s+\-*/().,%^]+",
     r"\d+\s*[+\-*/%^]\s*\d+",
     r"(?:sqrt|sin|cos|tan|log|ln|abs|pow|ceil|floor|round)\s*\(",
-
     # 单位换算
     r"(?:换算|转换).*(?:元.*美元|美元.*元|公里.*英里|英里.*公里|千克.*磅|磅.*千克|摄氏.*华氏|华氏.*摄氏|斤.*公斤|公斤.*斤)",
     r"\d+\s*(?:元|美元|公里|英里|千克|磅|斤|公斤|厘米|英寸|摄氏度|华氏度)\s*(?:=|=|=|=|=)\s*\d+",
-
     # 简单格式化 / 转换
     r"大写[：:]?\s*\d+",
     r"\d+\s*(?:转|换)?\s*(?:大写|小写|罗马|二进制|十六进制|八进制)",
-
     # 统计 / 聚合（本地 pandas 就能算）
     r"(?:求和|平均|最大值|最小值|中位数|标准差|方差|累计|排序|去重|计数)[：:]?\s*[\d,\s]+",
-
     # 数据查询（实时市场数据走本地 akshare / yfinance）
     r"(?:股票|指数|基金|ETF|板块)\s*(?:行情|价格|代码|走势|涨幅|跌幅|成交量|成交额)",
     r"(?:上证|深证|创业板|科创板|沪深300|中证500|恒生|标普|纳斯达克|道指)\s*(?:指数|行情|涨跌|点数)?",
     r"(?:茅台|平安|腾讯|阿里|比亚迪|宁德|招行|五粮液)\s*(?:股价|行情|价格)",
     r"\d{6}\s*(?:行情|股价|价格|走势)",
-
     # 汇率
     r"(?:美元|欧元|英镑|日元|港币)\s*(?:兑|对|汇率|牌价)",
     r"汇率\s*(?:美元|欧元|英镑|日元|港币)",
-
     # 天气（如果有接口）
     r"(?:天气|温度|气温|湿度|空气质量)\s*(?:北京|上海|广州|深圳|杭州|成都)?",
-
     # 纯数字处理
     r"^\d{16,19}$",  # 可能是个卡号或ID
 ]
@@ -672,34 +920,27 @@ COMPLEX_PATTERNS = [
     r"backtest|sharpe|最大回撤|夏普|胜率|盈亏比|卡尔玛",
     r"多因子|因子.*(?:筛选|组合|加权|暴露|IC|IR)",
     r"量化.*(?:策略|模型|交易|框架|系统)",
-
     # 基本面深度
     r"杜邦|ROE|ROA|ROIC|毛利率|净利率|杠杆",
     r"财务.*(?:分析|建模|预测|报表|三表)",
     r"估值|DCF|贴现|FCFF|FCFE|WACC|CAPM",
     r"PE.*PB|PEG|EV/EBITDA|市净率|市盈率|市销率",
-
     # 技术分析深度
     r"威科夫|wyckoff|波浪|elliott|江恩|gann",
     r"吸筹|派发|拉升|出货|洗盘|试盘",
     r"主力|控盘|资金流向|北向|南向|龙虎榜",
-
     # 宏观经济
     r"宏观.*(?:分析|展望|预测|政策|周期)",
     r"GDP|CPI|PPI|PMI|社融|M2|LPR|MLF|逆回购",
-
     # 多步 / 综合推理
     r"综合.*(?:分析|判断|评估|结论|报告)",
     r"(?:首先|然后|最后|步骤).{10,}(?:首先|然后|最后)",
     r"对比.{2,}(?:股票|基金|公司|走势|基本面|技术|估值|和.{2,8})",
-
     # 专业身份
     r"作为.*(?:分析师|基金经理|量化研究员|交易员|首席)",
-
     # 组合建议
     r"资产配置|组合.*(?:优化|构建|调整|再平衡)",
     r"风险.*(?:评估|控制|敞口|对冲|VaR|压力测试)",
-
     # 代码生成（复杂）
     r"编写.{10,}(?:策略|回测|系统|程序|脚本)",
     r"实现.*(?:算法|模型|框架|系统)",
@@ -707,8 +948,8 @@ COMPLEX_PATTERNS = [
 
 # ── 权重信号（额外加分）──
 PRO_SIGNALS = [
-    (r"[一-鿿]{800,}", 2),           # 中文 >800字
-    (r"[a-zA-Z]{600,}", 1),          # 英文 >600字符
+    (r"[一-鿿]{800,}", 2),  # 中文 >800字
+    (r"[a-zA-Z]{600,}", 1),  # 英文 >600字符
     (r"(?:报告|研报|分析[报告]|论文|白皮书)", 1),
     (r"请.*(?:详细|深入|全面|系统).{0,10}(?:分析|阐述|解释|说明)", 1),
 ]
@@ -763,7 +1004,11 @@ def classify(query: str) -> dict:
             signal_score += weight
 
     if trigger_hits or signal_score >= 2:
-        tags = _summarize_complex_triggers(trigger_hits) if trigger_hits else "综合复杂任务"
+        tags = (
+            _summarize_complex_triggers(trigger_hits)
+            if trigger_hits
+            else "综合复杂任务"
+        )
         return {
             "route": "complex",
             "reason": f"检测到复杂任务特征: {tags}（使用 V4 Pro 保障质量）",
@@ -882,7 +1127,9 @@ def _summarize_complex_triggers(hits: list[str]) -> str:
             tags.append("策略/回测")
         elif any(kw in p for kw in ["杜邦", "ROE", "财务", "估值", "DCF", "PE"]):
             tags.append("基本面深度")
-        elif any(kw in p for kw in ["威科夫", "波浪", "elliott", "江恩", "主力", "资金流向"]):
+        elif any(
+            kw in p for kw in ["威科夫", "波浪", "elliott", "江恩", "主力", "资金流向"]
+        ):
             tags.append("技术/资金分析")
         elif any(kw in p for kw in ["宏观", "GDP", "CPI", "PPI", "PMI", "M2"]):
             tags.append("宏观经济")
@@ -931,6 +1178,7 @@ def _get_chan_system_prompt() -> str:
 # 处理日常数据查询，不走 LLM，零成本。
 # ════════════════════════════════════════════════════════════════
 
+
 async def local_compute(query: str) -> str:
     """
     本地计算入口：根据查询类型分发到对应的处理器。
@@ -947,13 +1195,31 @@ async def local_compute(query: str) -> str:
         return _handle_math(q)
 
     # ── 金融数据查询 ──
-    if any(kw in q for kw in ["股票", "指数", "行情", "股价", "价格", "走势",
-                               "上证", "深证", "创业板", "沪深300", "涨跌幅",
-                               "基金", "ETF", "板块"]):
+    if any(
+        kw in q
+        for kw in [
+            "股票",
+            "指数",
+            "行情",
+            "股价",
+            "价格",
+            "走势",
+            "上证",
+            "深证",
+            "创业板",
+            "沪深300",
+            "涨跌幅",
+            "基金",
+            "ETF",
+            "板块",
+        ]
+    ):
         return await _handle_finance_query(q)
 
     # ── 汇率 ──
-    if any(kw in q for kw in ["汇率", "兑", "牌价", "美元", "欧元", "英镑", "日元", "港币"]):
+    if any(
+        kw in q for kw in ["汇率", "兑", "牌价", "美元", "欧元", "英镑", "日元", "港币"]
+    ):
         return await _handle_exchange_rate(q)
 
     # ── 单位换算 ──
@@ -969,7 +1235,15 @@ async def local_compute(query: str) -> str:
 
 def _handle_date_time(q: str) -> str:
     now = datetime.now()
-    weekday_names = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
+    weekday_names = [
+        "星期一",
+        "星期二",
+        "星期三",
+        "星期四",
+        "星期五",
+        "星期六",
+        "星期日",
+    ]
     weekday = weekday_names[now.weekday()]
 
     if "星期" in q or "周" in q:
@@ -984,13 +1258,13 @@ def _is_math_query(q: str) -> bool:
     # 移除中文描述后检测数学表达式
     cleaned = re.sub(r"[计算结果等于得：: ]", "", q)
     # 简单的算术表达式
-    if re.match(r'^[\d\s+\-*/().,%^e]+$', cleaned):
+    if re.match(r"^[\d\s+\-*/().,%^e]+$", cleaned):
         return True
     # 包含"计算"关键词 + 数字和运算符
-    if "计算" in q and re.search(r'\d\s*[+\-*/%^]\s*\d', q):
+    if "计算" in q and re.search(r"\d\s*[+\-*/%^]\s*\d", q):
         return True
     # 数学函数
-    if re.search(r'(?:sqrt|sin|cos|tan|log|ln|abs|pow|pi|e)\s*\(', q, re.IGNORECASE):
+    if re.search(r"(?:sqrt|sin|cos|tan|log|ln|abs|pow|pi|e)\s*\(", q, re.IGNORECASE):
         return True
     return False
 
@@ -1002,8 +1276,8 @@ def _handle_math(q: str) -> str:
     if "计算" in expr:
         expr = expr.split("计算", 1)[-1].strip("：: ")
     # 清理：移除中文字符（除了小数点、正负号、运算符）
-    expr = re.sub(r'[^\d\s+\-*/().,%^e]', '', expr).strip()
-    expr = expr.rstrip('=').strip()
+    expr = re.sub(r"[^\d\s+\-*/().,%^e]", "", expr).strip()
+    expr = expr.rstrip("=").strip()
 
     if not expr:
         return "⚠️ 无法识别数学表达式"
@@ -1013,7 +1287,7 @@ def _handle_math(q: str) -> str:
         # 使用 ast.literal_eval 替代 eval，避免代码注入风险
         import ast
         import operator as op
-        
+
         # 支持的数学运算符
         ops = {
             ast.Add: op.add,
@@ -1024,7 +1298,7 @@ def _handle_math(q: str) -> str:
             ast.BitXor: op.xor,
             ast.USub: op.neg,
         }
-        
+
         def eval_expr(node):
             if isinstance(node, ast.Expression):
                 return eval_expr(node.body)
@@ -1043,20 +1317,29 @@ def _handle_math(q: str) -> str:
                 raise ValueError(f"不支持的函数调用: {ast.dump(node.func)}")
             else:
                 raise ValueError(f"不支持的表达式类型: {ast.dump(node)}")
-        
+
         # 解析表达式
-        tree = ast.parse(expr, mode='eval')
-        
+        tree = ast.parse(expr, mode="eval")
+
         # 允许的函数和常量
         allowed_names = {
-            "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos,
-            "tan": math.tan, "log": math.log, "ln": math.log,
-            "abs": abs, "pow": pow, "pi": math.pi, "e": math.e,
-            "ceil": math.ceil, "floor": math.floor, "round": round,
+            "sqrt": math.sqrt,
+            "sin": math.sin,
+            "cos": math.cos,
+            "tan": math.tan,
+            "log": math.log,
+            "ln": math.log,
+            "abs": abs,
+            "pow": pow,
+            "pi": math.pi,
+            "e": math.e,
+            "ceil": math.ceil,
+            "floor": math.floor,
+            "round": round,
         }
-        
+
         result = eval_expr(tree)
-        
+
         # 格式化输出
         if isinstance(result, float):
             if abs(result) > 1e12 or (abs(result) < 1e-4 and result != 0):
@@ -1080,16 +1363,21 @@ async def _handle_finance_query(q: str) -> str:
     try:
         # 识别查询的指数/股票
         index_map = {
-            "上证指数": "sh000001", "上证": "sh000001",
-            "深证成指": "sz399001", "深证": "sz399001",
-            "创业板指": "sz399006", "创业板": "sz399006",
+            "上证指数": "sh000001",
+            "上证": "sh000001",
+            "深证成指": "sz399001",
+            "深证": "sz399001",
+            "创业板指": "sz399006",
+            "创业板": "sz399006",
             "沪深300": "sh000300",
             "中证500": "sh000905",
             "科创50": "sh000688",
-            "恒生指数": "hkHSI", "恒生": "hkHSI",
+            "恒生指数": "hkHSI",
+            "恒生": "hkHSI",
             "标普500": "sp500",
             "纳斯达克": "nasdaq",
-            "道琼斯": "dowjones", "道指": "dowjones",
+            "道琼斯": "dowjones",
+            "道指": "dowjones",
         }
         target_index = None
         for name, code in index_map.items():
@@ -1099,14 +1387,29 @@ async def _handle_finance_query(q: str) -> str:
 
         if target_index:
             # 获取实时行情
-            if target_index in ["sh000001", "sz399001", "sz399006", "sh000300",
-                                "sh000905", "sh000688"]:
-                df = await asyncio.to_thread(ak.stock_zh_index_daily, symbol=f"sh{target_index[2:]}" if target_index.startswith("sh") else target_index)
+            if target_index in [
+                "sh000001",
+                "sz399001",
+                "sz399006",
+                "sh000300",
+                "sh000905",
+                "sh000688",
+            ]:
+                df = await asyncio.to_thread(
+                    ak.stock_zh_index_daily,
+                    symbol=f"sh{target_index[2:]}"
+                    if target_index.startswith("sh")
+                    else target_index,
+                )
                 if not df.empty:
                     latest = df.iloc[-1]
                     prev = df.iloc[-2] if len(df) > 1 else None
                     change = latest["close"] - prev["close"] if prev is not None else 0
-                    change_pct = (change / prev["close"] * 100) if prev is not None and prev["close"] != 0 else 0
+                    change_pct = (
+                        (change / prev["close"] * 100)
+                        if prev is not None and prev["close"] != 0
+                        else 0
+                    )
                     name = [k for k, v in index_map.items() if v == target_index][0]
                     return (
                         f"📊 {name} 实时行情\n"
@@ -1128,7 +1431,7 @@ async def _handle_finance_query(q: str) -> str:
             return f"⚠️ 暂不支持该指数实时查询（{target_index}）"
 
         # 如果是具体股票代码
-        stock_codes = re.findall(r'\b\d{6}\b', q)
+        stock_codes = re.findall(r"\b\d{6}\b", q)
         if stock_codes:
             code = stock_codes[0]
             df = await asyncio.to_thread(ak.stock_zh_a_spot_em)
@@ -1150,7 +1453,7 @@ async def _handle_finance_query(q: str) -> str:
                 )
 
         # 股票名称查询
-        stock_names = re.findall(r'[茅台|平安|腾讯|阿里|比亚迪|宁德|招行|五粮液]', q)
+        stock_names = re.findall(r"[茅台|平安|腾讯|阿里|比亚迪|宁德|招行|五粮液]", q)
         if stock_names:
             df = await asyncio.to_thread(ak.stock_zh_a_spot_em)
             for _, row in df.iterrows():
@@ -1187,10 +1490,17 @@ async def _handle_exchange_rate(q: str) -> str:
                 result = "💱 实时汇率（基于 CNY）\n"
                 result += f"{'─' * 40}\n"
                 pairs = [
-                    ("USD", "美元"), ("EUR", "欧元"), ("GBP", "英镑"),
-                    ("JPY", "日元(100)"), ("HKD", "港币"), ("KRW", "韩元(100)"),
-                    ("AUD", "澳元"), ("CAD", "加元"), ("CHF", "瑞郎"),
-                    ("SGD", "新元"), ("THB", "泰铢"),
+                    ("USD", "美元"),
+                    ("EUR", "欧元"),
+                    ("GBP", "英镑"),
+                    ("JPY", "日元(100)"),
+                    ("HKD", "港币"),
+                    ("KRW", "韩元(100)"),
+                    ("AUD", "澳元"),
+                    ("CAD", "加元"),
+                    ("CHF", "瑞郎"),
+                    ("SGD", "新元"),
+                    ("THB", "泰铢"),
                 ]
                 for code, name in pairs:
                     if code in rates:
@@ -1212,11 +1522,11 @@ def _handle_conversion(q: str) -> str:
     """单位换算"""
     # 人民币 ↔ 美元（使用最近汇率 ~7.25）
     usd_cny = 7.25
-    m = re.search(r'(\d+\.?\d*)\s*元.*?美元', q)
+    m = re.search(r"(\d+\.?\d*)\s*元.*?美元", q)
     if m:
         amount = float(m.group(1))
         return f"💱 {amount} 元 = {amount / usd_cny:.4f} 美元（参考汇率 1 USD = {usd_cny} CNY）"
-    m = re.search(r'(\d+\.?\d*)\s*美元.*?元', q)
+    m = re.search(r"(\d+\.?\d*)\s*美元.*?元", q)
     if m:
         amount = float(m.group(1))
         return f"💱 {amount} 美元 = {amount * usd_cny:.2f} 元（参考汇率 1 USD = {usd_cny} CNY）"
@@ -1232,6 +1542,7 @@ def _handle_text_process(q: str) -> str:
 # ════════════════════════════════════════════════════════════════
 # 🤖 DeepSeek LLM 调用层
 # ════════════════════════════════════════════════════════════════
+
 
 async def call_deepseek(
     model_key: str,
@@ -1293,10 +1604,18 @@ async def call_deepseek(
         completion_tokens = usage.get("completion_tokens", 0)
         cache_hit = usage.get("prompt_cache_hit_tokens", 0)
         cache_miss = max(prompt_tokens - cache_hit, 0)
-        cache_price = costs.get("cache_hit", costs["in"] * 0.1)  # 无精确 cache 价的模型按 1/10 近似
-        cost = (cache_miss * costs["in"] + cache_hit * cache_price + completion_tokens * costs["out"]) / 1_000_000
+        cache_price = costs.get(
+            "cache_hit", costs["in"] * 0.1
+        )  # 无精确 cache 价的模型按 1/10 近似
+        cost = (
+            cache_miss * costs["in"]
+            + cache_hit * cache_price
+            + completion_tokens * costs["out"]
+        ) / 1_000_000
         # 缓存省钱量化 (DSH 借鉴): 假设全部未命中需付的全价 vs 实际花费
-        full_cost = (prompt_tokens * costs["in"] + completion_tokens * costs["out"]) / 1_000_000
+        full_cost = (
+            prompt_tokens * costs["in"] + completion_tokens * costs["out"]
+        ) / 1_000_000
         cache_saved = max(full_cost - cost, 0.0)
 
         return {
@@ -1357,6 +1676,7 @@ def format_llm_output(result: dict, route_info: dict) -> str:
 # 🛠️ MCP 工具
 # ════════════════════════════════════════════════════════════════
 
+
 @mcp.tool()
 async def router_query(
     query: str,
@@ -1370,11 +1690,11 @@ async def router_query(
     🎯 通用智能路由 — 自动选择最优处理路径。
 
     根据输入内容自动判断:
-    - 简单问答 → V4 Flash (¥1)    ⚡
-    - 复杂分析 → V4 Pro   (¥3)    🧠
-    - 缠论推演 → V4 Pro   (¥3)    📐
+    - 简单问答 → V4 Flash (¥2)    ⚡
+    - 复杂分析 → V4 Pro   (¥9)    🧠
+    - 缠论推演 → V4 Pro   (¥9)    📐
     - 日常数据 → 本地计算 (¥0)    💻
-    - 深度推理 → R1       (¥4)    🔴
+    - 深度推理 → R1       (¥9)    🔴  ← R1 已下线，实际落到 V4 Pro 计价
 
     Args:
         query:       用户输入的问题或指令
@@ -1412,7 +1732,9 @@ async def router_query(
         mapped = effort_to_model(effort)
         if mapped:
             route_info["model"] = mapped["model"]
-            route_info["reason"] = f"🎚️ effort={effort} → {MODEL_COSTS[mapped['model']]['emoji']} {MODEL_COSTS[mapped['model']]['label']}"
+            route_info["reason"] = (
+                f"🎚️ effort={effort} → {MODEL_COSTS[mapped['model']]['emoji']} {MODEL_COSTS[mapped['model']]['label']}"
+            )
             if not route_info["local"] and not route_info.get("system_prompt"):
                 route_info["system_prompt"] = "你是一位有用的助手。"
 
@@ -1423,14 +1745,16 @@ async def router_query(
     if route_info["local"]:
         result = await local_compute(query)
         _stats["total_cost_yuan"] += 0.0
-        header = (
-            f"💻 [本地计算 · 零成本]\n"
-            f"🔄 {route_info['reason']}\n\n"
-        )
+        header = f"💻 [本地计算 · 零成本]\n🔄 {route_info['reason']}\n\n"
         return header + result
 
     # ── 语义缓存 + 本地小脑级联（仅自动路由 + simple，force 时跳过）──
-    if cascade and not force_route and not force_model and route_info["route"] == "simple":
+    if (
+        cascade
+        and not force_route
+        and not force_model
+        and route_info["route"] == "simple"
+    ):
         cached = cascade.cache_lookup(query, route=route_info["route"])
         if cached:
             _stats["total_cost_yuan"] += 0.0
@@ -1489,7 +1813,12 @@ async def router_query(
     _stats["cache_saved_yuan"] += result.get("cache_saved_yuan", 0.0)
 
     # 云端输出去水 + 写入语义缓存（仅 simple 自动路由；去水失败自动降级返回原文）
-    if cascade and not force_route and not force_model and route_info["route"] == "simple":
+    if (
+        cascade
+        and not force_route
+        and not force_model
+        and route_info["route"] == "simple"
+    ):
         content = result.get("content", "")
         dewatered = cascade.dewater_response(content)
         if dewatered and dewatered != content:
@@ -1503,23 +1832,31 @@ def _force_route(route: str, query: str) -> dict:
     """强制指定路由"""
     routes = {
         "simple": {
-            "route": "simple", "model": "deepseek-v4-flash",
-            "system_prompt": "请简洁回答。", "local": False,
+            "route": "simple",
+            "model": "deepseek-v4-flash",
+            "system_prompt": "请简洁回答。",
+            "local": False,
             "reason": "用户强制指定: 简单问答模式",
         },
         "complex": {
-            "route": "complex", "model": "deepseek-v4-pro",
-            "system_prompt": "你是一位资深分析师，请进行深入分析。", "local": False,
+            "route": "complex",
+            "model": "deepseek-v4-pro",
+            "system_prompt": "你是一位资深分析师，请进行深入分析。",
+            "local": False,
             "reason": "用户强制指定: 复杂分析模式",
         },
         "chan_theory": {
-            "route": "chan_theory", "model": "deepseek-v4-pro",
-            "system_prompt": _get_chan_system_prompt(), "local": False,
+            "route": "chan_theory",
+            "model": "deepseek-v4-pro",
+            "system_prompt": _get_chan_system_prompt(),
+            "local": False,
             "reason": "用户强制指定: 缠论推演模式",
         },
         "data_query": {
-            "route": "data_query", "model": None,
-            "system_prompt": "", "local": True,
+            "route": "data_query",
+            "model": None,
+            "system_prompt": "",
+            "local": True,
             "reason": "用户强制指定: 本地计算模式",
         },
     }
@@ -1557,7 +1894,9 @@ async def router_status() -> str:
     out += f"  总花费:   ¥{_stats['total_cost_yuan']:.4f}\n"
     if _tier_stats["total"] > 0:
         out += f"\n  🪜 分层策略: 调用 {_tier_stats['total']} 次"
-        out += f"（免费 {_tier_stats['free_calls']} / 付费 {_tier_stats['paid_calls']}）"
+        out += (
+            f"（免费 {_tier_stats['free_calls']} / 付费 {_tier_stats['paid_calls']}）"
+        )
         out += f" · 成本 ¥{_tier_stats['cost_yuan']:.4f} · 降级 {_tier_stats['fallbacks']} 次\n"
         out += "  → router_tier_status() 查看分层详情\n"
     hit_tokens = _stats.get("prompt_cache_hit_tokens", 0)
@@ -1570,11 +1909,16 @@ async def router_status() -> str:
         if saved_yuan > 0:
             out += f"  💸 缓存累计省钱: ¥{saved_yuan:.4f}\n"
     for route, count in _stats["routes"].items():
-        emoji = {"simple": "⚡", "complex": "🧠", "chan_theory": "📐", "data_query": "💻"}
+        emoji = {
+            "simple": "⚡",
+            "complex": "🧠",
+            "chan_theory": "📐",
+            "data_query": "💻",
+        }
         out += f"  {emoji.get(route, '❓')} {route}: {count} 次\n"
 
     if _stats["last_query"]:
-        out += f"\n  最近查询: \"{_stats['last_query']}\"\n"
+        out += f'\n  最近查询: "{_stats["last_query"]}"\n'
 
     # 级联 + 语义缓存状态（模块缺失时跳过）
     if cascade is not None:
@@ -1608,7 +1952,9 @@ async def router_status() -> str:
     out += "  router_query(query, force_model='deepseek-v4-pro')   → 强制 V4 Pro\n"
     out += "  router_query(query, force_model='deepseek-r1')       → 强制 R1 推理\n"
     out += "  router_query(query, effort='high')               → 按思考深度选模型\n"
-    out += "  router_provider_recommend('xhigh')               → 推荐模型 + max_tokens\n"
+    out += (
+        "  router_provider_recommend('xhigh')               → 推荐模型 + max_tokens\n"
+    )
     out += "  router_deepseek_status()                         → API 健康检查\n"
     out += "  router_analyze_breakdown()                       → 成本分析\n"
     out += "  router_tier_query(query, tier='auto')            → 分层路由（纯付费）\n"
@@ -1625,7 +1971,6 @@ async def router_analyze_breakdown() -> str:
     Returns:
         成本分析报告
     """
-    from collections import Counter
 
     out = "═" * 60 + "\n"
     out += "💰 Router MCP · 成本分析报告\n"
@@ -1645,26 +1990,29 @@ async def router_analyze_breakdown() -> str:
     hypothetical_all_flash = total * 0.003
 
     saved_vs_pro = hypothetical_all_pro - total_cost
-    saved_vs_half = (hypothetical_all_pro + hypothetical_all_flash) / 2 - total_cost
 
     out += f"📊 总查询: {total} 次\n"
     out += f"💰 实际总花费: ¥{total_cost:.4f}\n\n"
 
-    # DeepSeek 前缀缓存省钱估算（命中价 vs 输入价的精确差价，v4-flash 命中 ¥0.02 比输入 ¥1 省 98%）
+    # DeepSeek 前缀缓存省钱估算（命中价 vs 输入价的精确差价，v4-flash 高峰命中 ¥0.04 比输入 ¥2 省 98%）
     hit_tokens = _stats.get("prompt_cache_hit_tokens", 0)
     miss_tokens = _stats.get("prompt_cache_miss_tokens", 0)
     if hit_tokens > 0:
         total_prompt = hit_tokens + miss_tokens
         hit_rate = hit_tokens / total_prompt * 100 if total_prompt > 0 else 0.0
         ref = MODEL_COSTS.get("deepseek-v4-flash", {"in": 1})
-        ref_cache = ref.get("cache_hit", ref["in"] * 0.1)  # 参考模型 V4 Flash 的缓存命中价
-        cache_saved = hit_tokens * (ref["in"] - ref_cache) / 1_000_000  # 精确差价 = 输入价 - 命中价
+        ref_cache = ref.get(
+            "cache_hit", ref["in"] * 0.1
+        )  # 参考模型 V4 Flash 的缓存命中价
+        cache_saved = (
+            hit_tokens * (ref["in"] - ref_cache) / 1_000_000
+        )  # 精确差价 = 输入价 - 命中价
         out += "⚡ DeepSeek 前缀缓存:\n"
         out += f"  命中 {hit_tokens} / 未命中 {miss_tokens} tokens (命中率 {hit_rate:.1f}%)\n"
         out += f"  缓存省钱 ≈ ¥{cache_saved:.4f}（V4 Flash 精确差价 ¥{ref['in'] - ref_cache}/M）\n\n"
 
     out += "📈 节省对比:\n"
-    out += f"  方案               总花费        对比实际\n"
+    out += "  方案               总花费        对比实际\n"
     out += f"  {'─' * 55}\n"
     out += f"  ✅ Router MCP（智能路由） ¥{total_cost:.4f}     —\n"
     out += f"  ❌ 全部用 V4 Pro       ¥{hypothetical_all_pro:.4f}     +¥{saved_vs_pro:.4f}\n"
@@ -1673,7 +2021,12 @@ async def router_analyze_breakdown() -> str:
     out += "🏆 路由分配:\n"
     route_pct = {k: v / total * 100 for k, v in routes.items() if v > 0}
     for route, pct in sorted(route_pct.items(), key=lambda x: -x[1]):
-        emoji = {"simple": "⚡", "complex": "🧠", "chan_theory": "📐", "data_query": "💻"}
+        emoji = {
+            "simple": "⚡",
+            "complex": "🧠",
+            "chan_theory": "📐",
+            "data_query": "💻",
+        }
         bar = "█" * int(pct / 5) + "░" * (20 - int(pct / 5))
         out += f"  {emoji.get(route, '❓')} {route:<12} {bar} {pct:.0f}% ({routes[route]}次)\n"
 
@@ -1703,74 +2056,182 @@ async def router_recommend_mcp(task: str) -> str:
     recs = []
 
     # 文件操作
-    if any(k in task_lower for k in ["文件", "读取", "写入", "创建", "目录", "路径",
-                                      "file", "read", "write", "directory"]):
-        recs.append(("📁 filesystem", "read_file / write_file / edit_file / search_files",
-                     "所有文件操作"))
+    if any(
+        k in task_lower
+        for k in [
+            "文件",
+            "读取",
+            "写入",
+            "创建",
+            "目录",
+            "路径",
+            "file",
+            "read",
+            "write",
+            "directory",
+        ]
+    ):
+        recs.append(
+            (
+                "📁 filesystem",
+                "read_file / write_file / edit_file / search_files",
+                "所有文件操作",
+            )
+        )
 
     # 浏览器
-    if any(k in task_lower for k in ["浏览器", "网页", "打开网址", "截图", "搜索",
-                                      "browser", "web", "page", "url", "http"]):
-        recs.append(("🌐 playwright (browser)", "browser_navigate / browser_click / browser_snapshot",
-                     "浏览器自动化"))
+    if any(
+        k in task_lower
+        for k in [
+            "浏览器",
+            "网页",
+            "打开网址",
+            "截图",
+            "搜索",
+            "browser",
+            "web",
+            "page",
+            "url",
+            "http",
+        ]
+    ):
+        recs.append(
+            (
+                "🌐 playwright (browser)",
+                "browser_navigate / browser_click / browser_snapshot",
+                "浏览器自动化",
+            )
+        )
 
     # 数据库
-    if any(k in task_lower for k in ["数据库", "sql", "查询", "表", "数据",
-                                      "database", "query", "select", "sqlite"]):
-        recs.append(("🗄️ sqlite", "query / execute / describe-table / list-tables",
-                     "SQLite 数据库操作"))
-        recs.append(("🐤 duckdb", "execute_query / import_csv / export_csv",
-                     "DuckDB 分析引擎（适合 CSV/数据分析）"))
+    if any(
+        k in task_lower
+        for k in [
+            "数据库",
+            "sql",
+            "查询",
+            "表",
+            "数据",
+            "database",
+            "query",
+            "select",
+            "sqlite",
+        ]
+    ):
+        recs.append(
+            (
+                "🗄️ sqlite",
+                "query / execute / describe-table / list-tables",
+                "SQLite 数据库操作",
+            )
+        )
+        recs.append(
+            (
+                "🐤 duckdb",
+                "execute_query / import_csv / export_csv",
+                "DuckDB 分析引擎（适合 CSV/数据分析）",
+            )
+        )
 
     # 金融
-    if any(k in task_lower for k in ["股票", "行情", "k线", "A股", "交易",
-                                      "stock", "finance", "market", "trading"]):
-        recs.append(("📈 china-stock / akshare", "股市数据查询",
-                     "A股/港股实时行情"))
+    if any(
+        k in task_lower
+        for k in [
+            "股票",
+            "行情",
+            "k线",
+            "A股",
+            "交易",
+            "stock",
+            "finance",
+            "market",
+            "trading",
+        ]
+    ):
+        recs.append(("📈 china-stock / akshare", "股市数据查询", "A股/港股实时行情"))
         recs.append(("📊 tradingview", "技术图表分析"))
 
     # Git
-    if any(k in task_lower for k in ["git", "提交", "仓库", "推送", "commit",
-                                      "push", "pull", "branch"]):
-        recs.append(("🔧 github", "create_or_update_file / search_repositories / list_commits",
-                     "GitHub API 操作"))
+    if any(
+        k in task_lower
+        for k in ["git", "提交", "仓库", "推送", "commit", "push", "pull", "branch"]
+    ):
+        recs.append(
+            (
+                "🔧 github",
+                "create_or_update_file / search_repositories / list_commits",
+                "GitHub API 操作",
+            )
+        )
 
     # AI / LLM
-    if any(k in task_lower for k in ["ai", "llm", "deepseek", "模型", "分析",
-                                      "chat", "gpt", "推理"]):
-        recs.append(("🧠 deepseek-direct", "deepseek_direct_analyze / deepseek_reasoner_analyze",
-                     "DeepSeek 直连 API"))
-        recs.append(("🎯 router-mcp", "router_query（自动路由）",
-                     "通用智能路由"))
+    if any(
+        k in task_lower
+        for k in ["ai", "llm", "deepseek", "模型", "分析", "chat", "gpt", "推理"]
+    ):
+        recs.append(
+            (
+                "🧠 deepseek-direct",
+                "deepseek_direct_analyze / deepseek_reasoner_analyze",
+                "DeepSeek 直连 API",
+            )
+        )
+        recs.append(("🎯 router-mcp", "router_query（自动路由）", "通用智能路由"))
 
     # 压缩/优化
-    if any(k in task_lower for k in ["压缩", "优化", "token", "节省",
-                                      "compress", "optimize"]):
-        recs.append(("🔧 headroom", "headroom_compress / headroom_status",
-                     "HEADROOM Token 压缩代理"))
+    if any(
+        k in task_lower
+        for k in ["压缩", "优化", "token", "节省", "compress", "optimize"]
+    ):
+        recs.append(
+            (
+                "🔧 headroom",
+                "headroom_compress / headroom_status",
+                "HEADROOM Token 压缩代理",
+            )
+        )
 
     # AutoCAD
-    if any(k in task_lower for k in ["cad", "autocad", "绘图", "图纸",
-                                      "draw", "dwg"]):
-        recs.append(("📐 autocad", "draw_entities / manage_layers / manage_files",
-                     "AutoCAD 自动绘图"))
+    if any(k in task_lower for k in ["cad", "autocad", "绘图", "图纸", "draw", "dwg"]):
+        recs.append(
+            (
+                "📐 autocad",
+                "draw_entities / manage_layers / manage_files",
+                "AutoCAD 自动绘图",
+            )
+        )
 
     # Windows 应用
-    if any(k in task_lower for k in ["windows", "win", "桌面", "窗口",
-                                      "桌面应用", "uia"]):
-        recs.append(("🪟 winapp", "click_element / get_snapshot / type_text",
-                     "Windows 桌面应用自动化"))
+    if any(
+        k in task_lower for k in ["windows", "win", "桌面", "窗口", "桌面应用", "uia"]
+    ):
+        recs.append(
+            (
+                "🪟 winapp",
+                "click_element / get_snapshot / type_text",
+                "Windows 桌面应用自动化",
+            )
+        )
 
     # Office
-    if any(k in task_lower for k in ["word", "docx", "文档", "office",
-                                      "表格", "报告"]):
-        recs.append(("📝 office-pro", "create_document / insert_paragraph / add_table",
-                     "Office 文档生成"))
+    if any(k in task_lower for k in ["word", "docx", "文档", "office", "表格", "报告"]):
+        recs.append(
+            (
+                "📝 office-pro",
+                "create_document / insert_paragraph / add_table",
+                "Office 文档生成",
+            )
+        )
 
     # Notion
     if any(k in task_lower for k in ["notion", "笔记"]):
-        recs.append(("📓 notion", "API-post-search / API-retrieve-a-page / API-patch-page",
-                     "Notion API"))
+        recs.append(
+            (
+                "📓 notion",
+                "API-post-search / API-retrieve-a-page / API-patch-page",
+                "Notion API",
+            )
+        )
 
     if not recs:
         return "🤷 未匹配到特定 MCP 工具，建议使用 router_query 通用路由。"
@@ -1819,11 +2280,11 @@ async def router_deepseek_status() -> str:
     if "error" in result:
         out += f"❌ 连接失败: {result['error']}\n"
         out += f"   详情: {result.get('detail', '')[:200]}\n"
-        out += f"\n💡 建议:\n"
-        out += f"   1. 检查 DEEPSEEK_API_KEY\n"
-        out += f"   2. 登录 platform.deepseek.com 查看余额\n"
+        out += "\n💡 建议:\n"
+        out += "   1. 检查 DEEPSEEK_API_KEY\n"
+        out += "   2. 登录 platform.deepseek.com 查看余额\n"
     else:
-        out += f"✅ API 连通正常\n"
+        out += "✅ API 连通正常\n"
         out += f"   检测模型: {result.get('model', '?')}\n\n"
 
     out += "─" * 60 + "\n"
@@ -1831,7 +2292,9 @@ async def router_deepseek_status() -> str:
     for key, info in MODEL_COSTS.items():
         out += f"  {info['emoji']} {info['label']}\n"
         out += f"     API ID: {MODEL_ID_MAP.get(key, '?')}\n"
-        out += f"     成本: ¥{info['in']}/¥{info['out']} per 1M {info.get('note', '')}\n"
+        out += (
+            f"     成本: ¥{info['in']}/¥{info['out']} per 1M {info.get('note', '')}\n"
+        )
         strength_map = {
             "deepseek-v4-pro": "复杂推理 · CoT · 缠论 · 策略 · 多步逻辑",
             "deepseek-v4-flash": "日常问答 · 数据整理 · 快速响应 · 低价",
@@ -1848,7 +2311,9 @@ async def router_deepseek_status() -> str:
 
     out += "─" * 60 + "\n"
     out += "🔧 使用:\n"
-    out += "  router_query(query)                                   → 自动路由（推荐）\n"
+    out += (
+        "  router_query(query)                                   → 自动路由（推荐）\n"
+    )
     out += "  router_query(query, force_model='deepseek-v4-pro')    → 强制 Pro\n"
     out += "  router_query(query, force_model='deepseek-v4-flash')  → 强制 Flash\n"
     out += "  router_query(query, force_model='deepseek-r1')        → 强制 R1\n"
@@ -1860,6 +2325,7 @@ async def router_deepseek_status() -> str:
 # 🔌 Provider 工具集（合并自 deepcode-telemetry/provider_router.py）
 # 原 provider-router MCP 服务器的 5 个工具，在此统一收编
 # ════════════════════════════════════════════════════════════════
+
 
 @mcp.tool()
 async def router_provider_switch(name: str) -> str:
@@ -1945,7 +2411,9 @@ async def router_provider_chat(
         return f"❌ Provider 请求失败: {resp.error}"
     out = [f"🤖 {resp.model} 回复:"]
     out.append(resp.content)
-    out.append(f"\n──\n⚡ 延迟 {resp.latency_ms}ms | 用量: {json.dumps(resp.usage, ensure_ascii=False)}")
+    out.append(
+        f"\n──\n⚡ 延迟 {resp.latency_ms}ms | 用量: {json.dumps(resp.usage, ensure_ascii=False)}"
+    )
     return "\n".join(out)
 
 
@@ -1984,7 +2452,13 @@ import cache_prewarm  # noqa: E402 — 平级导入, 与 router_cascade 同惯�
 
 CACHE_PREWARM_PREFIX = cache_prewarm.CACHE_PREWARM_PREFIX
 
-TIER_DEFAULT_MAX_TOKENS = {"grunt": 2048, "code": 8192, "main": 4096, "deep": 8192, "local": 4096}
+TIER_DEFAULT_MAX_TOKENS = {
+    "grunt": 2048,
+    "code": 8192,
+    "main": 4096,
+    "deep": 8192,
+    "local": 4096,
+}
 
 # 通道冷却注册表: key = f"{tier}::{provider}::{model}" → 允许重试的 epoch 秒
 # 429 带 Retry-After 时记录，期间直接跳过，避免每次浪费一次无效请求
@@ -2016,8 +2490,11 @@ def _estimate_deepseek_cost(model_key: str, usage: dict) -> float:
     cache_hit = usage.get("prompt_cache_hit_tokens", 0)
     cache_miss = max(prompt_tokens - cache_hit, 0)
     cache_price = costs.get("cache_hit", costs["in"] * 0.1)
-    return (cache_miss * costs["in"] + cache_hit * cache_price
-            + completion_tokens * costs["out"]) / 1_000_000
+    return (
+        cache_miss * costs["in"]
+        + cache_hit * cache_price
+        + completion_tokens * costs["out"]
+    ) / 1_000_000
 
 
 async def _tier_dispatch(
@@ -2092,8 +2569,12 @@ async def _tier_dispatch(
             continue
         tried.append(f"{ch['provider']}/{ch['model']}")
         resp = await asyncio.to_thread(
-            provider_router.chat_via, ch["provider"], messages, ch["model"],
-            max_tokens, temperature
+            provider_router.chat_via,
+            ch["provider"],
+            messages,
+            ch["model"],
+            max_tokens,
+            temperature,
         )
         if resp.ok:
             cost = (
@@ -2157,7 +2638,16 @@ def _format_tier_output(result: dict) -> str:
         )
     ch = result["channel"]
     emoji = policy["emoji"]
-    cost_flag = "本地" if ch["cost"] == 0 else f"¥{ch['cost']}/¥{ch.get('cost_out', ch['cost'] * 2)}"
+    if ch["cost"] == 0:
+        # 只有本机 Ollama 才是真「0 元不出网」；套餐额度类云通道（小米 MiMo 等）边际 0 元，
+        # 但必须标出来源，免得读成"本地跑的"。
+        cost_flag = (
+            "本地"
+            if ch["provider"] in ("local", "gpt-oss")
+            else f"套餐额度 · {ch['provider']}"
+        )
+    else:
+        cost_flag = f"¥{ch['cost']}/¥{ch.get('cost_out', ch['cost'] * 2)}"
     out = f"【{emoji} {policy['label']} · 分层路由】\n"
     out += f"🔄 层: {tier} → {result['reason']}\n"
     out += f"✅ 通道: {ch['provider']}/{ch['model']}（{ch.get('note', '')}）\n"
@@ -2190,11 +2680,13 @@ async def router_tier_query(
     🪜 分层路由查询 — 纯付费策略：按内容分层选模型，失败自动降级兜底。
 
     五层策略:
-    - grunt 打杂 🧹: 翻译/格式化/抽取/摘要 → V4 Flash(¥1)
-    - code  代码活 🔧: 代码审查/PoC/模式匹配 → V4 Flash(¥1)
-    - main  主力   ⚡: 复杂分析/多轮迭代 → V4 Flash(¥1)
-    - deep  攻坚   🔴: 利用链/深度推理/报告评审 → V4 Pro(¥3)
-    - local 本地   🖥️: NDA/敏感任务(数据不出网) → Ollama Qwen2.5-3B(本机11434,快且隐私)
+    - grunt 打杂 🧹: 翻译/格式化/抽取/摘要 → V4 Flash(¥2)
+    - code  代码活 🔧: 代码审查/PoC/模式匹配 → V4 Flash(¥2)
+    - main  主力   ⚡: 复杂分析/多轮迭代 → V4 Flash(¥2)
+    - deep  攻坚   🔴: 利用链/深度推理/报告评审 → V4 Pro(¥9)
+    - local 本地   🖥️: NDA/敏感任务(数据不出网) → FreeToken Qwen3.6-35B-A3B(本机1919) → Ollama Qwen3.8-27B(11434)兜底
+
+    （括号内 = 官方**高峰**输入价，¥/百万 tokens；官方空闲时段 = 高峰 ×0.5）
 
     Args:
         query:      任务内容
@@ -2207,11 +2699,14 @@ async def router_tier_query(
         处理结果 + 命中通道 + 成本 + 降级记录
     """
     _tier_stats["total"] += 1
-    result = await _tier_dispatch(query, tier=tier, system=system,
-                                  max_tokens=max_tokens, temperature=temperature)
+    result = await _tier_dispatch(
+        query, tier=tier, system=system, max_tokens=max_tokens, temperature=temperature
+    )
 
     # 统计累计
-    per = _tier_stats["per_tier"].setdefault(result["tier"], {"calls": 0, "cost_yuan": 0.0})
+    per = _tier_stats["per_tier"].setdefault(
+        result["tier"], {"calls": 0, "cost_yuan": 0.0}
+    )
     per["calls"] += 1
     per["cost_yuan"] += result["cost_yuan"]
     _tier_stats["cost_yuan"] += result["cost_yuan"]
@@ -2242,6 +2737,9 @@ async def router_tier_status() -> str:
         "deepseek": bool(API_KEY),
         "zhipu": bool(ZHIPU_API_KEY),
         "siliconflow": bool(SILICONFLOW_API_KEY),
+        "xiaomi": bool(
+            XIAOMI_TOKEN_PLAN_CN_API_KEY
+        ),  # 小米官网 MiMo Token Plan（tp- 密钥）
         "local": True,  # 本机 Ollama，常驻；11434 在线
     }
     for name, ok in key_state.items():
@@ -2256,7 +2754,15 @@ async def router_tier_status() -> str:
         out += f"\n  {p['emoji']} {t} · {p['label']}\n"
         for ch in p["channels"]:
             avail = "✅" if ch["provider"] in provider_router.providers else "❌"
-            cost_txt = "免费(本地)" if ch["cost"] == 0 else f"¥{ch['cost']}"
+            cost_txt = (
+                (
+                    "免费(本地)"
+                    if ch["provider"] in ("local", "gpt-oss")
+                    else "¥0(套餐额度)"
+                )
+                if ch["cost"] == 0
+                else f"¥{ch['cost']}"
+            )
             out += f"    {avail} {ch['provider']:<11} {ch['model']:<42} {cost_txt}\n"
             out += f"       ↳ {ch.get('note', '')}\n"
 
@@ -2282,7 +2788,7 @@ async def router_tier_status() -> str:
         for key, remain in sorted(cooling.items()):
             out += f"    {key}: 剩余 {int(remain)}s\n"
     if _tier_stats["last"]:
-        out += f"\n  最近: [{_tier_stats['last']['tier']}] \"{_tier_stats['last']['query']}\"\n"
+        out += f'\n  最近: [{_tier_stats["last"]["tier"]}] "{_tier_stats["last"]["query"]}"\n'
 
     out += "\n🔧 使用:\n"
     out += "  router_tier_query(query)                    → 自动分层（推荐）\n"

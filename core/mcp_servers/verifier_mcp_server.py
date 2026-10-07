@@ -11,11 +11,11 @@ Tools:
   verifier_track   - Agent progress tracking
   verifier_status  - Usage stats and configuration
 """
+
 import os
 import json
 import asyncio
 from pathlib import Path
-from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 
@@ -25,6 +25,28 @@ mcp = FastMCP("verifier-mcp")
 
 _DEFAULT_MODEL = "deepseek-v4-flash"
 _stats = {"select_calls": 0, "compare_calls": 0, "track_calls": 0}
+
+# ── C1: UNVERIFIED 三态 (RSIAgent, arXiv:2609.15364 §4.6) ──────
+# 论文教训: 验证未决 (evidence insufficient) 必须与 PASS/FAIL 区分开 ——
+# 「unverified ≠ 失败结论」, 调用方不得把 unverified 结果转写成经验/提案。
+# 本阈值是**规则代理** (非统计检验): [0,1] 分差 < margin ⇒ 证据不足以定夺。
+# 标定依据: verifier 多次评估的典型抖动量级; 调整用环境变量覆盖。
+_UNVERIFIED_MARGIN = float(os.environ.get("VERIFIER_UNVERIFIED_MARGIN", "0.05"))
+
+
+def _decide_unverified(margin: float) -> "tuple[bool, str]":
+    """分差 → (是否 unverified, 原因)。margin 为 [0,1] 标度的 top1-top2 差距。
+
+    规则代理: 小于阈值判 unverified —— 不是统计检验, 是给调用方一个显式的
+    「证据不足」标记, 阻止它把势均力敌的裁决写成结论。
+    """
+    if margin < _UNVERIFIED_MARGIN:
+        return True, (
+            f"margin {margin:.5f} < {_UNVERIFIED_MARGIN}: "
+            "score gap too small to ground a decision (rule-based proxy)"
+        )
+    return False, ""
+
 
 # ── Lazy import llm_verifier (avoid crash if not installed) ───
 
@@ -37,6 +59,7 @@ def _get_verifier():
         return _llm_verifier
     try:
         import llm_verifier as lv
+
         _llm_verifier = lv
         return lv
     except ImportError as e:
@@ -47,7 +70,7 @@ def _get_verifier():
 
 def _load_env():
     """Load .env file if DEEPSEEK_API_KEY not in environment.
-    
+
     安全改进：
     1. 只允许加载特定的环境变量（白名单）
     2. 限制向上遍历的目录层数
@@ -55,14 +78,20 @@ def _load_env():
     """
     if os.environ.get("DEEPSEEK_API_KEY"):
         return
-    
+
     # 安全的环境变量白名单 - 只允许加载这些变量
     ALLOWED_ENV_VARS = {
-        "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "TUSHARE_TOKEN",
-        "GITHUB_PERSONAL_ACCESS_TOKEN", "NVIDIA_API_KEY", "ZHIPU_API_KEY",
-        "SILICONFLOW_API_KEY", "SCNET_TP_API_KEY", "AGNES_API_KEY"
+        "DEEPSEEK_API_KEY",
+        "DEEPSEEK_BASE_URL",
+        "TUSHARE_TOKEN",
+        "GITHUB_PERSONAL_ACCESS_TOKEN",
+        "NVIDIA_API_KEY",
+        "ZHIPU_API_KEY",
+        "SILICONFLOW_API_KEY",
+        "SCNET_TP_API_KEY",
+        "AGNES_API_KEY",
     }
-    
+
     p = Path(__file__).resolve().parent
     # 限制最多向上遍历3层目录（而不是6层）
     for _ in range(3):
@@ -97,6 +126,7 @@ _load_env()
 
 # ── Tools ─────────────────────────────────────────────────────
 
+
 @mcp.tool()
 async def verifier_select(
     problem: str,
@@ -119,7 +149,9 @@ async def verifier_select(
 
     Returns:
         JSON with: index (best candidate), scores (per candidate),
-        ranking (best-first order), token_usage.
+        ranking (best-first order), token_usage,
+        plus C1 fields: margin, unverified (bool), unverified_reason.
+        unverified=True ⇒ top1-top2 分差不足, 调用方**不得**据此写经验/提案。
     """
     lv = _get_verifier()
 
@@ -129,10 +161,14 @@ async def verifier_select(
         if not isinstance(candidate_list, list):
             raise ValueError("candidates must be a JSON array")
     except json.JSONDecodeError as e:
-        return json.dumps({"error": f"Invalid candidates JSON: {e}"}, ensure_ascii=False)
+        return json.dumps(
+            {"error": f"Invalid candidates JSON: {e}"}, ensure_ascii=False
+        )
 
     if len(candidate_list) < 2:
-        return json.dumps({"error": "Need at least 2 candidates for selection"}, ensure_ascii=False)
+        return json.dumps(
+            {"error": "Need at least 2 candidates for selection"}, ensure_ascii=False
+        )
 
     # Parse criteria
     criteria_dict = {}
@@ -144,7 +180,9 @@ async def verifier_select(
         elif part:
             criteria_dict[part] = f"Evaluate based on: {part}"
     if not criteria_dict:
-        criteria_dict = {"Correctness": "Does the solution correctly solve the problem?"}
+        criteria_dict = {
+            "Correctness": "Does the solution correctly solve the problem?"
+        }
 
     # Run verification in thread pool (llm_verifier is sync)
     def _do_select():
@@ -161,14 +199,30 @@ async def verifier_select(
     result = await asyncio.to_thread(_do_select)
     _stats["select_calls"] += 1
 
-    return json.dumps({
-        "best_index": result.index,
-        "best_candidate": candidate_list[result.index],
-        "scores": result.scores,
-        "ranking": result.ranking,
-        "token_usage": lv.token_usage() if hasattr(lv, "token_usage") else {},
-        "stats": _stats,
-    }, ensure_ascii=False, indent=2)
+    # C1: top1-top2 分差 → unverified 标记 (证据不足 ≠ 结论)
+    scores = list(result.scores) if getattr(result, "scores", None) else []
+    if len(scores) >= 2:
+        top2 = sorted((float(s) for s in scores), reverse=True)[:2]
+        select_margin = top2[0] - top2[1]
+    else:
+        select_margin = 0.0
+    unverified, unverified_reason = _decide_unverified(select_margin)
+
+    return json.dumps(
+        {
+            "best_index": result.index,
+            "best_candidate": candidate_list[result.index],
+            "scores": result.scores,
+            "ranking": result.ranking,
+            "margin": round(select_margin, 5),
+            "unverified": unverified,
+            "unverified_reason": unverified_reason,
+            "token_usage": lv.token_usage() if hasattr(lv, "token_usage") else {},
+            "stats": _stats,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 @mcp.tool()
@@ -193,7 +247,9 @@ async def verifier_compare(
         ground_truth_note: Optional hint about expected behavior.
 
     Returns:
-        JSON with: reward_a, reward_b (floats in [0,1]), winner, token_usage.
+        JSON with: reward_a, reward_b (floats in [0,1]), winner, token_usage,
+        plus C1 fields: margin, unverified (bool), unverified_reason.
+        unverified=True ⇒ 双方分差不足, winner 只是暂定值, 不得转写成结论。
     """
     lv = _get_verifier()
 
@@ -206,7 +262,9 @@ async def verifier_compare(
         elif part:
             criteria_dict[part] = f"Evaluate based on: {part}"
     if not criteria_dict:
-        criteria_dict = {"Correctness": "Does the solution correctly solve the problem?"}
+        criteria_dict = {
+            "Correctness": "Does the solution correctly solve the problem?"
+        }
 
     def _do_compare():
         return lv.compare(
@@ -229,14 +287,23 @@ async def verifier_compare(
     else:
         winner = "tie"
 
-    return json.dumps({
-        "reward_a": round(reward_a, 5),
-        "reward_b": round(reward_b, 5),
-        "winner": winner,
-        "margin": round(abs(reward_a - reward_b), 5),
-        "token_usage": lv.token_usage() if hasattr(lv, "token_usage") else {},
-        "stats": _stats,
-    }, ensure_ascii=False, indent=2)
+    # C1: 分差 → unverified 标记 (势均力敌的裁决不得被当成结论转写)
+    unverified, unverified_reason = _decide_unverified(abs(reward_a - reward_b))
+
+    return json.dumps(
+        {
+            "reward_a": round(reward_a, 5),
+            "reward_b": round(reward_b, 5),
+            "winner": winner,
+            "margin": round(abs(reward_a - reward_b), 5),
+            "unverified": unverified,
+            "unverified_reason": unverified_reason,
+            "token_usage": lv.token_usage() if hasattr(lv, "token_usage") else {},
+            "stats": _stats,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 @mcp.tool()
@@ -295,16 +362,20 @@ async def verifier_track(
     for i, (step, score) in enumerate(zip(step_list, scores)):
         filled = int(score * 20)
         bar = "#" * filled + "." * (20 - filled)
-        bars.append(f"  Step {i+1}: {score:.5f} |{bar}| {step[:60]}")
+        bars.append(f"  Step {i + 1}: {score:.5f} |{bar}| {step[:60]}")
 
-    return json.dumps({
-        "scores": [round(s, 5) for s in scores],
-        "checkpoint_steps": cp_steps,
-        "progress_bars": bars,
-        "final_score": round(scores[-1], 5) if scores else 0,
-        "token_usage": lv.token_usage() if hasattr(lv, "token_usage") else {},
-        "stats": _stats,
-    }, ensure_ascii=False, indent=2)
+    return json.dumps(
+        {
+            "scores": [round(s, 5) for s in scores],
+            "checkpoint_steps": cp_steps,
+            "progress_bars": bars,
+            "final_score": round(scores[-1], 5) if scores else 0,
+            "token_usage": lv.token_usage() if hasattr(lv, "token_usage") else {},
+            "stats": _stats,
+        },
+        ensure_ascii=False,
+        indent=2,
+    )
 
 
 @mcp.tool()

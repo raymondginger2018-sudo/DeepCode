@@ -180,10 +180,26 @@ def resolve_model_compat(
         else:
             thinking_extra_body = fragment
 
-    # Empty reasoning_content echo is needed when thinking is actually on.
-    style_thinking_on = bool(style) and thinking_enabled
+    # Empty reasoning_content echo is needed whenever the *server* may be in
+    # thinking mode — not only when we asked it to think.
+    #
+    # DeepSeek-family endpoints think by default: with no effort requested we
+    # send no thinking body at all, yet the reply still carries
+    # ``reasoning_content``. The provider then requires that field to be
+    # *present* on every replayed assistant turn (an empty string is accepted,
+    # the text itself is not validated) and rejects the follow-up with
+    # ``400 ... The `reasoning_content` in the thinking mode must be passed
+    # back to the API`` when it is missing. Gating the echo on
+    # ``thinking_enabled`` therefore broke every turn-2 request whose turn 1
+    # happened to emit no trace — the tool result was never accepted.
+    #
+    # ``style`` is already cleared above for models with no thinking mode, so
+    # ``bool(style)`` implies capability here. An explicit ``none`` is the one
+    # case where the endpoint was told to stop thinking, so the echo is
+    # skipped there.
+    style_may_think = bool(style) and semantic_effort != "none"
     kimi_thinking_on = is_kimi_thinking_model(resolved_name) and thinking_enabled
-    inject_empty_reasoning_content = style_thinking_on or kimi_thinking_on
+    inject_empty_reasoning_content = style_may_think or kimi_thinking_on
 
     overrides: dict[str, Any] = {}
     if spec is not None:

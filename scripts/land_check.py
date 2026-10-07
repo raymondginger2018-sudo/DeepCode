@@ -22,9 +22,12 @@ without name/description, or a duplicate skill name.
 Gate 6 verifies the sync ledger's "已应用" rows against the code.  The ledger lives
 OUTSIDE this repo, so it cannot be hard-coded here: give its path in
 DEEPCODE_SYNC_LEDGER.  Without it the gate prints [SKIP] and passes -- it must not go
-red on a fresh clone or in CI, where the ledger simply does not exist.  [SKIP] is
-printed after [PASS] on purpose: a gate that silently no-ops while looking green is
-the exact defect this gate exists to catch (see deepcode-repair 模式 28).
+red on a fresh clone or in CI, where the ledger simply does not exist.
+
+[SKIP] is never hidden: a gate that verified nothing is reported as [SKIP] in the
+summary and in the closing line, not as [PASS].  Passing while printing PASS is the
+exact defect this gate exists to catch (see deepcode-repair 模式 28), and it is how
+Gate 6's own absence went unnoticed for as long as the variable stayed unset.
 """
 
 from __future__ import annotations
@@ -127,6 +130,11 @@ def main() -> int:
         pytest_target = args[idx + 1]
 
     results: list[tuple[str, bool]] = []
+    # Gates that ran but verified nothing (missing tool, no ledger to read).
+    # They stay out of ``passed`` -- a fresh clone must not go red for a gate it
+    # cannot run -- but they must not be *reported* as PASS either: a no-op
+    # dressed as a check is the defect this file's Gate 6 docstring names.
+    skipped: set[str] = set()
 
     ok, _ = _run([sys.executable, "scripts/scan_secrets.py"], "Gate 1/6  secret scan")
     results.append(("secret-scan", ok))
@@ -178,6 +186,7 @@ def main() -> int:
         print("\n==> Gate 4/6  ruff lint")
         print("    [SKIP] ruff not installed (pip install ruff to enable)")
         results.append(("ruff", True))
+        skipped.add("ruff")
 
     if pytest_target:
         targets = [pytest_target]
@@ -206,14 +215,25 @@ def main() -> int:
             "    [SKIP] no ledger found -- nothing verified "
             "(export DEEPCODE_SYNC_LEDGER=<path/to/sync_ledger.md> to enforce)"
         )
+        skipped.add("ledger-landings")
     results.append(("ledger-landings", ok))
 
     print("\n==== LAND CHECK SUMMARY ====")
     passed = True
     for name, ok in results:
-        print(f"  [{'PASS' if ok else 'FAIL'}] {name}")
+        status = "PASS" if ok else "FAIL"
+        if ok and name in skipped:
+            # Never print PASS for a gate that verified nothing.
+            status = "SKIP"
+        print(f"  [{status}] {name}")
         passed = passed and ok
     if passed:
+        if skipped:
+            print(
+                f"\n[OK] Every enabled gate passed. {len(skipped)} gate(s) could not "
+                f"run here and verified nothing: {', '.join(sorted(skipped))}."
+            )
+            return 0
         print("\n[OK] All gates passed -- safe to land.")
         return 0
     print("\n[X] One or more gates failed. Fix before landing (land first, PR second).")

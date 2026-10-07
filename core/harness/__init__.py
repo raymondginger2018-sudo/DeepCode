@@ -22,6 +22,7 @@ from core.harness.permissions import (
 from core.harness.sandbox import (
     SandboxPolicy,
     build_exec_command,
+    default_shell,
     sandbox_backend,
     wrap_shell_command,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "SandboxPolicy",
     "TerminalApprover",
     "build_exec_command",
+    "default_shell",
     "sandbox_backend",
     "wrap_shell_command",
 ]

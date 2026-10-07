@@ -365,16 +365,23 @@ def wrap_argv_command(
         return WrappedCommand(argv=argv, backend=backend)
 
     if backend == "job":
-        # Windows Job Object launcher: same wrapper pattern as seatbelt/bwrap.
-        # ``python -m core.harness.windows_sandbox -- <inner argv...>`` creates
-        # a KILL_ON_JOB_CLOSE job, spawns the inner command into it suspended,
-        # and resumes it — the whole process tree dies with the wrapper.
+        # Windows Job Object launcher: same wrapper pattern as seatbelt/bwrap, but
+        # launched by *file path* rather than ``-m core.harness.windows_sandbox``.
+        # The ``-m`` form needs the repo root on ``sys.path``, so it only resolved when
+        # the caller's cwd happened to be the repo; measured 2026-09-27, from any other
+        # cwd it died with ``ModuleNotFoundError: No module named 'core'`` and rc=1, i.e.
+        # sandboxing failed exactly where it is most needed — a shell whose cwd walked
+        # away from the checkout.  ``windows_sandbox.py`` imports only the stdlib, so an
+        # absolute path resolves from anywhere.  It creates a KILL_ON_JOB_CLOSE job,
+        # spawns the inner command into it suspended, and resumes it — the whole process
+        # tree dies with the wrapper.
         import sys as _sys
 
         argv = [
             _sys.executable,
-            "-m",
-            "core.harness.windows_sandbox",
+            os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "windows_sandbox.py"
+            ),
             "--",
             *inner_argv,
         ]
@@ -481,9 +488,15 @@ def build_exec_command(
 _WRITE_FENCING_BACKENDS = frozenset({"seatbelt", "bwrap"})
 
 
-def fences_writes() -> bool:
-    """Whether the active backend actually confines writes to the workspace."""
-    return sandbox_backend() in _WRITE_FENCING_BACKENDS
+def fences_writes(backend: str | None = None) -> bool:
+    """Whether the active backend actually confines writes to the workspace.
+
+    ``backend`` lets a caller that has *already* resolved the backend ask about
+    that value instead of re-probing the environment. Without it a report could
+    name one backend and describe the confinement of another, which is the whole
+    failure this predicate exists to prevent.
+    """
+    return (backend or sandbox_backend()) in _WRITE_FENCING_BACKENDS
 
 
 def describe_backend() -> str:

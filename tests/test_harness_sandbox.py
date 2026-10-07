@@ -172,9 +172,34 @@ def test_windows_job_wrapper_is_used_by_build_exec_command(tmp_path):
         workspace=tmp_path,
         allow_network=False,
     )
-    # The wrapper module must prefix the inner argv.
-    assert "core.harness.windows_sandbox" in wrapped.argv
+    # The wrapper launcher must prefix the inner argv.
+    launcher = wrapped.argv[1]
+    assert launcher.endswith("windows_sandbox.py")
+    assert Path(launcher).is_file()
+    assert wrapped.argv[2] == "--"
     assert wrapped.backend == "job"
+
+
+@pytest.mark.skipif(not _job, reason="Windows Job Object backend only")
+def test_windows_job_wrapper_runs_from_a_foreign_cwd(tmp_path):
+    """The launcher must resolve from any cwd, not just the repo root.
+
+    Regression: the argv used to be ``python -m core.harness.windows_sandbox``, which needs
+    the repo root on ``sys.path``; run from any other cwd it exited 1 with
+    ``ModuleNotFoundError: No module named 'core'`` before the sandbox ever applied — i.e.
+    the shell silently ran unsandboxed (measured 2026-09-27).  The test runs the wrapper
+    with ``cwd=tmp_path`` on purpose: that is the failing condition.
+    """
+    wrapped = build_exec_command(
+        argv=[sys.executable, "-c", "print('inside-sandbox')"],
+        workspace=tmp_path,
+        allow_network=False,
+    )
+    proc = subprocess.run(
+        wrapped.argv, cwd=tmp_path, capture_output=True, text=True, timeout=120
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "inside-sandbox" in proc.stdout
 
 
 @pytest.mark.skipif(not _job, reason="Windows Job Object backend only")
