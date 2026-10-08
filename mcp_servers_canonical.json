@@ -1,0 +1,173 @@
+{
+  "_comment": "================================================================",
+  "_comment2": "  规范 MCP 服务器定义 — 唯一真相源",
+  "_comment3": "  修改后运行: python scripts/sync_mcp_config.py",
+  "_comment4": "  自动同步到: settings.json + .mcp.json",
+  "_comment5": "================================================================",
+  "mcpServers": {
+    "tushareMcp": {
+      "url": "https://api.tushare.pro/mcp/?token=${TUSHARE_TOKEN}"
+    },
+    "tradingview": {
+      "command": "uvx",
+      "args": [
+        "tradingview-mcp"
+      ]
+    },
+    "playwright": {
+      "command": "npx",
+      "args": [
+        "@playwright/mcp@latest"
+      ]
+    },
+    "chrome-devtools": {
+      "command": "C:/Users/Raymond Ginger/AppData/Roaming/npm/chrome-devtools-mcp.cmd",
+      "args": [
+        "--no-usage-statistics",
+        "--no-performance-crux",
+        "--isolated"
+      ]
+    },
+    "filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "C:/deepcode/core"
+      ]
+    },
+    "sqlite": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-server-sqlite",
+        "--db",
+        "C:/deepcode/database.db"
+      ]
+    },
+    "duckdb": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-duckdb-local",
+        "--db-path",
+        ":memory:",
+        "--read-write"
+      ]
+    },
+    "postgres": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-postgres",
+        "postgresql://${POSTGRES_DSN}"
+      ]
+    },
+    "github": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-github"
+      ],
+      "env": {
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN}"
+      }
+    },
+    "deveco-mcp": {
+      "command": "devecocli",
+      "args": [
+        "serve",
+        "mcp"
+      ],
+      "env": {
+        "PROJECT_PATH": "C:/deepcode/core"
+      }
+    },
+    "harmonyos": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "harmonyos-mcp"
+      ]
+    },
+    "harmonyos-best-practices": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "harmonyos-best-practices-mcp"
+      ]
+    },
+    "hometrans": {
+      "command": "ht",
+      "args": [
+        "mcp"
+      ]
+    },
+    "office-pro": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "office-mcp"
+      ]
+    },
+    "winapp": {
+      "command": "node",
+      "args": [
+        "C:/Users/Raymond Ginger/AppData/Roaming/npm/node_modules/winapp-mcp/bin/winapp-mcp.js"
+      ]
+    },
+    "notion": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@notionhq/notion-mcp-server"
+      ]
+    },
+    "autocad": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "C:/Users/Raymond Ginger/multiCAD-mcp",
+        "run",
+        "python",
+        "src/server.py"
+      ]
+    },
+    "ghidra-mcp": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "C:/deepcode/tools/ghidra-mcp",
+        "run",
+        "bridge-mcp-ghidra",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "GHIDRA_MCP_URL": "http://127.0.0.1:8089",
+        "PYTHONIOENCODING": "utf-8"
+      }
+    },
+    "router-mcp": {
+      "command": "python3",
+      "args": [
+        "C:/deepcode/core/mcp_servers/router_mcp_server.py"
+      ],
+      "env": {
+        "DEEPSEEK_API_KEY": "${DEEPSEEK_API_KEY}"
+      }
+    },
+    "bounty-mcp": {
+      "command": "python3",
+      "args": [
+        "C:/deepcode/core/mcp_servers/bounty_mcp.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      }
+    },
+    "codebase-memory-mcp": {
+      "command": "C:/Users/Raymond Ginger/.local/bin/codebase-memory-mcp.exe"
+    }
+  }
+}
