@@ -124,8 +124,26 @@ def _session_ids(app, prefix: str) -> list[str]:
     return [row.session_id for row in rows if row.session_id.startswith(prefix)]
 
 
+def _session_id_completions(app, prefix: str) -> list[str]:
+    """``_session_ids`` for the completer: same list, briefly cached."""
+    ids = app.completion_candidates(
+        "sessions",
+        lambda: tuple(
+            row.session_id
+            for row in app.thread_client.list_recent(
+                limit=_PREFIX_SCAN_LIMIT, include_all=True
+            )
+        ),
+    )
+    return [session_id for session_id in ids if session_id.startswith(prefix)]
+
+
 def _transcript_modes(app, prefix: str) -> list[str]:
     return [m.value for m in TranscriptMode if m.value.startswith(prefix)]
+
+
+def _on_off(app, prefix: str) -> list[str]:
+    return [value for value in ("on", "off") if value.startswith(prefix)]
 
 
 def _permission_presets(app, prefix: str) -> list[str]:
@@ -133,7 +151,11 @@ def _permission_presets(app, prefix: str) -> list[str]:
 
 
 def _effort_levels(app, prefix: str) -> list[str]:
-    levels = ("auto", "none", *app.reasoning_options(app.model))
+    model = app.model
+    published = app.completion_candidates(
+        f"efforts:{model}", lambda: tuple(app.reasoning_options(model))
+    )
+    levels = ("auto", "none", *published)
     return [level for level in levels if level.startswith(prefix)]
 
 
@@ -389,6 +411,9 @@ async def _model_via_picker(app) -> str | None:
 
 
 async def _cmd_model(app, args: str) -> str | None:
+    failure = await app.refresh_execution_state()
+    if failure is not None:
+        return failure
     wanted = args.strip()
     if not wanted:
         if app.reader.interactive:
@@ -438,6 +463,9 @@ async def _effort_via_picker(app) -> str | None:
 
 
 async def _cmd_effort(app, args: str) -> str | None:
+    failure = await app.refresh_execution_state()
+    if failure is not None:
+        return failure
     wanted = args.strip()
     if not wanted:
         if app.reader.interactive:
@@ -458,6 +486,9 @@ async def _cmd_effort(app, args: str) -> str | None:
 
 
 async def _cmd_context(app, args: str) -> str | None:
+    failure = await app.refresh_execution_state()
+    if failure is not None:
+        return failure
     wanted = args.strip()
     profile = app.thread_client.execution_profile
     if not wanted:
@@ -521,6 +552,9 @@ async def _permissions_via_picker(app) -> str | None:
 
 
 async def _cmd_permissions(app, args: str) -> str | None:
+    failure = await app.refresh_execution_state()
+    if failure is not None:
+        return failure
     wanted = args.strip().casefold()
     if not wanted:
         if app.reader.interactive:
@@ -618,6 +652,14 @@ async def _cmd_transcript(app, args: str) -> str | None:
         return app.set_transcript_mode(wanted)
     except ValueError as exc:
         return str(exc)
+
+
+async def _cmd_raw(app, args: str) -> str | None:
+    wanted = args.strip().lower()
+    if wanted not in {"", "on", "off"}:
+        return "usage: /raw [on|off]"
+    enabled = (not app.renderer.raw_output) if not wanted else wanted == "on"
+    return app.set_raw_output(enabled)
 
 
 async def _cmd_rename(app, args: str) -> str | None:
@@ -750,7 +792,7 @@ async def _cmd_queue(app, args: str) -> str | None:
 
 
 async def _cmd_stop(app, args: str) -> str | None:
-    return app.stop_turn()
+    return await app.stop_turn_async()
 
 
 async def _cmd_exit(app, args: str) -> str | None:
@@ -771,7 +813,7 @@ REGISTRY: dict[str, Command] = {
             "/resume [id|all]",
             "list this directory's sessions / resume one (id prefix ok)",
             _cmd_resume,
-            arguments=_session_ids,
+            arguments=_session_id_completions,
         ),
         Command(
             "rename",
@@ -784,7 +826,7 @@ REGISTRY: dict[str, Command] = {
             "/delete <id>",
             "permanently delete a stored session",
             _cmd_delete,
-            arguments=_session_ids,
+            arguments=_session_id_completions,
         ),
         Command(
             "model",
@@ -821,6 +863,13 @@ REGISTRY: dict[str, Command] = {
             arguments=_transcript_modes,
         ),
         Command(
+            "raw",
+            "/raw [on|off]",
+            "print answers exactly as written, unwrapped, for copying",
+            _cmd_raw,
+            arguments=_on_off,
+        ),
+        Command(
             "preset",
             "/preset [id|clear]",
             "list agent presets or select one for this blank Session",
@@ -842,7 +891,7 @@ REGISTRY: dict[str, Command] = {
         ),
         Command(
             "goal",
-            "/goal <text> | show | edit <text> | pause | resume | continue | wait | reopen [text] | clear",
+            "/goal <text> | set <text> | show | edit <text> | pause | resume | continue | wait | reopen [text] | clear",
             "run or manage this Session's durable, steerable Goal",
             _cmd_goal,
         ),

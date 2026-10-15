@@ -7,8 +7,10 @@ reconciliation needs.
 
 Rendering model (Claude Code semantics, dsh grammar):
 
-- ``agent_message_delta`` — printed immediately, plain, as it arrives
-  (the live "typing" stream).
+- ``agent_message_delta`` — each completed line is rendered as Markdown at
+  its newline (a code block line by line, a table once its last row is in;
+  see :mod:`cli.tui.markdown_stream`). The unfinished line is previewed
+  above the status line until then.
 - ``tool_started`` — a bullet card ``● Label subject``.
 - ``tool_completed`` — an elbow line under the card: ``⎿ ✓`` / ``⎿ ✗``.
 - ``plan_updated`` — the plan tool's checklist, one line per step.
@@ -34,9 +36,11 @@ from rich.cells import cell_len
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.markup import escape
+from rich.text import Text
 
 from cli.transcript import TranscriptMode
 from cli.tui import animation, theme
+from cli.tui.markdown_stream import MarkdownStream
 from cli.tui.text import fit_head, fit_tail, workspace_path
 from core.events.protocol import Event
 from core.reasoning import ReasoningAvailability, ReasoningChannel
@@ -47,6 +51,7 @@ _STATUS_DETAIL_CHARS = 72
 _SUBJECT_CELLS = 88  # ceiling; the real budget is the terminal's width
 _SUBJECT_TAIL_CELLS = 32  # the elbow's "which call is this" fragment
 _ELBOW_MIN_CELLS = 24
+_PREVIEW_ROWS = 3  # the unfinished answer shown above the status line
 # Below a second, a duration is noise on every row; above it, it is the
 # most useful thing the elbow can say.
 _DURATION_FLOOR_SECONDS = 1.0
@@ -58,6 +63,9 @@ class _ReasoningState:
     started_at: float
     summary_text: str = ""
     trace_text: str = ""
+    # The card went out when the model moved on to its answer or a tool;
+    # the kernel's late completion must not print it a second time.
+    shown: bool = False
 
     @property
     def display_text(self) -> str:
@@ -185,7 +193,7 @@ class EventRenderer:
         transcript_mode: TranscriptMode = TranscriptMode.NORMAL,
         workspace: str | None = None,
     ) -> None:
-        self.console = console or Console()
+        self.console = console or Console(emoji=False)
         self.transcript_mode = transcript_mode
         # Paths are named the way the user would type them: relative to the
         # workspace they launched in. Absolute tool arguments read as noise
@@ -219,27 +227,79 @@ class EventRenderer:
         # The final message text already on screen this turn, kept for the
         # duplicate-suppression check in ``_on_error``.
         self._final_text_shown = ""
+        # The transcript mode a message segment started in. It holds until
+        # the segment settles: Ctrl+O mid-answer would otherwise reprint what
+        # already streamed (into summary) or drop it (out of summary).
+        self._segment_mode: TranscriptMode | None = None
+        self._completed_message_mode: TranscriptMode | None = None
+        # The streamed segment's Markdown state (open code block, held table).
+        self._markdown: MarkdownStream | None = None
+        # /raw: print the model's text exactly as written and let the
+        # terminal wrap it, for copying.
+        self.raw_output = False
 
     def _emit_gap(self) -> None:
         if self._gap_pending:
             self.console.print()
             self._gap_pending = False
 
-    def _emit_stream_line(self, line: str) -> None:
-        if not self._stream_body_started and not line.strip():
-            return
+    def _open_stream_body(self) -> None:
         self._stream_body_started = True
         self._emit_gap()
-        # Default rich wrapping (word boundaries) instead of raw terminal
-        # wrap, which used to split words mid-letter at the margin.
-        self.console.print(line, highlight=False, markup=False)
+
+    def _emit_stream_line(self, line: str) -> None:
+        if self._markdown is None:
+            self._markdown = MarkdownStream(
+                self.console, raw=self.raw_output, before_output=self._open_stream_body
+            )
+        self._markdown.feed_line(line)
+
+    def _print_text(self, text: str, *, gap: bool = True) -> None:
+        """Print a whole message that did not stream, by the same rules."""
+        stream = MarkdownStream(
+            self.console,
+            raw=self.raw_output,
+            before_output=self._emit_gap if gap else None,
+        )
+        for line in text.split("\n"):
+            stream.feed_line(line)
+        stream.finish()
 
     # -- helpers -------------------------------------------------------------
 
     def _close_line(self) -> None:
+        """End the streamed segment: print its held tail, table or block."""
         if self._stream_tail:
             self._emit_stream_line(self._stream_tail)
             self._stream_tail = ""
+        if self._markdown is not None:
+            self._markdown.finish()
+            self._markdown = None
+
+    def _settle_streamed(self, text: str) -> bool:
+        """Finish a streamed segment against its authoritative text.
+
+        Returns True when the terminal now shows ``text``. Printed lines can
+        never be rewritten, so a final text that merely extends what streamed
+        (the stream ended early, or its last chunk was still in flight) is
+        completed by printing only the missing suffix. Anything else is left
+        to the caller, which prints the full text.
+        """
+
+        streamed = self._streamed
+        if not streamed:
+            return False
+        if streamed.strip() == text.strip():
+            self._close_line()
+            return True
+        if not text.startswith(streamed):
+            return False
+        self._stream_tail += text[len(streamed) :]
+        while "\n" in self._stream_tail:
+            line, self._stream_tail = self._stream_tail.split("\n", 1)
+            self._emit_stream_line(line)
+        self._close_line()
+        return True
 
     def _begin_block(self) -> None:
         """Settle the stream and open one blank line before a card.
@@ -332,10 +392,15 @@ class EventRenderer:
         interrupt is the one that knows, so it says so here instead of the
         status line spinning forever on a turn that is already over.
         """
+        # Print the held partial line now, so the caller's status note lands
+        # below the interrupted text instead of above it.
+        self._close_line()
         self._turn_active = False
         self._streaming_message = False
         self._tool_calls.clear()
         self._active_reasoning_id = None
+        self._segment_mode = None
+        self._completed_message_mode = None
 
     def status_line(self) -> str:
         """The status as plain text (no motion) — pipes, tests, fallbacks."""
@@ -347,6 +412,31 @@ class EventRenderer:
         if detail:
             parts.append(detail)
         return f" {' · '.join(parts)} "
+
+    def preview_lines(self) -> list[str]:
+        """The answer text that is written but not yet in the transcript.
+
+        A line reaches the transcript at its newline (a table at its last
+        row), and a model can spend many seconds on one long paragraph. Until
+        then its newest rows show here, above the status line, so the answer
+        is readable as it arrives and the TUI never looks stuck (Codex shows
+        the unfinished line the same way).
+        """
+        if (
+            not self._streaming_message
+            or self._segment_mode is TranscriptMode.SUMMARY
+            or self.raw_output
+        ):
+            return []
+        pending = self._markdown.held if self._markdown is not None else []
+        if self._stream_tail.strip():
+            pending.append(self._stream_tail)
+        width = max(20, self.console.width - 2)
+        rows: list[str] = []
+        for line in pending:
+            text = Text(line.replace("\r", "").replace("\t", "    "))
+            rows.extend(row.plain for row in text.wrap(self.console, width))
+        return [f" {row}" for row in rows[-_PREVIEW_ROWS:]]
 
     def status_fragments(self) -> list[tuple[str, str]]:
         """The status as prompt_toolkit fragments — the animated surface.
@@ -361,8 +451,11 @@ class EventRenderer:
             return [(theme.STATUS_BASE_PTK, f" {self._idle_status()} ")]
         label, elapsed, detail = activity
         fragments: list[tuple[str, str]] = [
-            (theme.STATUS_SPINNER_PTK, f" {animation.spinner_frame(elapsed)} ")
+            (theme.STATUS_PREVIEW_PTK, f"{row}\n") for row in self.preview_lines()
         ]
+        fragments.append(
+            (theme.STATUS_SPINNER_PTK, f" {animation.spinner_frame(elapsed)} ")
+        )
         fragments.extend(
             animation.shimmer(
                 label,
@@ -404,6 +497,8 @@ class EventRenderer:
         self._stats = _TurnStats(started_at=monotonic())
         self._turn_active = True
         self._streaming_message = False
+        self._segment_mode = None
+        self._completed_message_mode = None
 
     def _on_model_usage_recorded(self, msg) -> None:
         """Accumulate provider usage for the settled-turn footer."""
@@ -428,17 +523,20 @@ class EventRenderer:
         )
 
     def _on_agent_message_delta(self, msg) -> None:
+        self._settle_reasoning()
         self._streamed += msg.delta
         self._streaming_message = True
-        if self.transcript_mode is TranscriptMode.SUMMARY:
+        if self._segment_mode is None:
+            self._segment_mode = self.transcript_mode
+        if self._segment_mode is TranscriptMode.SUMMARY:
             return
         # Whole lines only. prompt_toolkit's stdout proxy buffers an
         # unterminated tail and interleaves it badly with prompt redraws —
         # the first lines of a streamed reply used to be swallowed. Emitting
         # complete lines atomically (tail held until its newline or the
-        # segment settles) is redraw-safe. ``markup=False`` because
-        # assistant text is content, not markup — bracketed spans like
-        # "[a-z]" used to be silently eaten by the markup parser.
+        # segment settles) is redraw-safe. The text goes through the
+        # Markdown parser, never Rich markup — bracketed spans like "[a-z]"
+        # used to be silently eaten by the markup parser.
         self._stream_tail += msg.delta
         while "\n" in self._stream_tail:
             line, self._stream_tail = self._stream_tail.split("\n", 1)
@@ -447,39 +545,43 @@ class EventRenderer:
     def _on_agent_message_completed(self, msg) -> None:
         """Settle one streamed response segment without duplicating it later."""
 
-        if self.transcript_mode is not TranscriptMode.SUMMARY:
-            if self._streamed.strip() == (msg.text or "").strip():
+        self._settle_reasoning()
+        mode = self._segment_mode or self.transcript_mode
+        if mode is not TranscriptMode.SUMMARY:
+            if not self._settle_streamed(msg.text or ""):
                 self._close_line()
-            else:
-                self._close_line()
-                self._emit_gap()
-                self.console.print(Markdown(msg.text or ""))
+                self._print_text(msg.text or "")
         self._completed_message_id = msg.message_id
         self._completed_message_text = msg.text or ""
+        self._completed_message_mode = mode
         self._final_text_shown = msg.text or ""
         self._streamed = ""
         self._stream_body_started = False
         self._streaming_message = False
+        self._segment_mode = None
 
     def _on_agent_message(self, msg) -> None:
+        self._settle_reasoning()
         text = msg.text or ""
         already_completed = (
             msg.message_id is not None
             and msg.message_id == self._completed_message_id
             and text == self._completed_message_text
         )
-        if self.transcript_mode is TranscriptMode.SUMMARY:
+        mode = (
+            self._completed_message_mode if already_completed else self._segment_mode
+        ) or self.transcript_mode
+        if mode is TranscriptMode.SUMMARY:
             self._close_line()
-            self.console.print(Markdown(text))
+            self._print_text(text, gap=False)
         elif already_completed:
             self._close_line()
-        elif self._streamed and self._streamed.strip() == text.strip():
-            # Already fully shown as deltas — just settle the line.
-            self._close_line()
+        elif self._settle_streamed(text):
+            # Shown as deltas, completed with any missing suffix.
+            pass
         else:
             self._close_line()
-            self._emit_gap()
-            self.console.print(Markdown(text))
+            self._print_text(text)
         self.console.print()
         self._final_text_shown = text
         self._streamed = ""
@@ -488,6 +590,8 @@ class EventRenderer:
         self._streaming_message = False
         self._completed_message_id = None
         self._completed_message_text = ""
+        self._completed_message_mode = None
+        self._segment_mode = None
 
     def _on_agent_reasoning_summary(self, msg) -> None:
         """Render legacy completed summary events."""
@@ -531,12 +635,46 @@ class EventRenderer:
         state.effort = msg.effort
         if self._active_reasoning_id == msg.reasoning_id:
             self._active_reasoning_id = None
+        if state.shown or self.transcript_mode is TranscriptMode.SUMMARY:
+            return
+        state.shown = True
+        self._print_reasoning_card(
+            state, _duration_label(msg.duration_ms), msg.availability
+        )
+
+    def _settle_reasoning(self) -> None:
+        """Show the live reasoning block once the model moves on.
+
+        The kernel completes a reasoning block only when the whole response
+        has ended, after its answer streamed. Waiting for that put the
+        "Thought for" card below the answer and kept the status line on
+        "Thinking" while the answer arrived. The model stopped thinking when
+        it began to answer or called a tool, so the card is printed then,
+        timed to that moment; the late completion only updates the record.
+        """
+        reasoning_id = self._active_reasoning_id
+        if reasoning_id is None:
+            return
+        self._active_reasoning_id = None
+        state = self._reasoning.get(reasoning_id)
+        if state is None or state.shown or not state.display_text:
+            return
+        state.shown = True
         if self.transcript_mode is TranscriptMode.SUMMARY:
             return
+        elapsed_ms = int(max(0.0, monotonic() - state.started_at) * 1000)
+        self._print_reasoning_card(
+            state, _duration_label(elapsed_ms), ReasoningAvailability.AVAILABLE
+        )
 
+    def _print_reasoning_card(
+        self,
+        state: _ReasoningState,
+        duration: str | None,
+        availability: ReasoningAvailability,
+    ) -> None:
         self._begin_block()
-        duration = _duration_label(msg.duration_ms)
-        effort = (msg.effort or "auto").title()
+        effort = (state.effort or "auto").title()
         mark = theme.THINKING_MARK
         label = (
             f"{mark} Thought for {duration}"
@@ -548,7 +686,7 @@ class EventRenderer:
         # Whatever this card prints below belongs to it; the next block —
         # the answer's prose — is a new one and owes a blank line.
         self._gap_pending = True
-        if msg.availability is ReasoningAvailability.OPAQUE:
+        if availability is ReasoningAvailability.OPAQUE:
             self.console.print(
                 f"[{theme.META_STYLE}]Details were not provided by this model.[/]"
             )
@@ -627,6 +765,7 @@ class EventRenderer:
         return fit_tail(tail, _SUBJECT_TAIL_CELLS)
 
     def _on_tool_started(self, msg) -> None:
+        self._settle_reasoning()
         label, kind, subject = self._tool_heading(msg)
         call_id = str(
             getattr(msg, "call_id", None) or f"anonymous-{len(self._tool_calls)}"
@@ -767,6 +906,9 @@ class EventRenderer:
             return
         # The message is content: an error containing "[/]" used to CRASH
         # the markup parser here.
+        if msg.warning:
+            self.console.print(f"[{theme.WARNING}]warning:[/] {escape(msg.message)}")
+            return
         self.console.print(f"[{theme.ERROR_STYLE}]error:[/] {escape(msg.message)}")
 
     def _turn_footer(self) -> str:
@@ -804,3 +946,5 @@ class EventRenderer:
         self._tool_calls.clear()
         self._turn_active = False
         self._streaming_message = False
+        self._segment_mode = None
+        self._completed_message_mode = None

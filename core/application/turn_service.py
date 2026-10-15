@@ -43,7 +43,10 @@ from core.application.execution_coordinator import (
     ExecutionDispatch,
     OrphanedExecution,
 )
-from core.application.execution_registry import ExecutionRegistry
+from core.application.execution_registry import (
+    ExecutionRegistry,
+    ExecutionRegistryClosed,
+)
 from core.application.execution_security_policy import ExecutionSecurityPolicy
 from core.application.goal_turn_port import (
     GoalContextProvider,
@@ -57,6 +60,7 @@ from core.application.turn_input_service import (
     TurnInputReceipt,
     TurnInputService,
 )
+from core.application.live_items import LiveItems
 from core.application.turn_projection import TurnEventProjector
 from core.application.turn_usage import (
     TURN_USAGE_EVENT_TYPE,
@@ -108,6 +112,11 @@ from core.skills.models import MAX_SELECTED_SKILLS, SkillInvocation, SkillSelect
 TurnSettledListener = Callable[[Turn], None]
 ParticipantResultT = TypeVar("ParticipantResultT")
 _DURABLE_STATE_POLL_INTERVAL = 0.1
+# Waits between attempts to finish a Turn the database refused to finish.
+# Each attempt already waits out SQLite's busy timeout.
+_FINISH_RETRY_DELAYS_S = (0.5, 2.0)
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +214,8 @@ class TurnService:
     ) -> None:
         self.database = database
         self.broker = broker
+        # Text of items still streaming in this process's Turns.
+        self.live_items = LiveItems()
         self.approvals = approvals
         self.registry = registry
         self.session_factory = session_factory or DefaultAgentSessionFactory()
@@ -1083,7 +1094,11 @@ class TurnService:
                 raise TurnNotFoundError(f"turn not found: {turn_id}")
             items = ItemRepository(connection).list_for_turn(turn_id)
             approvals = ApprovalRepository(connection).list_for_turn(turn_id)
-        return TurnSnapshot(turn, tuple(items), tuple(approvals))
+        return TurnSnapshot(
+            turn,
+            tuple(self.live_items.overlay(item) for item in items),
+            tuple(approvals),
+        )
 
     def active_for_thread(self, thread_id: str) -> Turn | None:
         with self.database.read() as connection:
@@ -1237,6 +1252,22 @@ class TurnService:
             execution_profile=execution_profile,
         )
 
+    def run_compaction(self, thread_id: str) -> dict[str, Any]:
+        """`/compact` from a request thread, run on the Turn worker loop.
+
+        The resident agent's provider connections belong to that loop.
+        Summarizing on a throwaway loop (``asyncio.run`` on the RPC thread)
+        failed its first request on a connection from the worker loop, and
+        the retry left a dead connection that failed the next Turn's first
+        request too.
+        """
+        try:
+            return self.registry.call(lambda: self.compact_live_context(thread_id))
+        except ExecutionRegistryClosed as exc:
+            raise ConflictError(
+                "Compaction is unavailable while DeepCode is shutting down."
+            ) from exc
+
     def interrupt(
         self,
         thread_id: str,
@@ -1341,6 +1372,7 @@ class TurnService:
             projection = TurnEventProjector(
                 self.database,
                 self.broker,
+                live_items=self.live_items,
                 thread_id=turn.thread_id,
                 turn_id=turn.id,
             )
@@ -1567,15 +1599,22 @@ class TurnService:
                     turn_id=turn_id,
                 )
 
+        # From here on nothing may keep the Turn from finishing: an unfinished
+        # Turn stays running, and every later prompt on its Session waits.
         if status is TurnStatus.INTERRUPTED:
-            self._record_interruption_marker(self.read(turn_id).turn)
-
-        if projection is not None:
             try:
-                turn_usage = projection.usage or turn_usage
-                projection.close_open_items(
-                    interrupted=status is TurnStatus.INTERRUPTED
+                self._record_interruption_marker(self.read(turn_id).turn)
+            except Exception:  # noqa: BLE001 - the Turn must still finish
+                logger.exception(
+                    "could not record that turn %s was interrupted", turn_id
                 )
+
+        completion_saved = False
+        if projection is not None:
+            turn_usage = projection.usage or turn_usage
+            projection.close_open_items(interrupted=status is TurnStatus.INTERRUPTED)
+            projection.add_incomplete_notice()
+            completion_saved = (
                 projection.add_completion(
                     status=ItemStatus.COMPLETED
                     if status is TurnStatus.COMPLETED
@@ -1583,22 +1622,43 @@ class TurnService:
                     stop_reason=stop_reason,
                     usage=turn_usage,
                 )
-            except Exception as exc:  # noqa: BLE001 - still persist a terminal turn
-                status = TurnStatus.FAILED
-                stop_reason = "projection_error"
-                error_code = "EVENT_PROJECTION_ERROR"
-                error_message = f"{type(exc).__name__}: {exc}"
+                is not None
+            )
         try:
-            self._finish(
+            await self._finish_ran(
                 turn_id,
                 status=status,
                 stop_reason=stop_reason,
                 error_code=error_code,
                 error_message=error_message,
                 claim=claim,
+                # The finish writes the completion the projection could not.
+                ensure_completion=projection is not None and not completion_saved,
             )
         finally:
             self._remove_observer(turn_id)
+            self.live_items.finish_turn(turn_id)
+
+    async def _finish_ran(self, turn_id: str, **finish: Any) -> None:
+        """Finish a Turn that ran, retrying while the database refuses.
+
+        The finish is one transaction, so a refused attempt leaves nothing
+        behind, and a Turn that is already finished returns at once.
+        """
+        for delay in (*_FINISH_RETRY_DELAYS_S, None):
+            try:
+                self._finish(turn_id, **finish)
+                return
+            except sqlite3.OperationalError:
+                if delay is None:
+                    raise
+                logger.warning(
+                    "could not finish turn %s; trying again in %ss",
+                    turn_id,
+                    delay,
+                    exc_info=True,
+                )
+                await asyncio.sleep(delay)
 
     def _cancel_before_start(
         self,
@@ -1702,7 +1762,7 @@ class TurnService:
             try:
                 observer(event)
             except Exception:
-                logging.getLogger(__name__).exception(
+                logger.exception(
                     "turn event observer failed for %s",
                     turn_id,
                 )
@@ -2062,7 +2122,7 @@ class TurnService:
             try:
                 listener(turn)
             except Exception:
-                logging.getLogger(__name__).exception(
+                logger.exception(
                     "turn settled listener failed for %s",
                     turn.id,
                 )

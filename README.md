@@ -158,6 +158,69 @@ Automations. Use `deepcode`, `deepcode desktop`, or `deepcode web`; see
 
 ## News
 
+**2026-10-13 · Smoother streaming, a self-managing background service, and safer Web sign-in**
+
+- **Answers stream smoothly.** Live text goes straight to every client instead
+  of being saved piece by piece, so long answers keep flowing when the database
+  is busy, and a client that reconnects or reloads picks up the answer where it
+  is. The TUI follows the service's updates instead of polling it.
+- **The background service manages itself.** If port 3081 is taken, the
+  service moves to a free port. After an upgrade, a newer client restarts an
+  idle older service so both run the same version.
+- **Safer Web sign-in.** The browser session no longer travels in a cookie that
+  other programs on your computer could receive.
+- **Clearer problems, tidier projects.** An update that could not be saved
+  shows as a warning instead of a failed task, logs keep the full traceback,
+  and DeepCode no longer leaves a `logs/` folder in your project.
+
+**2026-10-12 · DeepCode v2.3.1: Markdown answers in the TUI, a Windows service that stays up, `/compact` for coding sessions, and community fixes**
+
+- **Answers render as Markdown while they stream.** Headings, lists, bold
+  text and tables are formatted as each line completes; code blocks are not
+  indented or wrapped by DeepCode, links show their address, and the line
+  still being written is previewed above the status line. `/raw` prints
+  answers exactly as written, for copying. The reasoning card now comes
+  before the answer, and `Ctrl+O` mid-answer no longer repeats or drops
+  lines. See [The terminal UI](docs/guide/the-tui.md).
+- **The Windows service stays up.** On a Windows install in a virtual
+  environment, the background service no longer stops right after it starts,
+  whether the TUI, `deepcode service start`, or `deepcode web` launched it.
+- **`/compact` handles coding sessions.** Tool-call arguments, such as the file
+  a `write_file` call carries, now count when compaction picks what to keep and
+  checks that the summary is smaller. Sessions that wrote large files compact
+  instead of being refused, and the report shows the characters actually
+  replaced. (#258)
+- **Community fixes.** Diff lines that contain a Unicode line separator or a
+  form feed stay whole (#253); web fetch refuses private addresses tunnelled
+  through NAT64 or IPv4-compatible IPv6 (#254); the destructive-command screen
+  also catches absolute paths such as `/bin/rm -rf /` (#255); and `glob` finds
+  files when the project sits under a directory named `build` or `venv` (#256).
+- **Security updates.** pypdf, PyJWT, urllib3, and multidict move to patched
+  releases.
+
+<details>
+<summary><strong>Earlier updates, August to 10 October 2026</strong></summary>
+
+**2026-10-10 · A steadier terminal UI: answers shown once, keys that keep your draft, and an orderly `/compact`**
+
+- **Answers appear once.** The TUI no longer prints an answer a second time
+  when it finishes, and a stopped answer keeps the text already shown, in every
+  client.
+- **Keys that keep your draft.** `Esc` interrupts only from an empty prompt and
+  otherwise closes a completion menu; `Ctrl+C` first clears what you are
+  typing. Stopping a command no longer closes the TUI. See
+  [The terminal UI](docs/guide/the-tui.md).
+- **Calm when the service is slow.** Typing, completion, and `Ctrl+C` stay
+  responsive while the background service is busy; a slow answer is reported
+  instead of retried three times, and `/reconnect` brings your conversation
+  back after a restart.
+- **`/compact` waits its turn.** A message sent during compaction waits for the
+  summary, the next reply no longer starts with a failed request, and a refusal
+  says why instead of "internal error". See [Sessions](docs/guide/sessions.md).
+- **Current settings, safer Goals.** Default model and access changes show up
+  in the TUI, `/new` follows your defaults, and `/goal clear out …` sets a new
+  objective instead of clearing the Goal.
+
 **2026-09-28 · DeepCode v2.3.0: voice dictation, Opper and Bedrock, Desktop polish, and opt-in hardening**
 
 - **Dictate your prompt.** Add a `dictation` block to your config and the
@@ -218,9 +281,6 @@ Start with the updated [Quick start](#quick-start) and
   note cannot forge instructions. (#204)
 - **Appearance settings speak Simplified Chinese too**, completing the
   Desktop shell's zh-CN coverage. (#202)
-
-<details>
-<summary><strong>Earlier updates, August to early September 2026</strong></summary>
 
 **2026-09-03 · Desktop catalog race, an honest command screen, GLM-5.2, and two dependency bumps**
 

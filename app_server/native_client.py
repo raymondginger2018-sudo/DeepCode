@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -11,19 +13,69 @@ import aiohttp
 
 from app_server.errors import RpcError
 from app_server.protocol.codec import DEFAULT_MAX_MESSAGE_BYTES, encode_message
-from app_server.service_client import ServiceClient, ServiceUnavailable
-from app_server.service_state import ServiceFiles
+from app_server.service_client import (
+    ServiceClient,
+    ServiceOperationError,
+    ServiceUnavailable,
+)
+from app_server.service_state import ServiceFiles, ServiceRecord
 from core.version import __version__
+
+logger = logging.getLogger(__name__)
+
+
+# Requests that wait on a model or an external process (a provider probe, a
+# /compact summary, an MCP server start that may take up to its configured
+# 300s) legitimately outlast the default budget; the server keeps working on
+# them either way, so timing out early only hides a result that is coming.
+_SLOW_METHOD_TIMEOUTS = {
+    "provider/test": 120.0,
+    "thread/context/compact": 600.0,
+    "mcp/probe": 330.0,
+}
+_DEFAULT_TIMEOUT = 25.0
+
+
+def request_timeout(method: str) -> float:
+    return _SLOW_METHOD_TIMEOUTS.get(method, _DEFAULT_TIMEOUT)
+
+
+_RESTART_YOURSELF = (
+    "Finish active work, then run `deepcode service restart` to start the "
+    "service from this installation."
+)
+
+
+def _release(version: str) -> tuple[int, ...] | None:
+    """A plain release's numbers; development and other builds never compare."""
+    if re.fullmatch(r"\d+(?:\.\d+)*", version) is None:
+        return None
+    return tuple(int(part) for part in version.split("."))
+
+
+def _version_mismatch(service_version: str, advice: str) -> RpcError:
+    return RpcError(
+        -32003,
+        "The running service and this client have different versions "
+        f"(service {service_version}, client {__version__}). {advice}",
+        stable_code="SERVICE_VERSION_MISMATCH",
+    )
 
 
 class NativeRpcClient:
     """One connection on one event loop; no implicit mutation replay or fallback."""
 
     def __init__(
-        self, files: ServiceFiles, *, notify: Callable[[dict], None] | None = None
+        self,
+        files: ServiceFiles,
+        *,
+        notify: Callable[[dict], None] | None = None,
+        on_close: Callable[[], None] | None = None,
     ):
+        """``notify`` and ``on_close`` run on the reading loop and must not raise."""
         self.files = files
         self.notify = notify or (lambda _: None)
+        self._on_close = on_close or (lambda: None)
         self.info: dict[str, Any] | None = None
         self._session: aiohttp.ClientSession | None = None
         self._socket: aiohttp.ClientWebSocketResponse | None = None
@@ -41,19 +93,16 @@ class NativeRpcClient:
             from cli.service_cli import start_service
 
             await asyncio.to_thread(start_service, self.files, port=port)
-        # Authenticate the discovered listener before releasing any native secret.
-        status = await asyncio.to_thread(ServiceClient(self.files).call, "status")
-        found = self.files.read()
-        if found is None or found[0].instance_id != status["instanceId"]:
-            raise ServiceUnavailable("Service changed while connecting; reconnect")
-        record, token = found
+        record, token, status = await self._discover()
         if record.version != __version__:
-            raise RpcError(
-                -32003,
-                "The running service and this client have different versions. "
-                "Finish active work and upgrade/restart the service explicitly.",
-                stable_code="SERVICE_VERSION_MISMATCH",
-            )
+            await self._restart_older_service(record, status, allowed=start)
+            record, token, _ = await self._discover()
+            if record.version != __version__:
+                raise _version_mismatch(
+                    record.version,
+                    "Its service manager still starts that version; run "
+                    "`deepcode service install --at-login` from this installation.",
+                )
         self._session = aiohttp.ClientSession(
             trust_env=False,
             timeout=aiohttp.ClientTimeout(total=None, sock_connect=5),
@@ -83,6 +132,53 @@ class NativeRpcClient:
             await self.close()
             raise
 
+    async def _discover(self) -> tuple[ServiceRecord, str, dict]:
+        # Authenticate the discovered listener before releasing any native secret.
+        status = await asyncio.to_thread(ServiceClient(self.files).call, "status")
+        found = self.files.read()
+        if found is None or found[0].instance_id != status["instanceId"]:
+            raise ServiceUnavailable("Service changed while connecting; reconnect")
+        return *found, status
+
+    async def _restart_older_service(
+        self, record: ServiceRecord, status: dict, *, allowed: bool
+    ) -> None:
+        """Restart an idle service of an older release from this installation.
+
+        Never a newer one, whose database this installation may not be able to
+        open, and never one with work in progress. Raises unless it restarted.
+        """
+        ours, theirs = _release(__version__), _release(record.version)
+        if ours is not None and theirs is not None and ours < theirs:
+            raise _version_mismatch(
+                record.version,
+                "This client is older; update or restart it to use the service.",
+            )
+        if not allowed or ours is None or theirs is None:
+            raise _version_mismatch(record.version, _RESTART_YOURSELF)
+        if status["activeTurns"] or status["queuedTurns"] or status["terminals"]:
+            raise _version_mismatch(
+                record.version,
+                "The service has active work, so it was not restarted; reconnect "
+                "when that work finishes, or run `deepcode service restart` to "
+                "wait for it.",
+            )
+        from cli.service_cli import restart_service
+
+        logger.info(
+            "Restarting the idle DeepCode %s service from this installation (%s)",
+            record.version,
+            __version__,
+        )
+        try:
+            await asyncio.to_thread(
+                restart_service, self.files, port=None, timeout=10, cancel_running=False
+            )
+        except (ServiceUnavailable, ServiceOperationError) as exc:
+            raise _version_mismatch(
+                record.version, f"Restarting it from this installation failed: {exc}"
+            ) from exc
+
     async def request(
         self, method: str, params: dict, *, timeout: float | None = None
     ) -> Any:
@@ -111,12 +207,9 @@ class NativeRpcClient:
         future = asyncio.get_running_loop().create_future()
         self._pending[request_id] = future
         sent = False
+        budget = timeout if timeout is not None else request_timeout(method)
         try:
-            async with asyncio.timeout(
-                timeout
-                if timeout is not None
-                else (120 if method == "provider/test" else 25)
-            ):
+            async with asyncio.timeout(budget):
                 # Once writing starts, failure cannot prove non-admission.
                 sent = True
                 await socket.send_str(encoded.decode())
@@ -126,13 +219,32 @@ class NativeRpcClient:
             read_only = (
                 method in policy.get("readMethods", []) or method == "initialize"
             )
+            known = read_only or not sent
+            # A timeout is a slow service, not a lost connection: the socket
+            # is still good and the answer may still come. Say so, and mark
+            # it so callers neither reconnect nor send it again.
+            timed_out = isinstance(exc, TimeoutError)
+            if not timed_out:
+                message = (
+                    "Service response was lost. Reconnect and inspect the "
+                    "current state before retrying."
+                )
+            elif known:
+                message = (
+                    f"The DeepCode service did not answer within {budget:g}s; "
+                    "it may be busy. Try again in a moment."
+                )
+            else:
+                message = (
+                    f"The DeepCode service did not confirm this request within "
+                    f"{budget:g}s; it may still complete. Check the current "
+                    "state before retrying."
+                )
             raise RpcError(
                 -32000,
-                "Service response was lost. Reconnect and inspect the current state before retrying.",
-                stable_code="CONNECTION_LOST"
-                if read_only or not sent
-                else "RESULT_UNKNOWN",
-                data={"retryable": read_only},
+                message,
+                stable_code="CONNECTION_LOST" if known else "RESULT_UNKNOWN",
+                data={"retryable": read_only, "timedOut": timed_out},
             ) from exc
         finally:
             self._pending.pop(request_id, None)
@@ -174,6 +286,7 @@ class NativeRpcClient:
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(ConnectionError("Service connection closed"))
+            self._on_close()
 
     async def close(self) -> None:
         self.closed.set()

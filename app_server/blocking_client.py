@@ -7,9 +7,10 @@ import concurrent.futures
 import json
 import threading
 import time
+from collections.abc import Callable
 
 from app_server.errors import RpcError
-from app_server.native_client import NativeRpcClient
+from app_server.native_client import NativeRpcClient, request_timeout
 from app_server.service_client import ServiceOperationError, ServiceUnavailable
 from app_server.service_state import ServiceFiles
 from core.application.errors import (
@@ -26,16 +27,27 @@ class RemoteApplicationError(ApplicationError):
         super().__init__(str(error), details=error.data.get("details"))
         self.code = error.stable_code
         self.retryable = error.data.get("retryable", False)
+        self.timed_out = bool(error.data.get("timedOut", False))
 
 
 class BlockingServiceClient:
     """One owned I/O thread; close releases transport, never service work."""
 
     def __init__(
-        self, files: ServiceFiles, *, surface: str = "cli", start: bool = True
+        self,
+        files: ServiceFiles,
+        *,
+        surface: str = "cli",
+        start: bool = True,
+        notify: Callable[[dict], None] | None = None,
+        on_close: Callable[[], None] | None = None,
     ):
+        """``notify`` gets every pushed notification of every connection, and
+        ``on_close`` each connection's end, both on this client's I/O thread."""
         self.files = files
         self.surface = surface
+        self._notify = notify
+        self._on_close = on_close
         self._connection_lock = threading.RLock()
         self.generation = 0
         self.loop = asyncio.new_event_loop()
@@ -43,7 +55,7 @@ class BlockingServiceClient:
             target=self.loop.run_forever, name="deepcode-cli-rpc", daemon=True
         )
         self.thread.start()
-        self.client = NativeRpcClient(files)
+        self.client = self._new_client()
         self._closed = False
         try:
             self.info = self.run(
@@ -62,6 +74,9 @@ class BlockingServiceClient:
         except BaseException:
             self.close()
             raise
+
+    def _new_client(self) -> NativeRpcClient:
+        return NativeRpcClient(self.files, notify=self._notify, on_close=self._on_close)
 
     def run(self, coroutine, *, timeout: float = 40):
         if self._closed:
@@ -95,7 +110,9 @@ class BlockingServiceClient:
                     raise error_type(str(exc), details=details) from exc
             raise RemoteApplicationError(exc) from exc
 
-    def reconnect(self, previous=None):
+    def reconnect(self, previous=None, *, start: bool = False):
+        """Replace the transport; ``start`` also launches a stopped service."""
+
         with self._connection_lock:
             if self._closed:
                 raise RuntimeError("Service client is closed")
@@ -103,7 +120,7 @@ class BlockingServiceClient:
                 return
             old = self.client
             self.run(old.close())
-            candidate = NativeRpcClient(self.files)
+            candidate = self._new_client()
             info = self.run(
                 candidate.connect(
                     {
@@ -113,7 +130,8 @@ class BlockingServiceClient:
                             "version": "1",
                             "surface": self.surface,
                         },
-                    }
+                    },
+                    start=start,
                 )
             )
             self.client = candidate
@@ -142,11 +160,17 @@ class BlockingServiceClient:
                     )
                 return self.run(
                     self.client.request(method, original),
-                    timeout=125 if method == "provider/test" else 40,
+                    # Outlive the request's own budget so its error, not
+                    # this wrapper's, reaches the caller.
+                    timeout=request_timeout(method) + 15,
                 )
             except RemoteApplicationError as exc:
+                # A timeout is not retried: the connection is fine and the
+                # service is slow, so reconnecting and asking again only
+                # tripled the wait (and dropped the event stream twice).
                 if (
                     not safe
+                    or exc.timed_out
                     or exc.code
                     not in {
                         "CONNECTION_LOST",

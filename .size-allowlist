@@ -23,3 +23,4 @@ core/providers/openai_compat.py  # 1254
 tools/pdf_downloader.py  # 1203
 core/config.py  # 1275 [2026-10-07: HKUDS v2.3.0 merge 上游侧增长（pre-merge 1068 行），先记录后拆]
 core/events/session.py  # 1248 [2026-10-07: HKUDS v2.3.0 merge 新增的上游文件，先记录后拆]
+cli/tui/app.py  # 1346 [HKUDS v2.3.1 merge 带入的上游 TUI 文件，先记录后拆]

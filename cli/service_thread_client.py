@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
+from collections import deque
 from pathlib import Path
 
 from app_server.blocking_client import BlockingServiceClient
+from app_server.protocol.notifications import ITEM_DELTA, SERVER_WARNING
 from app_server.service_state import ServiceFiles
 from cli.rpc_models import from_view
 from cli.service_catalogs import (
@@ -31,6 +35,20 @@ from core.domain.thread import Thread
 from core.events import ErrorEvent, Event
 from core.persistence.database import default_database_path
 from core.sessions import SessionStore
+
+logger = logging.getLogger(__name__)
+
+# How long the event pump keeps retrying an unreachable service before it
+# stops and points the user at /reconnect (which can start it again).
+_RECONNECT_WINDOW_S = 120.0
+# The pump renders the events and streamed text the service pushes. It
+# replays the Session's event log when it may have missed some, and also this
+# often in case a push went missing without a warning.
+_SAFETY_REPLAY_S = 10.0
+# Pushes waiting to be rendered; past this, the oldest are dropped for a replay.
+_PUSH_BACKLOG = 4096
+# Pushed instead of an event: replay before rendering more.
+_REPLAY = object()
 
 
 class ServiceThreadClient:
@@ -61,8 +79,15 @@ class ServiceThreadClient:
         self._domain_sink = None
         self._selection_generation = 0
         self._sequence = 0
+        # Pushes from the RPC thread, taken by the pump or by drain_events.
+        self._inbox = deque()
+        self._push_loop = None
+        self._pushed = None  # set on the pump's loop when the inbox fills
         self.rpc = BlockingServiceClient(
-            ServiceFiles(database or default_database_path()), surface=surface
+            ServiceFiles(database or default_database_path()),
+            surface=surface,
+            notify=self._on_push,
+            on_close=lambda: self._hand_to_pump(_REPLAY),
         )
         try:
             self.llm = ServiceLLM(self.rpc)
@@ -190,10 +215,7 @@ class ServiceThreadClient:
         sequence = self.rpc.call("event/replay", {"threadId": thread.id, "limit": 1})[
             "headSequence"
         ]
-        renderer = ServiceEventRenderer()
-        active = self.turns.executing_for_thread(thread.id)
-        if active:
-            renderer.seed(self.turns.read(active.id).items)
+        renderer = self._fresh_renderer(thread.id)
         self.thread, self.project = thread, project
         self.execution_profile, self._security = execution, security
         self._sequence, self._renderer = sequence, renderer
@@ -315,15 +337,20 @@ class ServiceThreadClient:
 
     def new_thread(self, *, title=""):
         self._require_idle()
+        # Carry over only what this Session chose explicitly. A Session that
+        # follows the defaults starts its successor on the defaults too, as a
+        # Desktop "new task" does; passing the resolved profile pinned
+        # whatever the default model happened to be at that moment.
+        current = self.thread
         value = self.rpc.call(
             "thread/start",
             {
                 "projectId": self.project.id,
                 "title": title.strip() or "New task",
-                "connectionId": self.execution_profile.connection_id,
-                "model": self.execution_profile.model_id,
-                "reasoningEffort": self.thread.reasoning_effort,
-                "contextWindow": self.thread.context_window,
+                "connectionId": current.connection_id,
+                "model": current.model,
+                "reasoningEffort": current.reasoning_effort,
+                "contextWindow": current.context_window,
             },
         )
         self._replace_thread(from_view(Thread, value["thread"]))
@@ -444,20 +471,56 @@ class ServiceThreadClient:
         pass
 
     def _consume_page(self, page):
+        resynced = False
         for value in page["events"]:
             event = from_view(DomainEvent, value)
             if event.sequence <= self._sequence:
                 continue
             if event.sequence != self._sequence + 1:
-                raise RuntimeError("Thread event replay is not contiguous")
-            if self._domain_sink:
-                self._domain_sink(event)
-            for rendered in self._renderer.convert(event):
-                if self._event_sink:
-                    self._event_sink(rendered)
+                self._resync(
+                    f"events {self._sequence + 1}-{event.sequence - 1} were missing",
+                    announce=not resynced,
+                )
+                resynced = True
+            try:
+                if self._domain_sink:
+                    self._domain_sink(event)
+                self._emit(self._renderer.convert(event))
+            except Exception as exc:  # noqa: BLE001 - one bad event must not stop the TUI
+                logger.exception("could not render service event %s", event.type)
+                self._resync(
+                    f"a {event.type} event could not be shown ({type(exc).__name__})",
+                    announce=not resynced,
+                )
+                resynced = True
             self._sequence = event.sequence
 
+    def _fresh_renderer(self, thread_id):
+        """A renderer that follows whatever Turn is running right now."""
+
+        renderer = ServiceEventRenderer()
+        try:
+            active = self.turns.executing_for_thread(thread_id)
+            if active:
+                renderer.seed(self.turns.read(active.id).items, turn_id=active.id)
+        except (RuntimeError, OSError):
+            logger.exception("could not read the running Turn while resyncing")
+        return renderer
+
+    def _resync(self, reason, *, announce=True):
+        self._renderer = self._fresh_renderer(self.thread.id)
+        if announce:
+            self._notify_connection(
+                f"The display was resynchronized with the service: {reason}."
+            )
+
+    def _notify_connection(self, message):
+        if self._event_sink:
+            self._event_sink(Event("connection", ErrorEvent(message)))
+
     def drain_events(self):
+        """Render what happened since the last call (for callers without the pump)."""
+
         through = None
         while True:
             params = {"threadId": self.thread.id, "after": self._sequence, "limit": 100}
@@ -467,7 +530,12 @@ class ServiceThreadClient:
             through = page["headSequence"]
             self._consume_page(page)
             if not page["hasMore"]:
-                return
+                break
+        pushed, _ = self._take_pushes()
+        for turn_id in self._render_pushed(pushed):
+            items = self._streamed_items(turn_id)
+            if items is not None:
+                self._emit(self._renderer.convert_streamed(items))
 
     async def drain_events_async(self):
         through = None
@@ -486,63 +554,168 @@ class ServiceThreadClient:
             if not page["hasMore"]:
                 return
 
+    def _on_push(self, message):
+        """Runs on the RPC thread for each notification the service pushes."""
+        params = message.get("params") or {}
+        method = message.get("method")
+        if method == SERVER_WARNING:
+            if params.get("replayRequired"):
+                self._hand_to_pump(_REPLAY)
+        elif method == ITEM_DELTA or "eventId" in params:
+            self._hand_to_pump(params)
+
+    def _hand_to_pump(self, value):
+        if len(self._inbox) >= _PUSH_BACKLOG:
+            self._inbox.clear()
+            value = _REPLAY  # The log recovers the events; streamed text is read.
+        self._inbox.append(value)
+        loop, pushed = self._push_loop, self._pushed
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(pushed.set)
+            except RuntimeError:
+                pass  # The TUI loop has already closed.
+
+    def _take_pushes(self):
+        """This Session's pushes in arrival order, and whether to replay first."""
+
+        values = []
+        while self._inbox:
+            values.append(self._inbox.popleft())
+        replay = any(value is _REPLAY for value in values)
+        pushed = [
+            value
+            for value in values
+            if value is not _REPLAY and value["threadId"] == self.thread.id
+        ]
+        expected = self._sequence + 1
+        for value in pushed:
+            if "sequence" in value:
+                if value["sequence"] > expected:
+                    replay = True  # A push is missing between these.
+                expected = max(expected, value["sequence"] + 1)
+        return pushed, replay
+
+    async def _next_pushes(self):
+        self._pushed.clear()
+        if not self._inbox:
+            try:
+                await asyncio.wait_for(self._pushed.wait(), _SAFETY_REPLAY_S)
+            except TimeoutError:
+                return [], True
+        return self._take_pushes()
+
+    def _render_pushed(self, pushed):
+        """Render pushes in order; returns the Turns whose stream missed a delta."""
+
+        gaps = set()
+        for value in pushed:
+            if "eventId" in value:
+                # Events a replay already rendered are skipped by sequence.
+                self._consume_page({"events": [value]})
+                continue
+            rendered = self._renderer.convert_live(value)
+            if rendered is None:
+                gaps.add(value["turnId"])
+            else:
+                self._emit(rendered)
+        return gaps
+
+    def _streamed_items(self, turn_id):
+        """The Turn's items with the text streamed so far, or None."""
+
+        try:
+            return self.turns.read(turn_id).items
+        except (RuntimeError, OSError) as exc:
+            # Its completion still brings the whole text.
+            logger.warning("could not read streamed text of turn %s: %s", turn_id, exc)
+            return None
+
+    def _emit(self, rendered):
+        for event in rendered:
+            if self._event_sink:
+                self._event_sink(event)
+
     async def start_domain_events(self, sink):
         if self._domain_task is not None and not self._domain_task.done():
             return
         self._domain_sink = sink
+        self._pushed = asyncio.Event()
+        self._push_loop = asyncio.get_running_loop()
 
         async def pump():
-            through = None
+            replay = True  # Catch up on what happened before the pump ran.
+            failing_since = None
             failures = 0
             while True:
-                thread_id, generation = self.thread.id, self._selection_generation
-                params = {"threadId": thread_id, "after": self._sequence, "limit": 100}
-                if through is not None and through > self._sequence:
-                    params["through"] = through
-                try:
-                    page = await asyncio.to_thread(
-                        self.rpc.call, "event/replay", params
-                    )
-                    failures = 0
-                except (RuntimeError, OSError) as exc:
-                    failures += 1
-                    if failures == 1 and self._event_sink:
-                        self._event_sink(
-                            Event(
-                                "connection",
-                                ErrorEvent(
-                                    f"Service disconnected: {exc}. Admitted tasks may still be running."
-                                ),
-                            )
-                        )
-                    if failures >= 6:
-                        if self._event_sink:
-                            self._event_sink(
-                                Event(
-                                    "connection",
-                                    ErrorEvent(
-                                        "Use /reconnect after the service is available."
-                                    ),
-                                )
-                            )
-                        return
-                    await asyncio.sleep(min(4, 0.25 * 2**failures))
-                    continue
+                generation = self._selection_generation
+                pushed = []
+                if not replay:
+                    pushed, replay = await self._next_pushes()
+                if replay:
+                    try:
+                        await self.drain_events_async()
+                    except (RuntimeError, OSError) as exc:
+                        failing_since = failing_since or time.monotonic()
+                        if not self._replay_failed(exc, failures, failing_since):
+                            return
+                        failures += 1
+                        await asyncio.sleep(min(5, 0.25 * 2**failures))
+                        continue
+                    replay, failing_since, failures = False, None, 0
                 if generation != self._selection_generation:
-                    through = None
                     continue
-                self._consume_page(page)
-                through = page["headSequence"] if page["hasMore"] else None
-                await asyncio.sleep(0.05)
+                for turn_id in self._render_pushed(pushed):
+                    items = await asyncio.to_thread(self._streamed_items, turn_id)
+                    if items is not None and generation == self._selection_generation:
+                        self._emit(self._renderer.convert_streamed(items))
 
         self._domain_task = asyncio.create_task(pump())
 
+    def _replay_failed(self, exc, failures, failing_since):
+        """Tell the user what a failed replay means; False stops the pump."""
+        code = getattr(exc, "code", None)
+        if code == "THREAD_NOT_FOUND":
+            self._notify_connection(
+                "This Session no longer exists in the service; it may have been "
+                "deleted elsewhere. Use /new or /resume."
+            )
+            return False
+        # An internal error is an answer: the service is reachable, perhaps
+        # briefly unable to read its database. Saying so mid-answer would split
+        # the text, so it is only logged unless it persists.
+        answered = code == "INTERNAL_ERROR"
+        if time.monotonic() - failing_since >= _RECONNECT_WINDOW_S:
+            self._notify_connection(
+                f"The DeepCode service keeps failing to send this Session's "
+                f"updates ({exc}). Use /reconnect to try again, or see "
+                "`deepcode service logs`."
+                if answered
+                else "Still cannot reach the DeepCode service. Use /reconnect to "
+                "start it again, or check `deepcode service status`."
+            )
+            return False
+        if failures == 0:
+            if answered:
+                logger.warning("Could not replay Session events: %s", exc)
+            else:
+                self._notify_connection(
+                    f"Lost connection to the DeepCode service ({exc}). Retrying "
+                    "for up to 2 minutes; tasks it already accepted keep running."
+                )
+        return True
+
     async def reconnect(self):
+        """Reconnect, starting the service again if it is no longer running."""
+
         await self.stop_domain_events()
-        await asyncio.to_thread(self.rpc.reconnect)
+        await asyncio.to_thread(self.rpc.reconnect, start=True)
+        # The renderer stays: it knows how much streamed text is on screen,
+        # and the replay brings whatever happened while disconnected.
         await self.start_domain_events(self._domain_sink)
 
     async def stop_domain_events(self):
+        self._push_loop = None
         if self._domain_task is not None:
             self._domain_task.cancel()
             await asyncio.gather(self._domain_task, return_exceptions=True)

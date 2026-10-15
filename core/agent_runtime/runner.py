@@ -30,6 +30,7 @@ from core.agent_runtime.compaction import (
     DEFAULT_COMPACTION_STRATEGY,
     SUMMARIZATION_PROMPT as _SUMMARIZATION_PROMPT,
     CompactionStrategy,
+    message_chars,
 )
 from core.agent_runtime.compaction_policy import (
     REPEAT_LOOP_KIND,
@@ -68,6 +69,7 @@ from core.agent_runtime.runtime import (
     EMPTY_FINAL_RESPONSE_MESSAGE,
     build_finalization_retry_message,
     build_length_recovery_message,
+    encode_structured_tool_result,
     ensure_nonempty_tool_result,
     is_blank_text,
     repeated_external_lookup_error,
@@ -1806,7 +1808,9 @@ class AgentRunner:
         tool_name: str,
         result: Any,
     ) -> Any:
-        result = ensure_nonempty_tool_result(tool_name, result)
+        result = ensure_nonempty_tool_result(
+            tool_name, encode_structured_tool_result(result)
+        )
         try:
             content = maybe_persist_tool_result(
                 spec.workspace,
@@ -2189,7 +2193,9 @@ class AgentRunner:
 
     @staticmethod
     def _history_chars(messages: list[dict[str, Any]]) -> int:
-        return sum(len(str(m.get("content", ""))) for m in messages)
+        # Tool-call arguments count too: in a coding session they are most of
+        # the volume a summary replaces (a write_file call carries the file).
+        return sum(message_chars(m) for m in messages)
 
     async def compact_history(
         self,

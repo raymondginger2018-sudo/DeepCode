@@ -20,8 +20,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import concurrent.futures
+import logging
 import os
+import signal
 import sys
+import threading
+import time
+from collections.abc import Callable
 
 sys.path.insert(
     0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -59,9 +65,16 @@ from core.domain.project import TrustState
 from core.file_lock import FileLease
 from core.providers.reasoning import normalize_reasoning_effort
 
+logger = logging.getLogger(__name__)
+
 _MODEL_CATALOG_PREVIEW = 4  # models shown per connection in /model
 # Sentinel: switch_model keeps the session's effort unless told otherwise.
 _KEEP_EFFORT: object = object()
+# Completion runs on every keystroke; service-backed candidate lists (Session
+# ids, Skills, effort levels) are reused this long instead of refetched, and a
+# fetch is waited on only this long before the menu shows what it already has.
+_COMPLETION_CACHE_SECONDS = 5.0
+_COMPLETION_WAIT_SECONDS = 0.15
 _RESUME_TAIL_MESSAGES = 4  # messages replayed on /resume
 _RESUME_TAIL_LINES = 3  # lines shown per replayed message
 
@@ -84,7 +97,9 @@ class TuiApp:
     ) -> None:
         self.workspace = os.path.abspath(workspace)
         self.max_iterations = max_iterations
-        self.console = Console()
+        # emoji=False: rich would turn ":x:" in "root:x:0" into an emoji.
+        # Everything this console prints is content, never emoji shortcodes.
+        self.console = Console(emoji=False)
         self.renderer = EventRenderer(self.console, workspace=self.workspace)
         self.reader = InputReader(
             self.workspace,
@@ -96,6 +111,13 @@ class TuiApp:
         self._external_refresh_task: asyncio.Task | None = None
         self._external_refresh_dirty = False
         self._last_send_delivered = True
+        # Approval prompts shown in this terminal, and those it answered, so a
+        # resolution made elsewhere can be reported instead of misread.
+        self._prompted_approval_ids: set[str] = set()
+        self._answered_approval_ids: set[str] = set()
+        self._completion_cache: dict[str, tuple[float, object]] = {}
+        self._completion_loads: dict[str, concurrent.futures.Future] = {}
+        self._completion_cache_lock = threading.Lock()
         self._requested_model = model
         self._requested_connection = connection_id
         self._requested_reasoning_effort = (
@@ -143,11 +165,16 @@ class TuiApp:
         self._requested_model = profile.model_id
         self._requested_reasoning_effort = thread.reasoning_effort
         self._requested_context_window = thread.context_window
-        self.bridge = SessionBridge(
-            store=self.thread_client.store,
-            session_id=thread.id,
-            workspace=self.workspace,
-        )
+        bridge = getattr(self, "bridge", None)
+        # Every thread event (each Turn start and end) lands here. Building a
+        # bridge re-reads the whole Session file, so keep it while the Session
+        # is the same one.
+        if bridge is None or bridge.session_id != thread.id:
+            self.bridge = SessionBridge(
+                store=self.thread_client.store,
+                session_id=thread.id,
+                workspace=self.workspace,
+            )
         self._lease_session(self.bridge.session_id)
 
     def _lease_session(self, session_id: str) -> None:
@@ -419,7 +446,10 @@ class TuiApp:
                 "They can read, modify, and execute files anywhere your account can "
                 f"access. [{theme.META_STYLE}]Type yes to continue.[/]"
             )
-            answer = await self.reader.read()
+            try:
+                answer = await self.reader.read()
+            except InputInterrupted:
+                answer = None
             if answer is None or answer.strip().casefold() != "yes":
                 return "Full access was not enabled."
         self.thread_client.set_access_preset(preset)
@@ -432,6 +462,12 @@ class TuiApp:
     def set_transcript_mode(self, mode: str) -> str:
         selected = self.renderer.set_transcript_mode(mode)
         return f"transcript mode: {selected.value}"
+
+    def set_raw_output(self, enabled: bool) -> str:
+        self.renderer.raw_output = enabled
+        if enabled:
+            return "raw output on: answers print exactly as written; /raw off restores Markdown"
+        return "raw output off: answers render as Markdown"
 
     @property
     def requested_reasoning_effort(self) -> str:
@@ -538,8 +574,61 @@ class TuiApp:
         self.selected_skill_ids.remove(skill.id)
         return f"removed {skill.name} from the next turn"
 
+    def completion_candidates(self, key: str, load: Callable[[], object]):
+        """A service-backed completion source that never holds the prompt.
+
+        Results are reused for a few seconds, since completion runs on every
+        keystroke. A fetch is waited on only briefly: prompt_toolkit waits for
+        an in-flight completion before it submits the line, so a slow service
+        would otherwise delay Enter. A fetch still running keeps going in the
+        background and serves the next keystroke. Commands never read this.
+        """
+        with self._completion_cache_lock:
+            cached = self._completion_cache.get(key)
+            if (
+                cached is not None
+                and time.monotonic() - cached[0] < _COMPLETION_CACHE_SECONDS
+            ):
+                return cached[1]
+            pending = self._completion_loads.get(key)
+            if pending is None:
+                pending = concurrent.futures.Future()
+                self._completion_loads[key] = pending
+                threading.Thread(
+                    target=self._load_completion_candidates,
+                    args=(key, load, pending),
+                    name="deepcode-completion",
+                    daemon=True,
+                ).start()
+        try:
+            return pending.result(timeout=_COMPLETION_WAIT_SECONDS)
+        except concurrent.futures.TimeoutError:
+            return cached[1] if cached is not None else ()
+
+    def _load_completion_candidates(
+        self,
+        key: str,
+        load: Callable[[], object],
+        pending: concurrent.futures.Future,
+    ) -> None:
+        try:
+            value = load()
+        except BaseException as exc:  # noqa: BLE001 - delivered to the waiter
+            pending.set_exception(exc)
+        else:
+            with self._completion_cache_lock:
+                self._completion_cache[key] = (time.monotonic(), value)
+            pending.set_result(value)
+        finally:
+            with self._completion_cache_lock:
+                self._completion_loads.pop(key, None)
+
     def _completion_skills(self):
-        return self.thread_client.skills.list(self.thread_client.project.id).skills
+        project_id = self.thread_client.project.id
+        return self.completion_candidates(
+            f"skills:{project_id}",
+            lambda: tuple(self.thread_client.skills.list(project_id).skills),
+        )
 
     def _complete_command_argument(self, name: str, prefix: str) -> tuple[str, ...]:
         command = commands.REGISTRY.get(name)
@@ -717,6 +806,20 @@ class TuiApp:
         await asyncio.to_thread(self.thread_client.refresh_thread)
         self._sync_thread_state()
 
+    async def refresh_execution_state(self) -> str | None:
+        """Re-read this Session's model and access before showing them.
+
+        A change to this Session made elsewhere arrives as a thread event,
+        but a changed default (Settings, or the config file) emits nothing,
+        so a Session that follows the defaults kept showing the old model
+        and access. Returns a message when the service could not be read.
+        """
+        try:
+            await self._reload_current_session()
+        except (RuntimeError, OSError, ValueError) as exc:  # ApplicationError included
+            return f"Could not read the current settings: {_error_text(exc)}"
+        return None
+
     async def reconnect_service(self) -> str:
         if self.thread_client.runtime_mode != "service":
             return "This connection does not support reconnection."
@@ -783,7 +886,24 @@ class TuiApp:
         )
 
     def stop_turn(self) -> str:
-        result = self.thread_client.interrupt()
+        try:
+            result = self.thread_client.interrupt()
+        except (RuntimeError, OSError) as exc:  # ApplicationError included
+            return f"Could not stop the turn: {_error_text(exc)}"
+        return self._settle_interrupt(result)
+
+    async def stop_turn_async(self) -> str:
+        """Interrupt without blocking rendering while the service waits."""
+
+        if self.thread_client.runtime_mode != "service":
+            return self.stop_turn()
+        try:
+            result = await asyncio.to_thread(self.thread_client.interrupt)
+        except (RuntimeError, OSError) as exc:  # ApplicationError included
+            return f"Could not stop the turn: {_error_text(exc)}"
+        return self._settle_interrupt(result)
+
+    def _settle_interrupt(self, result) -> str:
         if result is None:
             self.renderer.settle_turn()
             return "no active Turn"
@@ -797,9 +917,6 @@ class TuiApp:
         return "Interrupted the turn." if accepted else "The turn had already stopped."
 
     def _respond_to_pending_approval(self, text: str) -> str | None:
-        approval = self.thread_client.pending_approval()
-        if approval is None:
-            return None
         decision = {
             "y": ApprovalStatus.APPROVED_ONCE,
             "yes": ApprovalStatus.APPROVED_ONCE,
@@ -810,13 +927,56 @@ class TuiApp:
         }.get(text.strip().casefold())
         if decision is None:
             return None
-        resolved = self.thread_client.respond_to_approval(approval.id, decision)
+        approval = self.thread_client.pending_approval()
+        if approval is None:
+            if self._prompted_approval_ids:
+                # The prompt this reply was meant for is gone (answered in
+                # another client, or timed out). Sending "y" to the model as
+                # a message would be wrong, so say what happened instead.
+                self._prompted_approval_ids.clear()
+                return (
+                    "No approval is waiting any more; it was answered elsewhere "
+                    "or timed out."
+                )
+            return None
+        self._answered_approval_ids.add(approval.id)
+        self._prompted_approval_ids.discard(approval.id)
+        try:
+            resolved = self.thread_client.respond_to_approval(approval.id, decision)
+        except ApplicationError as exc:
+            return f"Could not answer the approval: {exc.user_message}"
         outcome = {
             ApprovalStatus.APPROVED_ONCE: "approved once",
             ApprovalStatus.APPROVED_SESSION: "approved for this Session",
             ApprovalStatus.DENIED: "denied",
         }.get(resolved.status, resolved.status.value.replace("_", " "))
         return f"Approval {outcome}."
+
+    def _on_approval_resolved(self, approval) -> None:
+        if not isinstance(approval, dict) or not isinstance(approval.get("id"), str):
+            return
+        approval_id = approval["id"]
+        if approval_id in self._answered_approval_ids:
+            self._answered_approval_ids.discard(approval_id)
+            return
+        if approval_id not in self._prompted_approval_ids:
+            return
+        self._prompted_approval_ids.discard(approval_id)
+        status = str(approval.get("status") or "resolved").replace("_", " ")
+        self.console.print(
+            f"[{theme.META_STYLE}]Approval {escape(status)} elsewhere.[/]",
+            soft_wrap=True,
+            highlight=False,
+        )
+
+    def _print_status(self, status: str) -> None:
+        # escape(): statuses carry user data (paths, titles) that must never be
+        # parsed as rich markup. soft_wrap: long paths must not hard-wrap.
+        self.console.print(
+            f"[{theme.META_STYLE}]{escape(status)}[/]",
+            soft_wrap=True,
+            highlight=False,
+        )
 
     def _on_domain_event(self, event: DomainEvent) -> None:
         if self.thread_client.runtime_mode == "service" and event.type.startswith(
@@ -844,11 +1004,16 @@ class TuiApp:
                             )
 
                     self._external_refresh_task = asyncio.create_task(refresh())
+        if event.type == "approval.resolved":
+            self._on_approval_resolved(event.payload.get("approval"))
+            return
         if event.type != "approval.requested":
             return
         approval = event.payload.get("approval")
         if not isinstance(approval, dict):
             return
+        if isinstance(approval.get("id"), str):
+            self._prompted_approval_ids.add(approval["id"])
         request = approval.get("request")
         request = request if isinstance(request, dict) else {}
         tool = str(request.get("toolName") or "tool")
@@ -907,6 +1072,80 @@ class TuiApp:
         )
         self.console.print()
 
+    async def _run_line(self, text: str) -> None:
+        """Run one line as a task that Ctrl-C cancels without ending the TUI.
+
+        At the prompt, Ctrl-C is a key binding; while a command runs it is a
+        SIGINT, which asyncio's runner turns into KeyboardInterrupt for the
+        whole program. Route it to the running line instead.
+        """
+
+        task = asyncio.create_task(self._handle_line(text))
+        restore = self._route_sigint_to(task)
+        try:
+            await task
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not task.cancelled() or (current is not None and current.cancelling()):
+                raise
+            self._print_status(
+                "Stopped. Work the service already accepted may still finish."
+            )
+        finally:
+            restore()
+
+    def _route_sigint_to(self, task: asyncio.Task) -> Callable[[], None]:
+        if not self.reader.interactive:
+            return lambda: None
+        loop = asyncio.get_running_loop()
+        previous = signal.getsignal(signal.SIGINT)
+        try:
+            loop.add_signal_handler(signal.SIGINT, task.cancel)
+        except (NotImplementedError, RuntimeError, ValueError):
+            # Windows event loops have no signal handlers; keep the default.
+            return lambda: None
+
+        def restore() -> None:
+            try:
+                loop.remove_signal_handler(signal.SIGINT)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+            if previous is not None:
+                try:
+                    signal.signal(signal.SIGINT, previous)
+                except (TypeError, ValueError):
+                    pass
+
+        return restore
+
+    async def _handle_line(self, text: str) -> None:
+        if text.startswith("/"):
+            status = await commands.dispatch(self, text)
+            if status:
+                self._print_status(status)
+            return
+        approval_status = self._respond_to_pending_approval(text)
+        if approval_status is not None:
+            self._print_status(approval_status)
+            return
+        expanded = expand_file_refs(text, self.workspace)
+        if self.thread_client.runtime_mode == "service":
+            # Admission is a few service round trips that can queue behind
+            # the database while another Turn streams; off the loop, typing
+            # and the status line keep moving meanwhile.
+            status = await asyncio.to_thread(self.send_turn, expanded)
+        else:
+            status = self.send_turn(expanded)
+        if status:
+            self._print_status(status)
+        if not self.reader.interactive and self._last_send_delivered:
+            # "Idle" is a property of the shared Thread, which another
+            # process's turn keeps busy. A refused submission started
+            # nothing here, so there is nothing of ours to wait for —
+            # waiting would make a piped run stand guard over the
+            # other process's work.
+            await self.thread_client.wait_until_idle()
+
     async def repl(self) -> int:
         loop = asyncio.get_running_loop()
         self.thread_client.set_event_loop(loop)
@@ -919,51 +1158,25 @@ class TuiApp:
                 try:
                     line = await self.reader.read()
                 except InputInterrupted:
-                    status = self.stop_turn()
-                    self.console.print(
-                        f"[{theme.META_STYLE}]{escape(status)}[/]",
-                        soft_wrap=True,
-                        highlight=False,
-                    )
+                    self._print_status(await self.stop_turn_async())
                     continue
                 if line is None:
                     break
                 text = line.strip()
                 if not text:
                     continue
-                if text.startswith("/"):
-                    status = await commands.dispatch(self, text)
-                    if status:
-                        # escape(): statuses carry user data (paths, titles) that
-                        # must never be parsed as rich markup. soft_wrap: long
-                        # paths must not be hard-wrapped mid-line.
-                        self.console.print(
-                            f"[{theme.META_STYLE}]{escape(status)}[/]",
-                            soft_wrap=True,
-                            highlight=False,
-                        )
-                    continue
-                approval_status = self._respond_to_pending_approval(text)
-                if approval_status is not None:
-                    self.console.print(
-                        f"[{theme.META_STYLE}]{escape(approval_status)}[/]"
-                    )
-                    continue
-                expanded = expand_file_refs(text, self.workspace)
-                status = self.send_turn(expanded)
-                if status:
-                    self.console.print(
-                        f"[{theme.META_STYLE}]{escape(status)}[/]",
-                        soft_wrap=True,
-                        highlight=False,
-                    )
-                if not self.reader.interactive and self._last_send_delivered:
-                    # "Idle" is a property of the shared Thread, which another
-                    # process's turn keeps busy. A refused submission started
-                    # nothing here, so there is nothing of ours to wait for —
-                    # waiting would make a piped run stand guard over the
-                    # other process's work.
-                    await self.thread_client.wait_until_idle()
+                try:
+                    await self._run_line(text)
+                except InputInterrupted:
+                    # Esc/Ctrl-C at a nested prompt (e.g. a confirmation)
+                    # cancels that command, never the session.
+                    self._print_status("Cancelled.")
+                except (RuntimeError, OSError) as exc:  # ApplicationError included
+                    # A service that is down, draining or that refuses one
+                    # request must cost this line, not the whole session.
+                    if not isinstance(exc, ApplicationError):
+                        logger.exception("TUI request failed")
+                    self._print_status(f"Request failed: {_error_text(exc)}")
             if self.reader.interactive:
                 self.console.print(f"[{theme.META_STYLE}]bye[/]")
             return 0
@@ -1000,6 +1213,10 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
         )
     args = parser.parse_args(argv)
     _bootstrap_quiet_logging()
+    if sys.stdin.isatty():
+        # Before connecting: opening the service client logs every HTTP
+        # request at INFO, and those lines used to land above the banner.
+        _silence_console_logging()
 
     if not shared_service and not _prepare_workspace_trust(
         args.workspace, grant=args.trust
@@ -1024,9 +1241,16 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
     except ApplicationError as exc:
         print(exc.user_message, file=sys.stderr)
         return 1
-    if app.reader.interactive:
-        _silence_console_logging()
+    except (RuntimeError, OSError) as exc:
+        print(f"DeepCode could not start: {exc}", file=sys.stderr)
+        return 1
     return asyncio.run(app.repl())
+
+
+def _error_text(exc: BaseException) -> str:
+    if isinstance(exc, ApplicationError):
+        return exc.user_message
+    return str(exc) or type(exc).__name__
 
 
 def _bootstrap_quiet_logging() -> None:
