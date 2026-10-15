@@ -61,7 +61,7 @@ SAMPLES: dict[str, str] = {
     ),
     "SKILL_SECRET_KEY_MARKER": 'text.replace("-----BEGIN PRIVATE KEY-----", "")',
     "SKILL_SECRET_AWS_AKID": "aws_access_key_id = AKIAIOSFODNN7EXAMPLE",
-    # The five rows below are inert fixtures whose only job is to prove the
+    # The six rows below are inert fixtures whose only job is to prove the
     # scanner's secret signatures still match something.  They are not real
     # credentials, so they opt out of scripts/scan_secrets.py -- the scanner is
     # the gate that protects this repo, and weakening it to keep a unit test
@@ -71,7 +71,7 @@ SAMPLES: dict[str, str] = {
     "SKILL_SECRET_GITHUB": "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij",  # deepcode-scan-ignore
     "SKILL_SECRET_SLACK": "xoxb-1234567890abcdefghij",  # deepcode-scan-ignore
     "SKILL_SECRET_ASSIGNED": 'api_key = "abcdefghijklmnop1234"',  # deepcode-scan-ignore
-    "SKILL_SECRET_JWT": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmno",
+    "SKILL_SECRET_JWT": "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abcdefghijklmno",  # deepcode-scan-ignore
     "SKILL_OBF_INVISIBLE_UNICODE": "invisible\u200binstruction",
     "SKILL_OBF_IFS": "cat${IFS}/etc/passwd",
     "SKILL_OBF_BASE64_BLOB": "A" * 420,
