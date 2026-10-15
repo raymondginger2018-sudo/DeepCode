@@ -24,6 +24,7 @@ class ServiceTurns:
         connection_id=None,
         model=None,
         reasoning_effort=None,
+        permission_mode=None,
     ):
         return from_view(
             TurnSnapshot,
@@ -43,6 +44,15 @@ class ServiceTurns:
                     **(
                         {"reasoningEffort": reasoning_effort}
                         if reasoning_effort is not None
+                        else {}
+                    ),
+                    **(
+                        {
+                            "permissionMode": getattr(
+                                permission_mode, "value", permission_mode
+                            )
+                        }
+                        if permission_mode is not None
                         else {}
                     ),
                 },

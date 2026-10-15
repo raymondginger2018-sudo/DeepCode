@@ -154,6 +154,9 @@ def test_turn_contract_exposes_nullable_execution_permission_snapshot() -> None:
         "default",
         "plan",
         "full_auto",
+        "accept_edits",
+        "auto",
+        "bypass",
     ]
     assert definitions["Turn"]["properties"]["executionPermissionMode"] == {
         "oneOf": [
@@ -163,12 +166,19 @@ def test_turn_contract_exposes_nullable_execution_permission_snapshot() -> None:
     }
     assert "executionPermissionMode" not in definitions["Turn"]["required"]
 
+    start_params = definitions["TurnStartParams"]
+    assert start_params["properties"]["permissionMode"] == {
+        "$ref": "#/$defs/ExecutionPermissionMode"
+    }
+    assert "permissionMode" not in start_params["required"]
+
     generated = GENERATED_TYPES.read_text(encoding="utf-8")
     assert (
-        'export type ExecutionPermissionMode = "default" | "plan" | "full_auto";'
-        in generated
+        'export type ExecutionPermissionMode = "default" | "plan" | "full_auto"'
+        ' | "accept_edits" | "auto" | "bypass";' in generated
     )
     assert "executionPermissionMode?: ExecutionPermissionMode | null;" in generated
+    assert "permissionMode?: ExecutionPermissionMode;" in generated
 
 
 def test_protocol_exposes_session_access_and_immutable_security_profile() -> None:

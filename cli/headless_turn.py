@@ -142,6 +142,7 @@ def run_headless_turn(
             connection_id=options.connection_id,
             model=options.model,
             reasoning_effort=options.reasoning_effort,
+            execution_permission_mode=options.permission_mode,
             client_surface=ClientSurface.HEADLESS,
         )
         handled_approvals: set[str] = set()

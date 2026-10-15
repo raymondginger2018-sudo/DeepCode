@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 
+from core.domain.execution_permission import ExecutionPermissionMode
 from core.domain.execution_profile import (
     MAX_CONTEXT_WINDOW_TOKENS,
     MIN_CONTEXT_WINDOW_TOKENS,
@@ -80,6 +81,27 @@ def add_workspace_trust_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_permission_mode_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--permission-mode",
+        choices=[mode.value for mode in ExecutionPermissionMode],
+        default=None,
+        help=(
+            "Permission ladder for this command: default (ask on mutation), "
+            "plan (read-only deny), full_auto (no implicit gate), "
+            "accept_edits (file edits auto-allowed), auto (mutations allowed, "
+            "destructive shell still asks), bypass (no asks; deny rules and "
+            "the sensitive-path denylist still apply)."
+        ),
+    )
+
+
+def parse_permission_mode(value: str | None) -> ExecutionPermissionMode | None:
+    if value is None:
+        return None
+    return ExecutionPermissionMode(value)
+
+
 def parse_access_preset(value: str | None) -> ExecutionAccessPreset | None:
     if value is None:
         return None
@@ -88,8 +110,10 @@ def parse_access_preset(value: str | None) -> ExecutionAccessPreset | None:
 
 __all__ = [
     "add_access_preset_argument",
+    "add_permission_mode_argument",
     "add_reasoning_effort_argument",
     "add_workspace_trust_argument",
     "parse_access_preset",
     "parse_context_window",
+    "parse_permission_mode",
 ]

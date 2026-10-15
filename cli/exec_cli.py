@@ -10,9 +10,11 @@ import sys
 from cli.config_errors import format_config_error
 from cli.execution_options import (
     add_access_preset_argument,
+    add_permission_mode_argument,
     add_reasoning_effort_argument,
     add_workspace_trust_argument,
     parse_access_preset,
+    parse_permission_mode,
 )
 from cli.thread_client import HeadlessTurnOptions
 from core.domain.turn import TurnStatus
@@ -149,6 +151,7 @@ def _run(args: argparse.Namespace, *, shared_service: bool = True) -> int:
                 trust_workspace=args.trust,
                 access_preset=parse_access_preset(args.access),
                 agent_preset=args.preset,
+                permission_mode=parse_permission_mode(args.permission_mode),
             ),
             on_event=on_event,
             decide_approval=_approval_decider,
@@ -240,6 +243,7 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
     )
     add_reasoning_effort_argument(parser)
     add_access_preset_argument(parser)
+    add_permission_mode_argument(parser)
     add_workspace_trust_argument(parser)
     parser.add_argument(
         "--preset",

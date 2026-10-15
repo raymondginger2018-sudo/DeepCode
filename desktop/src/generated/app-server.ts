@@ -47,8 +47,8 @@ export type ThreadMode = "code" | "paper" | "brief" | "review" | "goal";
  * User-facing tool access preset shared by Desktop and CLI.
  */
 export type ExecutionAccessPreset = "ask" | "read_only" | "full_access";
+export type ExecutionPermissionMode = "default" | "plan" | "full_auto" | "accept_edits" | "auto" | "bypass";
 export type ApprovalDecision = "approved_once" | "approved_session" | "denied";
-export type ExecutionPermissionMode = "default" | "plan" | "full_auto";
 export type AutomationStatus = "enabled" | "paused" | "retired";
 export type AutomationTrigger = "manual" | "scheduled";
 export type AutomationRunStatus =
@@ -523,6 +523,7 @@ export interface TurnStartParams {
   connectionId?: string;
   model?: string;
   reasoningEffort?: string;
+  permissionMode?: ExecutionPermissionMode;
 }
 export interface TurnSteerParams {
   threadId: string;

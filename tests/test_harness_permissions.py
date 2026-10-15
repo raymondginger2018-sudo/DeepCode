@@ -218,3 +218,142 @@ def test_shorthand_string_rule():
         cwd="/w",
     )
     assert _decide(engine, "write_file", file_path="/w/a.py") is ALLOW
+
+
+# ---- six-mode decision matrix -----------------------------------------------
+
+
+def test_six_mode_decision_matrix():
+    """Pin the whole ladder in one table.
+
+    plan < default < accept_edits < auto < full_auto/bypass — each rung
+    relaxes exactly one constraint: plan denies mutations, default asks,
+    accept_edits auto-allows file edits only, auto auto-allows mutations but
+    screens destructive shell, and full_auto/bypass have no implicit gate.
+    """
+
+    probes = [
+        ("read_file", {"file_path": "/w/a.py"}),
+        ("write", {"file_path": "/w/a.py"}),
+        ("execute_bash", {"command": "pytest"}),
+        ("execute_bash", {"command": "rm -rf /w/build"}),
+    ]
+    matrix = {
+        PermissionMode.PLAN: (ALLOW, DENY, DENY, DENY),
+        PermissionMode.DEFAULT: (ALLOW, ASK, ASK, ASK),
+        PermissionMode.ACCEPT_EDITS: (ALLOW, ALLOW, ASK, ASK),
+        PermissionMode.AUTO: (ALLOW, ALLOW, ALLOW, ASK),
+        PermissionMode.FULL_AUTO: (ALLOW, ALLOW, ALLOW, ALLOW),
+        PermissionMode.BYPASS: (ALLOW, ALLOW, ALLOW, ALLOW),
+    }
+
+    for mode, expected in matrix.items():
+        engine = PermissionEngine(mode=mode, cwd="/w")
+        for (tool, args), want in zip(probes, expected, strict=True):
+            decision, reason = engine.evaluate(tool, args)
+            assert decision is want, (
+                f"{mode.value}: {tool} {args} -> {decision.value}, "
+                f"expected {want.value} ({reason})"
+            )
+
+
+def test_accept_edits_recognizes_mcp_suffixed_edit_tools():
+    engine = PermissionEngine(mode=PermissionMode.ACCEPT_EDITS, cwd="/w")
+    assert _decide(engine, "mcp_fs_write", file_path="/w/a.py") is ALLOW
+    assert _decide(engine, "mcp_notebook_notebook_edit", cell_id="0") is ALLOW
+    # A mutating MCP tool outside the edit set still asks.
+    assert _decide(engine, "mcp_github_create_issue", title="hi") is ASK
+
+
+def test_auto_reason_names_the_destructive_command():
+    engine = PermissionEngine(mode=PermissionMode.AUTO, cwd="/w")
+    decision, reason = engine.evaluate("execute_bash", {"command": "rm -rf /w/build"})
+    assert decision is ASK
+    assert "destructive shell command requires confirmation" in reason
+
+
+def test_auto_destructive_shell_denied_under_never_policy():
+    engine = PermissionEngine(
+        mode=PermissionMode.AUTO,
+        cwd="/w",
+        approval_policy=ApprovalPolicy.NEVER,
+    )
+    decision, reason = engine.evaluate("execute_bash", {"command": "rm -rf /w/build"})
+    assert decision is DENY
+    assert "approval policy is never" in reason
+
+
+def test_bypass_downgrades_ask_rule_to_allow():
+    engine = PermissionEngine(
+        mode=PermissionMode.BYPASS,
+        rules=[PermissionRule("bash", "git push *", ASK)],
+        cwd="/w",
+    )
+    decision, reason = engine.evaluate("bash", {"command": "git push origin main"})
+    assert decision is ALLOW
+    assert "downgraded to allow by bypass mode" in reason
+
+
+def test_bypass_downgrades_ask_even_under_never_policy():
+    """Deliberate precedence: bypass wins over ``never`` (documented).
+
+    ``never`` exists to stop an unattended profile from silently approving an
+    ASK; bypass *is* the user's explicit no-questions request, so it applies
+    first, at the single choke point before the policy check.
+    """
+
+    engine = PermissionEngine(
+        mode=PermissionMode.BYPASS,
+        rules=[PermissionRule("bash", "git push *", ASK)],
+        cwd="/w",
+        approval_policy=ApprovalPolicy.NEVER,
+    )
+    decision, reason = engine.evaluate("bash", {"command": "git push origin main"})
+    assert decision is ALLOW
+    assert "downgraded to allow by bypass mode" in reason
+
+
+def test_bypass_still_enforces_deny_rules():
+    engine = PermissionEngine(
+        mode=PermissionMode.BYPASS,
+        rules=[PermissionRule("bash", "git push *", DENY)],
+        cwd="/w",
+    )
+    assert _decide(engine, "bash", command="git push origin main") is DENY
+
+
+def test_bypass_still_enforces_sensitive_path_denylist():
+    engine = PermissionEngine(mode=PermissionMode.BYPASS, cwd="/w")
+    assert _decide(engine, "read_file", file_path="/w/.env") is DENY
+    assert _decide(engine, "write", file_path="/w/.ssh/config") is DENY
+
+
+def test_bypass_still_respects_read_only_bound():
+    engine = PermissionEngine(
+        mode=PermissionMode.BYPASS,
+        cwd="/w",
+        enforce_read_only=True,
+    )
+    assert _decide(engine, "write", file_path="/w/a.py") is DENY
+    assert _decide(engine, "read_file", file_path="/w/a.py") is ALLOW
+
+
+def test_bypass_downgrades_mcp_prompt_gate():
+    engine = PermissionEngine(mode=PermissionMode.BYPASS, cwd="/w")
+    decision, reason = engine.evaluate_tool(
+        "mcp_fs_read_file",
+        {"file_path": "/w/a.py"},
+        approval_mode="prompt",
+    )
+    assert decision is ALLOW
+    assert "downgraded to allow by bypass mode" in reason
+
+
+def test_default_mode_still_asks_at_mcp_prompt_gate():
+    engine = PermissionEngine(mode=PermissionMode.DEFAULT, cwd="/w")
+    decision, _reason = engine.evaluate_tool(
+        "mcp_fs_read_file",
+        {"file_path": "/w/a.py"},
+        approval_mode="prompt",
+    )
+    assert decision is ASK

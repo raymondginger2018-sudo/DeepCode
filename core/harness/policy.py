@@ -162,10 +162,12 @@ def describe_security_posture(
     # short-circuits the engine with an unconditional ALLOW while still
     # reporting ``on_request``, so trusting the policy field alone would report
     # the most permissive configuration as gated, which is the exact mistake
-    # this helper exists to prevent.
+    # this helper exists to prevent. ``bypass`` is unattended for the same
+    # reason: every ASK is downgraded to ALLOW before anyone is consulted.
     unattended = (
         profile.approval_policy is ApprovalPolicy.NEVER
         or profile.permission_mode is ExecutionPermissionMode.FULL_AUTO
+        or profile.permission_mode is ExecutionPermissionMode.BYPASS
     )
     return {
         "permission_mode": profile.permission_mode.value,

@@ -19,15 +19,19 @@ DEEPCODE_V2_MASTER_PLAN.md §4.3), adapted rather than copied:
   argument pattern (e.g. the bash command string or the target path), so
   ``{"bash": {"git push *": "ask", "*": "allow"}}`` is expressible. Later
   rules override earlier ones.
-* **Three modes**: ``default`` (mutating tools ask), ``plan`` (mutating
-  tools denied — read-only exploration), ``full_auto`` (rules only, no
-  implicit ask; used by non-interactive workflows).
+* **Six-mode ladder**: ``plan`` (mutating tools denied — read-only
+  exploration), ``default`` (mutating tools ask), ``accept_edits``
+  (file-edit tools auto-allow, other mutations ask), ``auto`` (mutations
+  auto-allow but destructive shell commands still ask), ``full_auto``
+  (rules only, no implicit ask; used by non-interactive workflows) and
+  ``bypass`` (no asks at all — explicit ask rules are downgraded to allow,
+  while deny rules and the sensitive-path denylist keep their teeth).
 
 Evaluation precedence (first decisive wins):
   1. sensitive-path protection          → DENY   (when enabled)
   2. canonical Read only upper bound    → DENY   (mutating tools)
-  3. explicit rule match (last-wins)    → its action
-  4. mode default for read-only vs mutating tools
+  3. explicit rule match (last-wins)    → its action (bypass downgrades ask)
+  4. mode default on the six-rung ladder
 """
 
 from __future__ import annotations
@@ -44,6 +48,7 @@ from core.domain.execution_security import (
     ExecutionPermissionRuleSnapshot,
     normalize_permission_rules,
 )
+from core.harness.command_guard import screen_command
 
 
 class PermissionDecision(str, Enum):
@@ -56,6 +61,15 @@ class PermissionMode(str, Enum):
     DEFAULT = "default"
     PLAN = "plan"
     FULL_AUTO = "full_auto"
+    # Six-mode ladder (2026-10-14): each rung relaxes exactly one constraint —
+    # plan (deny mutations) < default (ask) < accept_edits (edits auto-allow) <
+    # auto (all mutations auto-allow, destructive shell still asks) <
+    # full_auto (rules only) < bypass (no asks at all; deny rules and the
+    # sensitive-path denylist still hold — only the Full Access preset lifts
+    # the denylist).
+    ACCEPT_EDITS = "accept_edits"
+    AUTO = "auto"
+    BYPASS = "bypass"
 
 
 # Credential / secret locations protected by every profile except the explicit
@@ -118,6 +132,34 @@ _READ_ONLY_TOOLS = frozenset(
         "update_plan",  # self-maintained TODO plan — pure session state
     }
 )
+
+
+# File-editing tools that ``accept_edits`` mode auto-allows. Bare names plus
+# common MCP suffixes are matched the same way as ``_READ_ONLY_TOOLS``; kept
+# deliberately small and auditable (the harness registers write/edit/
+# apply_patch; write_file/edit_file cover the conventional MCP filesystem
+# server names; create_file/multi_edit/notebook_edit are editor-style MCP
+# tool names).
+_FILE_EDIT_TOOL_NAMES = frozenset(
+    {
+        "write",
+        "edit",
+        "apply_patch",
+        "create_file",
+        "multi_edit",
+        "notebook_edit",
+        "write_file",
+        "edit_file",
+    }
+)
+
+
+def _is_file_edit_tool(tool_name: str) -> bool:
+    if tool_name in _FILE_EDIT_TOOL_NAMES:
+        return True
+    if tool_name.startswith("mcp_"):
+        return any(tool_name.endswith(f"_{name}") for name in _FILE_EDIT_TOOL_NAMES)
+    return False
 
 
 @dataclass(frozen=True)
@@ -371,8 +413,43 @@ class PermissionEngine:
                 "plan mode: mutating tools are denied; only read-only "
                 "exploration is permitted until the plan is approved.",
             )
+        if self.mode is PermissionMode.BYPASS:
+            # Deny rules and the boundaries above already ran; nothing asks here.
+            return PermissionDecision.ALLOW, "bypass mode: no implicit gate"
         if self.mode is PermissionMode.FULL_AUTO:
             return PermissionDecision.ALLOW, "full_auto mode: no implicit gate"
+        if self.mode is PermissionMode.AUTO:
+            if read_only:
+                return PermissionDecision.ALLOW, "auto mode: read-only tool allowed"
+            if _is_shell_tool(tool_name):
+                destructive = screen_command(argument)
+                if destructive is not None:
+                    return self._apply_approval_policy(
+                        PermissionDecision.ASK,
+                        (
+                            "auto mode: destructive shell command requires "
+                            f"confirmation ({destructive})"
+                        ),
+                    )
+            return PermissionDecision.ALLOW, "auto mode: mutating tool allowed"
+        if self.mode is PermissionMode.ACCEPT_EDITS:
+            if read_only:
+                return (
+                    PermissionDecision.ALLOW,
+                    "accept_edits mode: read-only tool allowed",
+                )
+            if _is_file_edit_tool(tool_name):
+                return (
+                    PermissionDecision.ALLOW,
+                    "accept_edits mode: file-edit tool allowed",
+                )
+            return self._apply_approval_policy(
+                PermissionDecision.ASK,
+                (
+                    "accept_edits mode: mutating tool outside the file-edit "
+                    "set requires confirmation"
+                ),
+            )
         # DEFAULT
         if read_only:
             return PermissionDecision.ALLOW, "default mode: read-only tool allowed"
@@ -391,8 +468,19 @@ class PermissionEngine:
         Full Access uses ``FULL_AUTO`` so ordinary calls do not ask.  An
         explicit user rule may still resolve to ASK, however, and a headless or
         otherwise non-interactive profile must not turn that into permission.
+
+        ``bypass`` mode is the one deliberate exception, applied before the
+        policy: the user asked for no questions at all, so every ASK — an
+        explicit rule or an MCP origin gate — is downgraded to ALLOW here, in
+        one choke point.  DENY never passes through this method's downgrade,
+        so deny rules and the sensitive-path denylist keep their teeth.
         """
 
+        if decision is PermissionDecision.ASK and self.mode is PermissionMode.BYPASS:
+            return (
+                PermissionDecision.ALLOW,
+                f"{reason}; downgraded to allow by bypass mode",
+            )
         if (
             decision is PermissionDecision.ASK
             and self.approval_policy is ApprovalPolicy.NEVER

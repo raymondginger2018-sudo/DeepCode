@@ -54,6 +54,7 @@ def run_service_turn(
             connection_id=options.connection_id,
             model=options.model,
             reasoning_effort=options.reasoning_effort,
+            permission_mode=options.permission_mode,
         )
         if not detach:
             handled = set()

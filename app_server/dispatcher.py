@@ -61,6 +61,7 @@ from core.domain.automation import (
     AutomationActivationStatus,
     AutomationScheduleKind,
 )
+from core.domain.execution_permission import ExecutionPermissionMode
 from core.domain.execution_profile import (
     MAX_CONTEXT_WINDOW_TOKENS,
     MIN_CONTEXT_WINDOW_TOKENS,
@@ -1369,6 +1370,18 @@ class Dispatcher:
             "outcome": (goal_outcome_view(outcome) if outcome is not None else None),
         }
 
+    def _permission_mode_param(self, params: Params) -> ExecutionPermissionMode | None:
+        raw = params.string("permissionMode", required=False)
+        if raw is None:
+            return None
+        try:
+            return ExecutionPermissionMode(str(raw))
+        except ValueError as exc:
+            raise InvalidParams(
+                "permissionMode must be default, plan, full_auto, "
+                "accept_edits, auto, or bypass"
+            ) from exc
+
     def _turn_start(self, params: Params) -> dict[str, Any]:
         params.only(
             "threadId",
@@ -1377,6 +1390,7 @@ class Dispatcher:
             "connectionId",
             "model",
             "reasoningEffort",
+            "permissionMode",
             "messageId",
         )
         snapshot = self.application.turns.start(
@@ -1390,6 +1404,7 @@ class Dispatcher:
             connection_id=params.string("connectionId", required=False),
             model=params.string("model", required=False),
             reasoning_effort=params.string("reasoningEffort", required=False),
+            execution_permission_mode=self._permission_mode_param(params),
             client_surface=self.client_surface,
         )
         return self._turn_snapshot(snapshot)
@@ -1402,6 +1417,7 @@ class Dispatcher:
             "connectionId",
             "model",
             "reasoningEffort",
+            "permissionMode",
             "messageId",
         )
         snapshot = self.application.turns.enqueue(
@@ -1415,6 +1431,7 @@ class Dispatcher:
             connection_id=params.string("connectionId", required=False),
             model=params.string("model", required=False),
             reasoning_effort=params.string("reasoningEffort", required=False),
+            execution_permission_mode=self._permission_mode_param(params),
             client_surface=self.client_surface,
         )
         return self._turn_snapshot(snapshot)

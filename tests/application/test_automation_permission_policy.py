@@ -22,6 +22,14 @@ from core.domain.execution_permission import ExecutionPermissionMode
             ExecutionPermissionMode.FULL_AUTO,
         ),
         (
+            {"security": {"permissionMode": "accept_edits"}},
+            ExecutionPermissionMode.ACCEPT_EDITS,
+        ),
+        (
+            {"security": {"permission_mode": "bypass"}},
+            ExecutionPermissionMode.BYPASS,
+        ),
+        (
             {"security": {"permissionMode": "invalid"}},
             ExecutionPermissionMode.DEFAULT,
         ),

@@ -57,6 +57,24 @@ def test_typo_falls_back_to_client_default(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("accept_edits", PermissionMode.ACCEPT_EDITS),
+        ("auto", PermissionMode.AUTO),
+        ("bypass", PermissionMode.BYPASS),
+    ],
+)
+def test_six_ladder_modes_resolve_from_env_and_config(monkeypatch, raw, expected):
+    """The three new ladder rungs resolve like the original three."""
+
+    monkeypatch.delenv("DEEPCODE_PERMISSION_MODE", raising=False)
+    assert resolve_permission_mode(raw) is expected
+
+    monkeypatch.setenv("DEEPCODE_PERMISSION_MODE", raw)
+    assert resolve_permission_mode("plan") is expected
+
+
 def test_build_engine_applies_config_rules(monkeypatch):
     monkeypatch.delenv("DEEPCODE_PERMISSION_MODE", raising=False)
     cfg = _cfg(

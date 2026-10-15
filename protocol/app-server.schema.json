@@ -99,7 +99,10 @@
       "enum": [
         "default",
         "plan",
-        "full_auto"
+        "full_auto",
+        "accept_edits",
+        "auto",
+        "bypass"
       ]
     },
     "ExecutionAccessPreset": {
@@ -4657,6 +4660,9 @@
         "reasoningEffort": {
           "type": "string",
           "minLength": 1
+        },
+        "permissionMode": {
+          "$ref": "#/$defs/ExecutionPermissionMode"
         }
       },
       "required": [

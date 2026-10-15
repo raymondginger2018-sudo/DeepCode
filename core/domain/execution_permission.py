@@ -17,6 +17,10 @@ class ExecutionPermissionMode(StrEnum):
     DEFAULT = "default"
     PLAN = "plan"
     FULL_AUTO = "full_auto"
+    # Six-mode ladder (2026-10-14): each rung relaxes exactly one constraint.
+    ACCEPT_EDITS = "accept_edits"  # file edits auto-allow; other mutations ask
+    AUTO = "auto"  # mutating tools auto-allow; destructive shell still asks
+    BYPASS = "bypass"  # no implicit or explicit ask; deny + denylist still hold
 
 
 __all__ = ["ExecutionPermissionMode"]

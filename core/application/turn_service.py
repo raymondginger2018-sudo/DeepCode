@@ -441,6 +441,7 @@ class TurnService:
         connection_id: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
+        execution_permission_mode: ExecutionPermissionMode | None = None,
         event_observer: Callable[[Event], None] | None = None,
         client_surface: ClientSurface = ClientSurface.INTERNAL,
     ) -> TurnSnapshot:
@@ -462,6 +463,7 @@ class TurnService:
                 input_source=TurnInputSource.QUEUE,
                 input_delivery=TurnInputDelivery.NEXT_TURN,
                 execution_class=ExecutionClass.INTERACTIVE,
+                execution_permission_mode_override=execution_permission_mode,
                 goal_id=association.goal_id if association is not None else None,
                 goal_turn_settlement_ids=(
                     association.turn_settlement_ids

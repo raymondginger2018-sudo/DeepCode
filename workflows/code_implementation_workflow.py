@@ -900,9 +900,9 @@ Requirements:
         # agent can never read/write credential stores even if a plan asks).
         #
         # Mode + rules come from the ``security`` config block, overridable by
-        # DEEPCODE_PERMISSION_MODE. Any non-full_auto mode attaches a terminal
-        # approver so an `ask` becomes an interactive confirmation. An unknown
-        # value falls back to this legacy client's FULL_AUTO default.
+        # DEEPCODE_PERMISSION_MODE. Any mode that can still ask attaches a
+        # terminal approver so an `ask` becomes an interactive confirmation.
+        # An unknown value falls back to this legacy client's FULL_AUTO default.
         security_cfg = getattr(get_runtime().config, "security", None)
         # ``default_mode`` is passed explicitly rather than left to the
         # signature default. This workflow is the one caller that intentionally
@@ -916,7 +916,9 @@ Requirements:
         )
         mode = permission_engine.mode
         approval_cb = None
-        if mode is not PermissionMode.FULL_AUTO:
+        # full_auto never asks; bypass downgrades every ask to allow, so an
+        # approver on either mode could never fire — skip the terminal prompt.
+        if mode not in (PermissionMode.FULL_AUTO, PermissionMode.BYPASS):
             approval_cb = TerminalApprover().as_async()
             self.logger.info(
                 "🔐 Permission mode: %s (interactive approval)", mode.value

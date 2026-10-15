@@ -388,7 +388,9 @@ class SecurityConfig(_Base):
       ``read_only`` / ``full_access``.  ``None`` preserves legacy configs
       without pretending that ``full_auto`` also disables the sandbox.
     - ``permission_mode``: legacy low-level approval policy kept for existing
-      configs and automation definitions.
+      configs and automation definitions. Accepts ``default`` / ``plan`` /
+      ``accept_edits`` / ``auto`` / ``full_auto`` / ``bypass``; unknown values
+      fall back to the caller's default mode.
     - ``permissions``: nested ``{tool: {pattern: action}}`` ruleset normalized
       and frozen into each admitted Turn. Ask and legacy profiles retain the
       protected-path guard; Read only is a hard non-mutating upper bound;

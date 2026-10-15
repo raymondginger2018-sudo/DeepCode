@@ -15,6 +15,7 @@ import pytest
 
 from app_server.connection import ConnectionState
 from app_server.dispatcher import Dispatcher, Params
+from app_server.errors import InvalidParams
 from app_server.server import AppServer
 from core.application import DeepCodeApplication
 from core.application.errors import NoActiveTurnError, TurnNotSteerableError
@@ -30,6 +31,7 @@ from core.domain import (
     TrustState,
     Turn,
 )
+from core.domain.execution_permission import ExecutionPermissionMode
 from core.domain.thread_goal import ThreadGoal
 from core.events import (
     AgentMessage,
@@ -151,6 +153,55 @@ def test_app_server_uses_explicit_client_surface_without_name_inference() -> Non
     assert initialized["clientInfo"]["surface"] == "desktop"
     assert connection.client_surface is ClientSurface.DESKTOP
     assert turns.kwargs["client_surface"] is ClientSurface.DESKTOP
+
+
+def test_turn_start_passes_permission_mode_and_rejects_unknown_value() -> None:
+    class Turns:
+        def __init__(self) -> None:
+            self.kwargs: dict[str, Any] = {}
+
+        def start(self, thread_id: str, **kwargs):
+            self.kwargs = {"thread_id": thread_id, **kwargs}
+            return SimpleNamespace(
+                turn=Turn(
+                    id="turn_000000000000000000000002",
+                    thread_id=thread_id,
+                    ordinal=1,
+                    prompt=str(kwargs["prompt"]),
+                ),
+                items=(),
+                approvals=(),
+            )
+
+    turns = Turns()
+    dispatcher = Dispatcher(
+        SimpleNamespace(turns=turns),
+        ConnectionState(EventBroker()),
+    )
+    dispatcher._turn_start(
+        Params(
+            {
+                "threadId": "thread-1",
+                "prompt": "Run it",
+                "messageId": "message-1",
+                "permissionMode": "bypass",
+            }
+        )
+    )
+
+    assert turns.kwargs["execution_permission_mode"] is ExecutionPermissionMode.BYPASS
+
+    with pytest.raises(InvalidParams, match="permissionMode"):
+        dispatcher._turn_start(
+            Params(
+                {
+                    "threadId": "thread-1",
+                    "prompt": "Run it",
+                    "messageId": "message-1",
+                    "permissionMode": "nonsense",
+                }
+            )
+        )
 
 
 def test_turn_steer_reports_typed_no_active_error_without_implicit_queue(

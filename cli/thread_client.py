@@ -10,6 +10,7 @@ from typing import Any, Protocol
 
 from core.domain.approval import Approval, ApprovalStatus
 from core.domain.event import DomainEvent
+from core.domain.execution_permission import ExecutionPermissionMode
 from core.domain.execution_profile import ExecutionProfile
 from core.domain.execution_security import ExecutionAccessPreset
 from core.domain.project import Project
@@ -31,6 +32,7 @@ class HeadlessTurnOptions:
     trust_workspace: bool = False
     access_preset: ExecutionAccessPreset | None = None
     agent_preset: str | None = None
+    permission_mode: ExecutionPermissionMode | None = None
 
 
 @dataclass(frozen=True, slots=True)

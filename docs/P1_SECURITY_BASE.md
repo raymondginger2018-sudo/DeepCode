@@ -15,7 +15,7 @@
 
 - **集中式敏感路径保护**(源自 OpenHarness):`.ssh / .aws/credentials / .env / deepcode_config.json / *.pem / id_rsa*` 等在 legacy、Ask 与 Read only 执行中优先于规则。产品级、经二次确认的 Full Access 会原子地关闭这条保护、命令沙箱与 workspace 写围栏；普通配置规则不能单独绕过保护。
 - **二维通配符规则,特异性优先 + last-match-wins**(源自 opencode + 改进):规则同时匹配工具名 × 参数(命令行/路径),`{"execute_bash": {"git push *": "ask", "*": "allow"}}` 按作者直觉工作(具体压过通配)。直接构造的 `PermissionRule` 列表保持纯 last-match-wins。
-- **三模式**:`default`(改动型工具 ask)/ `plan`(改动型 deny,只读探索)/ `full_auto`(仅规则,无隐式 ask,供无人值守工作流)。
+- **六模式**:`default`(改动型工具 ask)/ `plan`(改动型 deny,只读探索)/ `accept_edits`(文件编辑直放,其余 ask)/ `auto`(只读、文件编辑与普通 shell 直放,破坏性命令 ask)/ `full_auto`(仅规则,无隐式 ask,供无人值守工作流)/ `bypass`(ask 一律降级为放行;deny 规则与敏感路径保护仍在)。
 
 ## 沙箱库
 
@@ -46,7 +46,7 @@ fail-closed:checker 或 approver 抛异常 → 一律拒绝。
 
 **b2 · 交互式审批(ask → 人机确认)**(`core/harness/approval.py`)
 - `TerminalApprover`:把 `ask` 变成终端 y/n/always 提示,`always` 按工具名记忆本会话;非交互 stdin → 拒绝(fail-closed);`as_async()` 用线程包裹避免阻塞事件循环。
-- **altitude 决策**:自主实现阶段逐工具确认是糟糕 UX,故**默认仍 FULL_AUTO**;`DEEPCODE_PERMISSION_MODE=default|plan` 可主动切换,此时自动挂上审批器。真正"交互式默认"属于 P2 通用 agent 循环。
+- **altitude 决策**:自主实现阶段逐工具确认是糟糕 UX,故**默认仍 FULL_AUTO**;`DEEPCODE_PERMISSION_MODE=default|plan|accept_edits|auto` 可主动切换,此时自动挂上审批器;`bypass` 亦参与轮换但 ask 已降级为放行、无需审批器。真正"交互式默认"属于 P2 通用 agent 循环。
 
 ## 后续接线状态
 

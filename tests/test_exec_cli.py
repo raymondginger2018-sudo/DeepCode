@@ -256,3 +256,30 @@ def test_exec_resume_reuses_the_canonical_session_and_history(
     assert all(
         message.metadata.get("client") == "headless" for message in session.messages
     )
+
+
+def test_exec_permission_mode_flag_parses_all_six_values(monkeypatch):
+    """``--permission-mode`` accepts the whole six-rung ladder and nothing else."""
+
+    from cli.execution_options import parse_permission_mode
+    from core.domain.execution_permission import ExecutionPermissionMode
+
+    seen: dict[str, Any] = {}
+
+    def _capture(args, *, shared_service=True):
+        seen["permission_mode"] = args.permission_mode
+        return 0
+
+    monkeypatch.setattr(exec_cli, "_run", _capture)
+
+    for value in ("default", "plan", "full_auto", "accept_edits", "auto", "bypass"):
+        assert exec_cli.main(["hello", "--permission-mode", value]) == 0
+        assert seen["permission_mode"] == value
+        assert parse_permission_mode(value) is ExecutionPermissionMode(value)
+
+    assert exec_cli.main(["hello"]) == 0
+    assert seen["permission_mode"] is None
+    assert parse_permission_mode(None) is None
+
+    with pytest.raises(SystemExit):
+        exec_cli.main(["hello", "--permission-mode", "nonsense"])
