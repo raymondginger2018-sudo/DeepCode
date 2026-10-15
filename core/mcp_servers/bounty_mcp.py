@@ -52,6 +52,11 @@ BIN = Path(
     __import__("os").environ.get("BOUNTY_PENTEST_BIN", "C:/deepcode/tools/pentest/bin")
 )
 STAGE_TIMEOUT = int(__import__("os").environ.get("BOUNTY_STAGE_TIMEOUT", "600"))
+# 调用方可传更大 timeout_s（如 nuclei 大清单）；CAP 是防呆硬顶，独立于默认值
+# (2026-10-09 fix: 旧实现把 CAP 与默认值绑死在同一常量，调用方 timeout_s 被钳到 600)
+STAGE_TIMEOUT_CAP = int(
+    __import__("os").environ.get("BOUNTY_STAGE_TIMEOUT_CAP", "7200")
+)
 # 单 stage 硬超时(秒)，与 MCP 调用超时解耦：recon_run 启动即返回，status 轮询
 
 # 进程注册表：run_id -> 启动元信息（server 重启后 _RUNNING 丢失 → status 判 orphaned）
@@ -400,6 +405,13 @@ def _summarize(
             "AV (360) deleted the tool binary — add C:/deepcode/tools/pentest/bin "
             "to the 360 trust list (see .deepcode/skills/tool-index.md 2026-10-08)"
         )
+    if status == "ok" and summary["count"] == 0 and stage in ("httpx", "naabu"):
+        # 2026-10-09: run 32/35 间歇性出口故障(DNS/连接全快速失败) → httpx rc=0
+        # 静默 0 结果，与"目标真没响应"不可区分（假阴性）。显式告警要求复跑确认。
+        summary["warning"] = (
+            "0 results with exit 0 — may be a transient DNS/network false "
+            "negative; re-run the stage to confirm before trusting empty output"
+        )
     return summary
 
 
@@ -435,6 +447,7 @@ def bounty_recon_run(
       nuclei(读 live.txt) → nuclei.txt（仅 high/critical，低速）。
     产物落盘 BOUNTY_ROOT/artifacts/<domain>/，记录写入台账 runs 表。
     只对台账中 in_scope+authorized 的目标放行。
+    timeout_s 生效范围 30..STAGE_TIMEOUT_CAP（默认 7200s），默认值 600s。
     """
     if stage not in _STAGES:
         return _err(f"unknown stage {stage!r}, expect one of {_STAGES}")
@@ -443,7 +456,7 @@ def bounty_recon_run(
         return _err(deny)
     d = row["domain"]
     adir = _art_dir(d)
-    timeout_s = max(30, min(int(timeout_s), STAGE_TIMEOUT))
+    timeout_s = max(30, min(int(timeout_s), STAGE_TIMEOUT_CAP))
 
     if stage == "subfinder":
         argv = ["-d", d, "-silent", "-nc", "-o", str(adir / "subs.txt")]
@@ -460,6 +473,8 @@ def bounty_recon_run(
             "-silent",
             "-status-code",
             "-nc",
+            "-retries",
+            "2",
             "-o",
             str(adir / "live.txt"),
         ]

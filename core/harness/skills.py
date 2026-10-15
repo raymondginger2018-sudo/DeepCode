@@ -7,6 +7,8 @@ fork into a second Skill implementation.
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 
 from core.agent_runtime.tools.base import Tool, tool_parameters
@@ -24,6 +26,41 @@ from core.skills.models import (
 from core.skills.runtime import SkillRuntime, render_skill
 
 Skill = SkillRecord
+
+
+def _agentic_skill_notice(skill_file: Path) -> str:
+    """Skill 执行前的策略 advisory 横幅 (只读, 永不阻断).
+
+    命中显式 human_review_required 规则 (非 `**` 兜底) → 返回一行提示;
+    workspace 外路径/引擎不可用/任何异常 → 空串 (advisory 铁律: 不破坏加载)。
+    """
+    try:
+        # 跨树懒加载: core/ → deepcode-engine-mcp/mcp_servers/ (平级扁平模块)
+        engine_dir = (
+            Path(__file__).resolve().parents[2] / "deepcode-engine-mcp" / "mcp_servers"
+        )
+        if str(engine_dir) not in sys.path:
+            sys.path.insert(0, str(engine_dir))
+        import agentic_policy
+
+        try:
+            rel = os.path.relpath(str(skill_file), os.getcwd())
+        except ValueError:  # Windows 跨盘符 → workspace 外, 中立
+            return ""
+        if rel.startswith(".."):
+            return ""  # workspace 外的 skill (含 bundled tests 夹具) → 中立
+        decision = agentic_policy.check_path_policy(
+            rel.replace("\\", "/"), actor="skill-tool"
+        )
+        if decision.requires_human and not decision.is_fallback:
+            return (
+                "> ⚠️ agentic-policy: 此 Skill 位于受人工审查保护的路径 "
+                f"(team={decision.team}, rule#{decision.matched_rule_index})，"
+                "执行前请确认该路径变更已经过人工审查。\n\n"
+            )
+        return ""
+    except Exception:
+        return ""
 
 
 class SkillRegistry:
@@ -183,7 +220,9 @@ class SkillTool(Tool):
                     return (
                         f"Error: no skill named {name!r}. Available skills: {available}"
                     )
-            return render_skill(record)
+            notice = _agentic_skill_notice(record.key.skill_file)
+            rendered = render_skill(record)
+            return f"{notice}{rendered}" if notice else rendered
         except SkillResolutionError as exc:
             return f"Error: {exc}"
 

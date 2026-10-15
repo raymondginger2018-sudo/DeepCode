@@ -148,6 +148,15 @@
         "PYTHONIOENCODING": "utf-8"
       }
     },
+    "rea": {
+      "command": "C:/Users/Raymond Ginger/AppData/Roaming/npm/rea.cmd",
+      "args": [
+        "--mcp"
+      ],
+      "env": {
+        "GHIDRA_INSTALL_DIR": "C:/ghidra_12.1.2_PUBLIC"
+      }
+    },
     "router-mcp": {
       "command": "python3",
       "args": [
@@ -168,6 +177,16 @@
     },
     "codebase-memory-mcp": {
       "command": "C:/Users/Raymond Ginger/.local/bin/codebase-memory-mcp.exe"
+    },
+    "deepcode-decompiler": {
+      "command": "C:/deepcode/tools/.venv-decompiler/Scripts/python.exe",
+      "args": [
+        "-I",
+        "C:/deepcode/tools/mcp_decompiler_server.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8"
+      }
     }
   }
 }

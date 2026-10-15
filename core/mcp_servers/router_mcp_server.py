@@ -375,23 +375,50 @@ _tier_stats = {
 }
 
 
+try:
+    import tier_aliases  # noqa: E402 — 平级导入 (与 cache_prewarm 同惯例)
+except ImportError:  # pragma: no cover — 包形式导入回退
+    from core.mcp_servers import tier_aliases  # noqa: E402
+
+
 def effort_to_model(effort: str = "high") -> dict:
-    """effort → (模型, max_tokens) 推荐。非法 effort 回退 high。"""
+    """effort → (模型, max_tokens) 推荐。非法 effort 回退 high。
+
+    接线 (2026-10-12, 借鉴 Cursor maxMode 档位抽象): 旧 effort 5 名
+    (low/medium/high/xhigh/max) 走 EFFORT_* 原表，行为零变化 (max=32768
+    不被 tier reasoning=16384 覆盖)；其余输入 (fast/standard/deep/reasoning/
+    maxMode/quick/r1/垃圾值) 经 tier_aliases.resolve() 归一到档位。
+    """
     effort = (effort or "high").lower().strip()
-    if effort not in EFFORT_MODEL_MAP:
-        effort = "high"
-    model = EFFORT_MODEL_MAP[effort]
+    if effort in EFFORT_MODEL_MAP:
+        # legacy effort: 原路径，逐字不变
+        model = EFFORT_MODEL_MAP[effort]
+        costs = MODEL_COSTS[model]
+        return {
+            "effort": effort,
+            "model": model,
+            "model_id": MODEL_ID_MAP.get(model, model),
+            "max_tokens": EFFORT_MAX_TOKENS[effort],
+            "label": costs["label"],
+            "emoji": costs["emoji"],
+            "cost_in": costs["in"],
+            "cost_out": costs["out"],
+            "note": EFFORT_LABELS[effort],
+        }
+    # 新档位别名 → tier_aliases (同目录平级模块, 与 cache_prewarm 同惯例)
+    res = tier_aliases.resolve(effort)
+    model = res.model
     costs = MODEL_COSTS[model]
     return {
-        "effort": effort,
+        "effort": res.tier,
         "model": model,
         "model_id": MODEL_ID_MAP.get(model, model),
-        "max_tokens": EFFORT_MAX_TOKENS[effort],
+        "max_tokens": res.max_tokens,
         "label": costs["label"],
         "emoji": costs["emoji"],
         "cost_in": costs["in"],
         "cost_out": costs["out"],
-        "note": EFFORT_LABELS[effort],
+        "note": res.label,
     }
 
 
