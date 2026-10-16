@@ -157,6 +157,17 @@ class SessionStore:
         safe_id = self._validated_session_id(session_id)
         return self.root / ".running" / f"{safe_id}.lock"
 
+    def _run_holder_note(self, session_id: str) -> Path:
+        # Sidecar on purpose: never put the holder note inside the locked
+        # file.  Windows LockFileEx is a mandatory region lock — while the
+        # run lease is held, every read or write of the locked file through
+        # another handle (even this same process's) fails with a lock
+        # violation.  POSIX flock is advisory and hides that, so a same-file
+        # note only ever worked on Linux.  The note has no lock on it, so
+        # both sides reach it on every platform.
+        safe_id = self._validated_session_id(session_id)
+        return self.root / ".running" / f"{safe_id}.holder"
+
     def acquire_run_lease(self, session_id: str, *, holder: str) -> FileLease | None:
         """Claim the exclusive right to EXECUTE a turn on this Session.
 
@@ -175,24 +186,27 @@ class SessionStore:
             return None
         try:
             # Best-effort holder note for the other side's error message.
-            # We hold the exclusive lock, so this write cannot race another
-            # holder; readers only ever see it advisorily.
-            self._run_lock(safe_id).write_text(holder[:256], encoding="utf-8")
+            # It goes to the sidecar (see _run_holder_note), never to the
+            # locked file; readers only ever see it advisorily.
+            self._run_holder_note(safe_id).write_text(holder[:256], encoding="utf-8")
         except OSError:
             pass
         return lease
 
     def run_holder(self, session_id: str) -> str:
         """Best-effort name of the process holding the run lease."""
-        try:
-            text = (
-                self._run_lock(session_id)
-                .read_text(encoding="utf-8", errors="replace")
-                .strip()
-            )
-        except OSError:
-            return ""
-        return text[:256]
+        # The sidecar is authoritative; the locked file is only a fallback
+        # for holders from versions that kept the note inside it.  On
+        # Windows that fallback read fails with a lock violation while the
+        # lease is held, which is exactly the case the sidecar exists for.
+        for note in (self._run_holder_note(session_id), self._run_lock(session_id)):
+            try:
+                text = note.read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                continue
+            if text:
+                return text[:256]
+        return ""
 
     def acquire_activity_lease(self, session_id: str) -> FileLease | None:
         """Keep a Session alive while a CLI or workspace resource owns it."""

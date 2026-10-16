@@ -57,3 +57,19 @@ def test_leases_are_per_session_not_global(store: SessionStore) -> None:
         hold_b.close()
     finally:
         hold_a.close()
+
+
+def test_run_holder_falls_back_to_a_note_inside_the_lock_file(
+    store: SessionStore,
+) -> None:
+    """Older holders wrote the note inside the lock file; keep reading it.
+
+    Windows cannot read that file while its mandatory lock is held (the
+    reason the note moved to a sidecar), but notes written before the move
+    must still name the holder when the lock is free.
+    """
+    session = store.create_session(title="t", metadata={})
+    lock_path = store.root / ".running" / f"{session.session_id}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.write_text("desktop (pid 11)", encoding="utf-8")
+    assert store.run_holder(session.session_id) == "desktop (pid 11)"
