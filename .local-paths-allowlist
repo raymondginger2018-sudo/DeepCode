@@ -9,3 +9,11 @@
 # migration, so it has to name both. That is the document's subject, not an
 # accident.
 docs/ROUTER_SUPPLY_CHAIN_HARDENING.md
+# deepcode-repair SKILL.md / reference.md are this machine's repair playbook:
+# their diagnostic commands name this workspace's absolute layout on purpose,
+# like the document above. Tracked from skill version 2.9.36 so a clone keeps
+# the sediment; local-only directory, never carried into upstream PRs.
+.deepcode/skills/deepcode-repair
+# tests/test_check_local_paths.py is the guard's own test corpus: its
+# parametrised lines must quote the exact layouts the patterns assert on.
+tests/test_check_local_paths.py

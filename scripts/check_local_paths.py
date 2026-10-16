@@ -55,7 +55,6 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
-_HUNK_HEADER = re.compile(r"^\+\+\+ ")
 _ADDED = re.compile(r"^\+")
 
 
@@ -108,8 +107,6 @@ def _staged_changed_lines() -> list[tuple[str, int, str]]:
     current_path = ""
     line_no = 0
     for raw in diff.splitlines():
-        if _HUNK_HEADER.match(raw):
-            continue
         if raw.startswith("+++ "):
             current_path = raw[4:].strip()
             current_path = current_path.removeprefix("b/")
