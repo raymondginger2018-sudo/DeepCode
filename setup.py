@@ -77,6 +77,16 @@ setuptools.setup(
             # A terminal emulator for tests/e2e: assert on the screen a user
             # sees. LGPLv3, test-only, never shipped.
             "pyte>=0.8.2,<0.9",
+            # tests/test_safe_fetch_mcp.py imports the SSRF-guard fetch wrapper
+            # (core/mcp_servers/safe_fetch_mcp_server.py), which hard-requires the
+            # upstream fetch server and its robots.txt parser at module import.
+            # No preset launches that wrapper yet, so these stay test-only until it
+            # is wired to a launchable server entry (see the G1/Paper-Radar notes).
+            "mcp-server-fetch",
+            # Direct import in safe_fetch_mcp_server.py (from protego import
+            # Protego); declaring it here keeps `pip check` honest instead of
+            # leaning on mcp-server-fetch's transitive pin.
+            "protego",
         ],
     },
     include_package_data=True,
