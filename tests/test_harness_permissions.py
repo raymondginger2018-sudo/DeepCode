@@ -89,6 +89,63 @@ def test_ordinary_workspace_path_is_not_denylisted():
     assert _decide(engine, "write_file", file_path="src/model.py") is ALLOW
 
 
+def test_denylist_blocks_mcp_process_source_configs():
+    # CVE-2026-103572 shape: these files decide which external processes the
+    # *next* session spawns (MCP servers, hooks), so a written-in server
+    # definition is delayed code execution; they also carry plaintext env
+    # values (2026-10-07 scan §9.4). Hand-maintained via the sync script.
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
+    assert _decide(engine, "write", file_path="/home/u/proj/.mcp.json") is DENY
+    assert (
+        _decide(engine, "edit", file_path="/home/u/proj/.deepcode/settings.json")
+        is DENY
+    )
+    assert (
+        _decide(engine, "read_file", file_path="/home/u/.deepcode/settings.json")
+        is DENY
+    )
+    assert (
+        _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json") is DENY
+    )
+    assert (
+        _decide(engine, "write", file_path="/home/u/proj/.deepcode-plus/settings.json")
+        is DENY
+    )
+    # The denylist still beats an explicit allow rule for these paths.
+    override = PermissionEngine(
+        mode=PermissionMode.FULL_AUTO,
+        rules=[PermissionRule("*", "*", ALLOW)],
+        cwd="/home/u/proj",
+    )
+    assert _decide(override, "write", file_path="/home/u/proj/.mcp.json") is DENY
+
+
+def test_denylist_survives_windows_trailing_dot_and_space():
+    # Windows drops trailing dots/spaces from path components at open time
+    # (CVE-2026-103572 bypass shape), while os.path.normpath keeps them, so
+    # ".mcp.json." opens ".mcp.json" yet a literal match misses. The matcher
+    # must see through the decoration on every platform.
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/w")
+    assert _decide(engine, "write", file_path="/w/.mcp.json.") is DENY
+    assert _decide(engine, "write", file_path="/w/.mcp.json .") is DENY
+    assert _decide(engine, "write", file_path="C:/w/.mcp.json.") is DENY
+    # Existing credential patterns get the same hardening.
+    assert _decide(engine, "read_file", file_path="/w/.env.") is DENY
+    assert _decide(engine, "read_file", file_path="/w/.ssh/id_rsa ") is DENY
+
+
+def test_trailing_dot_normalization_does_not_overmatch():
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/w")
+    # Editor and ordinary JSON configs are not process sources: no pattern
+    # matches them, decorated or not.
+    assert _decide(engine, "write", file_path="/w/.vscode/settings.json") is ALLOW
+    assert _decide(engine, "write", file_path="/w/settings.json") is ALLOW
+    assert _decide(engine, "write", file_path="/w/package.json.") is ALLOW
+    assert _decide(engine, "write", file_path="/w/.envx.") is ALLOW
+    # Parent-directory references survive normalization untouched.
+    assert _decide(engine, "write", file_path="/w/../.mcp.json") is DENY
+
+
 def test_denylist_blocks_a_credential_directory_as_the_argument():
     # grep/glob/read take a directory: searching ~/.aws reads what is inside.
     engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")

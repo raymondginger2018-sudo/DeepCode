@@ -106,6 +106,17 @@ SENSITIVE_PATH_PATTERNS: tuple[str, ...] = (
     "*.key",
     "*id_rsa*",
     "*id_ed25519*",
+    # MCP / hook process sources (CVE-2026-103572 同构): these files decide
+    # which external processes the *next* session spawns (MCP stdio servers,
+    # workspace hooks), so a written-in server definition is delayed code
+    # execution; the generated copies also carry plaintext env-derived keys
+    # (2026-10-07 scan §9.4). Hand-maintained via the sync script, so blocking
+    # the tools here breaks no legitimate in-session workflow.
+    "*/.mcp.json",
+    "*/mcp_servers_canonical.json",
+    "*/.deepcode/settings.json",
+    "*/.claude/settings.json",
+    "*/.deepcode-plus/settings.json",
 )
 
 # The stores above that sit at fixed places in the home directory. The OS
@@ -232,14 +243,25 @@ def is_sensitive_path(raw: str, cwd: str | None = None) -> bool:
     The path is checked as written and with symlinks resolved, so a link in
     the workspace cannot reach ``~/.ssh/id_rsa``, and without regard to case,
     since the default macOS and Windows filesystems ignore it.
+
+    Windows also drops trailing dots and spaces from path components at open
+    time while ``os.path.normpath`` keeps them (CVE-2026-103572 shape: the
+    literal name ``.mcp.json.`` opens ``.mcp.json`` yet a literal compare
+    misses), so a stripped variant is checked too. The strip is only a match
+    probe — the reported path stays as written.
     """
     normalized = _normalize_path(raw, cwd)
     try:
         candidates = {normalized, os.path.realpath(normalized)}
     except (OSError, ValueError):
         candidates = {normalized}
+    probes: set[str] = set()
     for candidate in candidates:
         probe = candidate.replace(os.sep, "/").casefold()
+        probes.add(probe)
+        # Keep "." and ".." components intact (rstrip would blank them).
+        probes.add("/".join(p.rstrip(" .") or p for p in probe.split("/")))
+    for probe in probes:
         name = probe.rsplit("/", 1)[-1]
         for pattern in SENSITIVE_PATH_PATTERNS:
             if fnmatch.fnmatchcase(probe, pattern) or fnmatch.fnmatchcase(
