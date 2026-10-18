@@ -23,6 +23,7 @@ Token-Saver-MCP · 纯本地 Token 压缩引擎
     stats             → token 节省记账
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 """
+
 import os
 import re
 import json
@@ -56,11 +57,15 @@ mcp = FastMCP("token-saver-mcp")
 OLLAMA_HOST = os.environ.get("TOKEN_SAVER_OLLAMA_HOST", "http://127.0.0.1:11434")
 MODEL = os.environ.get("TOKEN_SAVER_MODEL", "qwen2.5:3b")
 DB_PATH = os.environ.get("TOKEN_SAVER_DB", "C:/DEEPCODE/data/token_saver_mcp.db")
-CACHE_DB = os.environ.get("TOKEN_SAVER_CACHE_DB", "C:/DEEPCODE/data/token_saver_cache.db")
+CACHE_DB = os.environ.get(
+    "TOKEN_SAVER_CACHE_DB", "C:/DEEPCODE/data/token_saver_cache.db"
+)
 
 # 云端深度摘要 (DeepSeek API, 可选) — 日常走本地 3b, deep=True 走云端高质量
 DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
-DEEPSEEK_BASE_URL = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
+DEEPSEEK_BASE_URL = os.environ.get(
+    "DEEPSEEK_BASE_URL", "https://api.deepseek.com"
+).rstrip("/")
 DEEPSEEK_MODEL = os.environ.get("DEEPSEEK_MODEL", "deepseek-chat")
 
 # 安全改进：验证 API 基址是否为可信主机
@@ -71,10 +76,12 @@ ALLOWED_API_HOSTS = {
     "api.scnet.cn",
 }
 
+
 def _validate_api_host(base_url: str) -> bool:
     """验证 API 基址是否为可信主机"""
     try:
         from urllib.parse import urlparse
+
         parsed = urlparse(base_url)
         hostname = parsed.hostname or ""
         # 检查主机名是否在白名单中
@@ -85,6 +92,7 @@ def _validate_api_host(base_url: str) -> bool:
     except Exception:
         return False
 
+
 # 验证 API 基址
 if DEEPSEEK_BASE_URL and not _validate_api_host(DEEPSEEK_BASE_URL):
     print(f"警告：API 基址 {DEEPSEEK_BASE_URL} 不在可信主机白名单中")
@@ -92,8 +100,8 @@ if DEEPSEEK_BASE_URL and not _validate_api_host(DEEPSEEK_BASE_URL):
     # DEEPSEEK_BASE_URL = "https://api.deepseek.com"
 
 # 压缩阈值(tokens)与分层
-THRESHOLD_SKIP = int(os.environ.get("TOKEN_SAVER_SKIP", "2000"))   # 低于此值不压
-THRESHOLD_L2 = int(os.environ.get("TOKEN_SAVER_L2", "6000"))       # 超过走 LLM 摘要
+THRESHOLD_SKIP = int(os.environ.get("TOKEN_SAVER_SKIP", "2000"))  # 低于此值不压
+THRESHOLD_L2 = int(os.environ.get("TOKEN_SAVER_L2", "6000"))  # 超过走 LLM 摘要
 MAX_SUMMARY_TOKENS = int(os.environ.get("TOKEN_SAVER_MAX_OUT", "512"))
 KEEP_RECENT_ROUNDS = int(os.environ.get("TOKEN_SAVER_KEEP_RECENT", "2"))
 
@@ -194,8 +202,9 @@ def _enforce_entities(summary_text: str, entities: Dict[str, List[str]]) -> str:
 _CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```", re.MULTILINE)
 
 
-def _truncate_json_text(obj: Any, max_items: int = TRIM_MAX_ITEMS,
-                        max_str: int = 300) -> Any:
+def _truncate_json_text(
+    obj: Any, max_items: int = TRIM_MAX_ITEMS, max_str: int = 300
+) -> Any:
     """递归裁剪 JSON:数组截断、长字符串截断。"""
     if isinstance(obj, dict):
         out = {}
@@ -214,9 +223,12 @@ def _truncate_json_text(obj: Any, max_items: int = TRIM_MAX_ITEMS,
     return obj
 
 
-def trim_tool_output(text: str, head_lines: int = TRIM_HEAD_LINES,
-                     tail_lines: int = TRIM_TAIL_LINES,
-                     keep_code: bool = True) -> Dict[str, Any]:
+def trim_tool_output(
+    text: str,
+    head_lines: int = TRIM_HEAD_LINES,
+    tail_lines: int = TRIM_TAIL_LINES,
+    keep_code: bool = True,
+) -> Dict[str, Any]:
     """工具输出裁剪:
     1. JSON 文本 → 结构化截断(数组/长串),压缩率最高
     2. 代码块 → 保留(或按 keep_code 截断)
@@ -224,8 +236,14 @@ def trim_tool_output(text: str, head_lines: int = TRIM_HEAD_LINES,
     """
     text = text.strip()
     if not text:
-        return {"ok": True, "text": "", "original_chars": 0, "compressed_chars": 0,
-                "ratio": 1.0, "mode": "empty"}
+        return {
+            "ok": True,
+            "text": "",
+            "original_chars": 0,
+            "compressed_chars": 0,
+            "ratio": 1.0,
+            "mode": "empty",
+        }
 
     original = len(text)
 
@@ -235,8 +253,9 @@ def trim_tool_output(text: str, head_lines: int = TRIM_HEAD_LINES,
         try:
             data = json.loads(text)
             out = _truncate_json_text(data)
-            out_text = json.dumps(out, ensure_ascii=False, indent=None,
-                                  separators=(",", ":"))
+            out_text = json.dumps(
+                out, ensure_ascii=False, indent=None, separators=(",", ":")
+            )
             return _ratio_result(out_text, original, "json")
         except (ValueError, TypeError):
             pass
@@ -250,16 +269,28 @@ def trim_tool_output(text: str, head_lines: int = TRIM_HEAD_LINES,
                 body = m.group(0)
                 lines = body.splitlines()
                 if len(lines) > head_lines + tail_lines + 4:
-                    keep = lines[:head_lines] + ["    # ...<%d lines omitted>" % (len(lines) - head_lines - tail_lines)] + lines[-tail_lines:]
+                    keep = (
+                        lines[:head_lines]
+                        + [
+                            "    # ...<%d lines omitted>"
+                            % (len(lines) - head_lines - tail_lines)
+                        ]
+                        + lines[-tail_lines:]
+                    )
                     return "\n".join(keep)
                 return body
+
             out_text = _CODE_BLOCK_RE.sub(_shorten_code, text)
             return _ratio_result(out_text, original, "code")
 
     # 3) 普通文本头尾截断
     lines = text.splitlines()
     if len(lines) > head_lines + tail_lines + 4:
-        kept = lines[:head_lines] + ["…<%d lines omitted>…" % (len(lines) - head_lines - tail_lines)] + lines[-tail_lines:]
+        kept = (
+            lines[:head_lines]
+            + ["…<%d lines omitted>…" % (len(lines) - head_lines - tail_lines)]
+            + lines[-tail_lines:]
+        )
         out_text = "\n".join(kept)
         return _ratio_result(out_text, original, "text")
 
@@ -269,9 +300,14 @@ def trim_tool_output(text: str, head_lines: int = TRIM_HEAD_LINES,
 def _ratio_result(out_text: str, original: int, mode: str) -> Dict[str, Any]:
     new_len = len(out_text)
     ratio = 1.0 - (new_len / original if original else 0.0)
-    return {"ok": True, "text": out_text, "original_chars": original,
-            "compressed_chars": new_len, "ratio": round(max(0.0, ratio), 4),
-            "mode": mode}
+    return {
+        "ok": True,
+        "text": out_text,
+        "original_chars": original,
+        "compressed_chars": new_len,
+        "ratio": round(max(0.0, ratio), 4),
+        "mode": mode,
+    }
 
 
 def dedupe_repeated(text: str) -> str:
@@ -296,6 +332,7 @@ def dedupe_repeated(text: str) -> str:
 # ════════════════════════════════════════════════════════════════
 # LLM 后端(Ollama 通道,带降级)
 # ════════════════════════════════════════════════════════════════
+
 
 class LLMBackend:
     """Ollama /api/chat 封装。后端不可用 → backend_ok=False,调用方走规则降级。"""
@@ -324,8 +361,13 @@ class LLMBackend:
         name = self.model.split(":")[0]
         return any(name in m for m in getattr(self, "models", []))
 
-    def chat(self, system: str, user: str, max_tokens: int = MAX_SUMMARY_TOKENS,
-             timeout: float = 180.0) -> Optional[Dict[str, Any]]:
+    def chat(
+        self,
+        system: str,
+        user: str,
+        max_tokens: int = MAX_SUMMARY_TOKENS,
+        timeout: float = 180.0,
+    ) -> Optional[Dict[str, Any]]:
         """调用本地模型 (统一走共享 core/ollama_client.py)。
         返回 {text, prompt_tokens, output_tokens} 或 None。
         """
@@ -333,20 +375,25 @@ class LLMBackend:
             return None
         try:
             data = _oc_chat(
-                self.host, self.model,
+                self.host,
+                self.model,
                 [
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
-                temperature=0.2, max_tokens=max_tokens,
-                timeout=int(timeout), keep_alive="30m",
+                temperature=0.2,
+                max_tokens=max_tokens,
+                timeout=int(timeout),
+                keep_alive="30m",
             )
             msg = data.get("message", {}).get("content", "").strip()
             if not msg:
                 return None
             return {
                 "text": msg,
-                "prompt_tokens": data.get("prompt_eval_count", estimate_tokens(system + user)),
+                "prompt_tokens": data.get(
+                    "prompt_eval_count", estimate_tokens(system + user)
+                ),
                 "output_tokens": data.get("eval_count", estimate_tokens(msg)),
             }
         except Exception:
@@ -362,8 +409,7 @@ class DeepSeekBackend:
     API Key 未配置时 available()=False, 自动回落本地。
     """
 
-    def __init__(self, api_key: str = "", base_url: str = "",
-                 model: str = ""):
+    def __init__(self, api_key: str = "", base_url: str = "", model: str = ""):
         self.api_key = api_key or DEEPSEEK_API_KEY
         self.base_url = base_url or DEEPSEEK_BASE_URL
         self.model = model or DEEPSEEK_MODEL
@@ -371,8 +417,13 @@ class DeepSeekBackend:
     def available(self) -> bool:
         return bool(self.api_key)
 
-    def chat(self, system: str, user: str, max_tokens: int = MAX_SUMMARY_TOKENS,
-             timeout: float = 120.0) -> Optional[Dict[str, Any]]:
+    def chat(
+        self,
+        system: str,
+        user: str,
+        max_tokens: int = MAX_SUMMARY_TOKENS,
+        timeout: float = 120.0,
+    ) -> Optional[Dict[str, Any]]:
         """调用 DeepSeek API。返回 {text, prompt_tokens, output_tokens} 或 None。"""
         if not self.available():
             return None
@@ -399,13 +450,20 @@ class DeepSeekBackend:
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
-            msg = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
+            msg = (
+                data.get("choices", [{}])[0]
+                .get("message", {})
+                .get("content", "")
+                .strip()
+            )
             if not msg:
                 return None
             usage = data.get("usage", {})
             return {
                 "text": msg,
-                "prompt_tokens": usage.get("prompt_tokens", estimate_tokens(system + user)),
+                "prompt_tokens": usage.get(
+                    "prompt_tokens", estimate_tokens(system + user)
+                ),
                 "output_tokens": usage.get("completion_tokens", estimate_tokens(msg)),
             }
         except Exception:
@@ -418,6 +476,7 @@ _remote = DeepSeekBackend()
 # ════════════════════════════════════════════════════════════════
 # SQLite 存储(缓存 + 记账)
 # ════════════════════════════════════════════════════════════════
+
 
 def _connect(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=10)
@@ -447,16 +506,30 @@ def _init_db(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def _record(op: str, saved: int, mode: str = "rule",
-            inp: int = 0, out: int = 0, detail: str = "") -> None:
+def _record(
+    op: str,
+    saved: int,
+    mode: str = "rule",
+    inp: int = 0,
+    out: int = 0,
+    detail: str = "",
+) -> None:
     try:
         conn = _connect(DB_PATH)
         _init_db(conn)
         conn.execute(
             "INSERT INTO accounting (ts, op, input_tokens, output_tokens, saved_tokens, mode, detail)"
             " VALUES (?,?,?,?,?,?,?)",
-            (datetime.now(timezone.utc).isoformat(timespec="seconds"), op,
-             inp, out, saved, mode, detail[:500]))
+            (
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                op,
+                inp,
+                out,
+                saved,
+                mode,
+                detail[:500],
+            ),
+        )
         conn.commit()
         conn.close()
     except Exception:
@@ -466,6 +539,7 @@ def _record(op: str, saved: int, mode: str = "rule",
 # ════════════════════════════════════════════════════════════════
 # 语义缓存(精确 hash + Jaccard 相似度近似)
 # ════════════════════════════════════════════════════════════════
+
 
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip().lower()
@@ -481,6 +555,7 @@ def _similarity(a: str, b: str) -> float:
     重复文本的相似度会暴跌到 ~0.02。
     """
     import difflib
+
     a, b = _norm(a), _norm(b)
     if not a or not b:
         return 0.0
@@ -489,8 +564,9 @@ def _similarity(a: str, b: str) -> float:
     return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
 
 
-def cache_lookup(key_text: str, sim_threshold: float = 0.82,
-                 max_candidates: int = 50) -> Optional[Dict[str, Any]]:
+def cache_lookup(
+    key_text: str, sim_threshold: float = 0.82, max_candidates: int = 50
+) -> Optional[Dict[str, Any]]:
     """查询缓存。先精确 hash,再做相似度扫描。命中即记账(真实节省)。"""
     try:
         conn = _connect(CACHE_DB)
@@ -502,14 +578,24 @@ def cache_lookup(key_text: str, sim_threshold: float = 0.82,
             conn.commit()
             conn.close()
             saved = max(0, estimate_tokens(key_text) - estimate_tokens(row[0]))
-            _record("cache_hit", saved, "cache", inp=estimate_tokens(key_text),
-                    out=estimate_tokens(row[0]), detail="exact")
-            return {"hit": True, "match": "exact", "value": row[0],
-                    "saved_tokens": saved}
+            _record(
+                "cache_hit",
+                saved,
+                "cache",
+                inp=estimate_tokens(key_text),
+                out=estimate_tokens(row[0]),
+                detail="exact",
+            )
+            return {
+                "hit": True,
+                "match": "exact",
+                "value": row[0],
+                "saved_tokens": saved,
+            }
         # 近似扫描(仅在小库上做,避免全表扫)
         rows = conn.execute(
-            "SELECT key, value FROM cache ORDER BY hits DESC LIMIT ?",
-            (max_candidates,)).fetchall()
+            "SELECT key, value FROM cache ORDER BY hits DESC LIMIT ?", (max_candidates,)
+        ).fetchall()
         conn.close()
         best, best_sim = None, 0.0
         for k, v in rows:
@@ -518,10 +604,21 @@ def cache_lookup(key_text: str, sim_threshold: float = 0.82,
                 best, best_sim = v, s
         if best is not None and best_sim >= sim_threshold:
             saved = max(0, estimate_tokens(key_text) - estimate_tokens(best))
-            _record("cache_hit", saved, "cache", inp=estimate_tokens(key_text),
-                    out=estimate_tokens(best), detail=f"similar:{round(best_sim,3)}")
-            return {"hit": True, "match": "similar", "similarity": round(best_sim, 3),
-                    "value": best, "saved_tokens": saved}
+            _record(
+                "cache_hit",
+                saved,
+                "cache",
+                inp=estimate_tokens(key_text),
+                out=estimate_tokens(best),
+                detail=f"similar:{round(best_sim, 3)}",
+            )
+            return {
+                "hit": True,
+                "match": "similar",
+                "similarity": round(best_sim, 3),
+                "value": best,
+                "saved_tokens": saved,
+            }
         return None
     except Exception:
         return None
@@ -535,8 +632,14 @@ def cache_store(key_text: str, value: str) -> Dict[str, Any]:
         conn.execute(
             "INSERT OR REPLACE INTO cache (hash, key, value, created_at, hits)"
             " VALUES (?,?,?,?,COALESCE((SELECT hits FROM cache WHERE hash=?),0))",
-            (h, _norm(key_text)[:4000], value,
-             datetime.now(timezone.utc).isoformat(timespec="seconds"), h))
+            (
+                h,
+                _norm(key_text)[:4000],
+                value,
+                datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                h,
+            ),
+        )
         conn.commit()
         conn.close()
         return {"ok": True, "hash": h[:12], "stored_chars": len(value)}
@@ -549,7 +652,8 @@ def cache_stats() -> Dict[str, Any]:
         conn = _connect(CACHE_DB)
         _init_db(conn)
         n, total_hits = conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(hits),0) FROM cache").fetchone()
+            "SELECT COUNT(*), COALESCE(SUM(hits),0) FROM cache"
+        ).fetchone()
         conn.close()
         return {"entries": n, "total_hits": total_hits}
     except Exception as e:
@@ -573,30 +677,44 @@ def _parse_messages(raw: Any) -> List[Dict[str, str]]:
         if raw.startswith("["):
             try:
                 parsed = json.loads(raw)
-                if isinstance(parsed, list) and all(isinstance(m, dict) for m in parsed):
-                    return [{"role": str(m.get("role", "user")),
-                             "content": str(m.get("content", ""))} for m in parsed]
+                if isinstance(parsed, list) and all(
+                    isinstance(m, dict) for m in parsed
+                ):
+                    return [
+                        {
+                            "role": str(m.get("role", "user")),
+                            "content": str(m.get("content", "")),
+                        }
+                        for m in parsed
+                    ]
             except (ValueError, TypeError):
                 pass
         return [{"role": "user", "content": raw}]
     if isinstance(raw, list):
-        return [{"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
-                for m in raw if isinstance(m, dict)]
+        return [
+            {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
+            for m in raw
+            if isinstance(m, dict)
+        ]
     return [{"role": "user", "content": str(raw)}]
 
 
 def _rule_compress_message(content: str) -> str:
     """消息级规则压缩:工具输出裁剪 + 重复行删除。"""
-    out = trim_tool_output(content, head_lines=TRIM_HEAD_LINES,
-                           tail_lines=TRIM_TAIL_LINES, keep_code=True)
+    out = trim_tool_output(
+        content, head_lines=TRIM_HEAD_LINES, tail_lines=TRIM_TAIL_LINES, keep_code=True
+    )
     if out["ratio"] > 0.05:
         return out["text"]
     return dedupe_repeated(content)
 
 
-def compress_context(raw: Any, keep_recent: int = KEEP_RECENT_ROUNDS,
-                     force_level: Optional[int] = None,
-                     deep: bool = False) -> Dict[str, Any]:
+def compress_context(
+    raw: Any,
+    keep_recent: int = KEEP_RECENT_ROUNDS,
+    force_level: Optional[int] = None,
+    deep: bool = False,
+) -> Dict[str, Any]:
     """分层压缩对话历史。
 
     层级:
@@ -611,9 +729,18 @@ def compress_context(raw: Any, keep_recent: int = KEEP_RECENT_ROUNDS,
 
     total_tokens = count_effective_tokens(messages)
     if total_tokens < THRESHOLD_SKIP and force_level is None:
-        return {"ok": True, "text": raw if isinstance(raw, str) else json.dumps(messages, ensure_ascii=False),
-                "original_tokens": total_tokens, "compressed_tokens": total_tokens,
-                "saved_tokens": 0, "ratio": 0.0, "level": "skip", "mode": "none"}
+        return {
+            "ok": True,
+            "text": raw
+            if isinstance(raw, str)
+            else json.dumps(messages, ensure_ascii=False),
+            "original_tokens": total_tokens,
+            "compressed_tokens": total_tokens,
+            "saved_tokens": 0,
+            "ratio": 0.0,
+            "level": "skip",
+            "mode": "none",
+        }
 
     # 实体保护:从全部内容抽取,摘要时强制保留
     full_text = "\n".join(m.get("content", "") for m in messages)
@@ -622,8 +749,8 @@ def compress_context(raw: Any, keep_recent: int = KEEP_RECENT_ROUNDS,
 
     # 分层:最近 keep_recent 轮保留原文,其余压缩
     n = len(messages)
-    recent = messages[n - keep_recent * 2:] if n > keep_recent * 2 else messages
-    older = messages[:n - keep_recent * 2] if n > keep_recent * 2 else []
+    recent = messages[n - keep_recent * 2 :] if n > keep_recent * 2 else messages
+    older = messages[: n - keep_recent * 2] if n > keep_recent * 2 else []
 
     recent_text = "\n".join("[%s] %s" % (m["role"], m["content"]) for m in recent)
 
@@ -648,15 +775,25 @@ def compress_context(raw: Any, keep_recent: int = KEEP_RECENT_ROUNDS,
             # 双通道: deep → 云端优先; 日常 → 本地
             if deep and _remote.available():
                 summary = _remote.chat(
-                    system=_SUMMARY_SYSTEM + ("\n必须保留的实体:\n" + guard if guard else ""),
-                    user="压缩以下对话历史(保留关键事实/决定/数字/代码):\n\n" + older_ruled[:20000],
-                    max_tokens=MAX_SUMMARY_TOKENS)
+                    system=_SUMMARY_SYSTEM
+                    + ("\n必须保留的实体:\n" + guard if guard else ""),
+                    user="压缩以下对话历史(保留关键事实/决定/数字/代码):\n\n"
+                    + older_ruled[:20000],
+                    max_tokens=MAX_SUMMARY_TOKENS,
+                )
                 mode = "deep"
-            if summary is None and _backend.model_ready() and (force_level is None or force_level >= 2):
+            if (
+                summary is None
+                and _backend.model_ready()
+                and (force_level is None or force_level >= 2)
+            ):
                 summary = _backend.chat(
-                    system=_SUMMARY_SYSTEM + ("\n必须保留的实体:\n" + guard if guard else ""),
-                    user="压缩以下对话历史(保留关键事实/决定/数字/代码):\n\n" + older_ruled[:20000],
-                    max_tokens=MAX_SUMMARY_TOKENS)
+                    system=_SUMMARY_SYSTEM
+                    + ("\n必须保留的实体:\n" + guard if guard else ""),
+                    user="压缩以下对话历史(保留关键事实/决定/数字/代码):\n\n"
+                    + older_ruled[:20000],
+                    max_tokens=MAX_SUMMARY_TOKENS,
+                )
             if summary:
                 compressed = "[摘要] " + _enforce_entities(summary["text"], entities)
                 level = "L2" if total_tokens < 12000 else "L3"
@@ -670,18 +807,32 @@ def compress_context(raw: Any, keep_recent: int = KEEP_RECENT_ROUNDS,
     out_tokens = estimate_tokens(out_text)
     saved = max(0, total_tokens - out_tokens)
 
-    _record("compress_context", saved, mode, total_tokens, out_tokens,
-            "level=%s entities=%d" % (level, sum(len(v) for v in entities.values())))
+    _record(
+        "compress_context",
+        saved,
+        mode,
+        total_tokens,
+        out_tokens,
+        "level=%s entities=%d" % (level, sum(len(v) for v in entities.values())),
+    )
 
-    return {"ok": True, "text": out_text,
-            "original_tokens": total_tokens, "compressed_tokens": out_tokens,
-            "saved_tokens": saved, "ratio": round(saved / total_tokens, 4) if total_tokens else 0,
-            "level": level, "mode": mode, "entities_guarded": sum(len(v) for v in entities.values())}
+    return {
+        "ok": True,
+        "text": out_text,
+        "original_tokens": total_tokens,
+        "compressed_tokens": out_tokens,
+        "saved_tokens": saved,
+        "ratio": round(saved / total_tokens, 4) if total_tokens else 0,
+        "level": level,
+        "mode": mode,
+        "entities_guarded": sum(len(v) for v in entities.values()),
+    }
 
 
 # ════════════════════════════════════════════════════════════════
 # FastMCP 工具层
 # ════════════════════════════════════════════════════════════════
+
 
 @mcp.tool()
 def health() -> Dict[str, Any]:
@@ -693,12 +844,17 @@ def health() -> Dict[str, Any]:
         "model": _backend.model,
         "model_ready": _backend.model_ready(),
         "installed_models": getattr(_backend, "models", []),
-        "remote": {"available": _remote.available(),
-                   "model": _remote.model if _remote.available() else "",
-                   "base_url": _remote.base_url if _remote.available() else ""},
+        "remote": {
+            "available": _remote.available(),
+            "model": _remote.model if _remote.available() else "",
+            "base_url": _remote.base_url if _remote.available() else "",
+        },
         "cache": cache_stats(),
-        "thresholds": {"skip": THRESHOLD_SKIP, "l2": THRESHOLD_L2,
-                       "keep_recent": KEEP_RECENT_ROUNDS},
+        "thresholds": {
+            "skip": THRESHOLD_SKIP,
+            "l2": THRESHOLD_L2,
+            "keep_recent": KEEP_RECENT_ROUNDS,
+        },
     }
 
 
@@ -706,8 +862,11 @@ def health() -> Dict[str, Any]:
 def estimate_tokens_tool(text: str) -> Dict[str, Any]:
     """估算文本 token 数(本地规则,无外部依赖)。"""
     n = estimate_tokens(text)
-    return {"text_chars": len(text), "estimated_tokens": n,
-            "cjk_chars": len(_CJK_RE.findall(text))}
+    return {
+        "text_chars": len(text),
+        "estimated_tokens": n,
+        "cjk_chars": len(_CJK_RE.findall(text)),
+    }
 
 
 @mcp.tool()
@@ -718,9 +877,12 @@ def extract_entities_tool(text: str) -> Dict[str, Any]:
 
 
 @mcp.tool()
-def trim_tool_output_tool(text: str, head_lines: int = TRIM_HEAD_LINES,
-                          tail_lines: int = TRIM_TAIL_LINES,
-                          keep_code: bool = True) -> Dict[str, Any]:
+def trim_tool_output_tool(
+    text: str,
+    head_lines: int = TRIM_HEAD_LINES,
+    tail_lines: int = TRIM_TAIL_LINES,
+    keep_code: bool = True,
+) -> Dict[str, Any]:
     """裁剪工具输出:JSON 结构化截断/文本头尾保留/代码块保护。零延迟。"""
     res = trim_tool_output(text, head_lines, tail_lines, keep_code)
     saved_tokens = estimate_tokens(text) - estimate_tokens(res["text"])
@@ -729,8 +891,9 @@ def trim_tool_output_tool(text: str, head_lines: int = TRIM_HEAD_LINES,
 
 
 @mcp.tool()
-def summarize(text: str, max_tokens: int = MAX_SUMMARY_TOKENS,
-              deep: bool = False) -> Dict[str, Any]:
+def summarize(
+    text: str, max_tokens: int = MAX_SUMMARY_TOKENS, deep: bool = False
+) -> Dict[str, Any]:
     """单段文本摘要。LLM 不可用时返回规则截断。
 
     双通道: deep=False 走本地模型(零成本); deep=True 走云端 DeepSeek(高质量,按量计费)。
@@ -742,12 +905,21 @@ def summarize(text: str, max_tokens: int = MAX_SUMMARY_TOKENS,
         hit = cache_lookup(text)
         if hit:
             saved = hit.get("saved_tokens", 0)
-            _record("summarize", saved, "cache",
-                    inp=estimate_tokens(text), out=estimate_tokens(hit["value"]),
-                    detail=f"cache_{hit.get('match')}")
-            return {"ok": True, "text": hit["value"], "mode": "cache",
-                    "match": hit.get("match"),
-                    "saved_tokens": saved}
+            _record(
+                "summarize",
+                saved,
+                "cache",
+                inp=estimate_tokens(text),
+                out=estimate_tokens(hit["value"]),
+                detail=f"cache_{hit.get('match')}",
+            )
+            return {
+                "ok": True,
+                "text": hit["value"],
+                "mode": "cache",
+                "match": hit.get("match"),
+                "saved_tokens": saved,
+            }
     entities = extract_entities(text)
     guard = entities_to_guard_text(entities)
 
@@ -755,35 +927,55 @@ def summarize(text: str, max_tokens: int = MAX_SUMMARY_TOKENS,
     res = None
     mode = "llm"
     if deep and _remote.available():
-        res = _remote.chat(system=_SUMMARY_SYSTEM + ("\n必须保留实体:\n" + guard if guard else ""),
-                           user=text[:20000], max_tokens=max_tokens)
+        res = _remote.chat(
+            system=_SUMMARY_SYSTEM + ("\n必须保留实体:\n" + guard if guard else ""),
+            user=text[:20000],
+            max_tokens=max_tokens,
+        )
         mode = "deep"
     if res is None:
         if not _backend.model_ready():
             out = trim_tool_output(text)
-            _record("summarize", estimate_tokens(text) - estimate_tokens(out["text"]), "rule")
-            return {"ok": True, "text": out["text"], "mode": "rule-fallback",
-                    "note": "本地模型未就绪,已用规则截断"}
-        res = _backend.chat(system=_SUMMARY_SYSTEM + ("\n必须保留实体:\n" + guard if guard else ""),
-                            user=text[:20000], max_tokens=max_tokens)
+            _record(
+                "summarize",
+                estimate_tokens(text) - estimate_tokens(out["text"]),
+                "rule",
+            )
+            return {
+                "ok": True,
+                "text": out["text"],
+                "mode": "rule-fallback",
+                "note": "本地模型未就绪,已用规则截断",
+            }
+        res = _backend.chat(
+            system=_SUMMARY_SYSTEM + ("\n必须保留实体:\n" + guard if guard else ""),
+            user=text[:20000],
+            max_tokens=max_tokens,
+        )
     if not res:
         out = trim_tool_output(text)
-        _record("summarize", estimate_tokens(text) - estimate_tokens(out["text"]), "rule")
+        _record(
+            "summarize", estimate_tokens(text) - estimate_tokens(out["text"]), "rule"
+        )
         return {"ok": True, "text": out["text"], "mode": "rule-fallback"}
     saved = estimate_tokens(text) - estimate_tokens(res["text"])
-    _record("summarize", max(0, saved), mode, res["prompt_tokens"], res["output_tokens"])
+    _record(
+        "summarize", max(0, saved), mode, res["prompt_tokens"], res["output_tokens"]
+    )
     final_text = _enforce_entities(res["text"], entities)
     # 1. 自动回填缓存 (下次同文/近似直接命中)
     if len(text) >= 200:
         cache_store(text, final_text)
-    return {"ok": True, "text": final_text, "mode": mode,
-            "saved_tokens": max(0, saved)}
+    return {"ok": True, "text": final_text, "mode": mode, "saved_tokens": max(0, saved)}
 
 
 @mcp.tool()
-def compress_context_tool(raw: Any, keep_recent: int = KEEP_RECENT_ROUNDS,
-                          force_level: Optional[int] = None,
-                          deep: bool = False) -> Dict[str, Any]:
+def compress_context_tool(
+    raw: Any,
+    keep_recent: int = KEEP_RECENT_ROUNDS,
+    force_level: Optional[int] = None,
+    deep: bool = False,
+) -> Dict[str, Any]:
     """分层压缩对话历史(核心工具)。
     raw: 消息列表 JSON 或纯文本。
     force_level: 1=仅规则, 2+=强制 LLM 摘要。
@@ -820,25 +1012,32 @@ def stats() -> Dict[str, Any]:
         conn = _connect(DB_PATH)
         _init_db(conn)
         total_saved, total_ops = conn.execute(
-            "SELECT COALESCE(SUM(saved_tokens),0), COUNT(*) FROM accounting").fetchone()
+            "SELECT COALESCE(SUM(saved_tokens),0), COUNT(*) FROM accounting"
+        ).fetchone()
         total_in, total_out = conn.execute(
             "SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) "
-            "FROM accounting").fetchone()
+            "FROM accounting"
+        ).fetchone()
         by_mode = conn.execute(
             "SELECT mode, COUNT(*), COALESCE(SUM(saved_tokens),0)"
-            " FROM accounting GROUP BY mode").fetchall()
+            " FROM accounting GROUP BY mode"
+        ).fetchall()
         by_op = conn.execute(
             "SELECT op, COUNT(*), COALESCE(SUM(saved_tokens),0)"
-            " FROM accounting GROUP BY op ORDER BY 3 DESC").fetchall()
+            " FROM accounting GROUP BY op ORDER BY 3 DESC"
+        ).fetchall()
         by_day = conn.execute(
             "SELECT substr(ts,1,10) AS day, COUNT(*), "
             "COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), "
             "COALESCE(SUM(saved_tokens),0) "
-            "FROM accounting GROUP BY day ORDER BY day DESC LIMIT 14").fetchall()
+            "FROM accounting GROUP BY day ORDER BY day DESC LIMIT 14"
+        ).fetchall()
         conn.close()
         total_consumed = total_in + total_out
         original_total = total_consumed + total_saved
-        save_rate = round(total_saved / original_total * 100, 1) if original_total else 0.0
+        save_rate = (
+            round(total_saved / original_total * 100, 1) if original_total else 0.0
+        )
         cost_saved = total_saved / 1e6 * COST_IN
         return {
             "total_input_tokens": total_in,
@@ -850,18 +1049,28 @@ def stats() -> Dict[str, Any]:
             "total_ops": total_ops,
             "estimated_cost_saved_yuan": round(cost_saved, 4),
             "cost_rate": "¥%s/M input, ¥%s/M output" % (COST_IN, COST_OUT),
-            "by_mode": [{"mode": m, "ops": c, "saved_tokens": s} for m, c, s in by_mode],
+            "by_mode": [
+                {"mode": m, "ops": c, "saved_tokens": s} for m, c, s in by_mode
+            ],
             "by_op": [{"op": o, "ops": c, "saved_tokens": s} for o, c, s in by_op],
-            "by_day": [{"day": d, "ops": c, "input": i, "output": o, "saved": s}
-                       for d, c, i, o, s in by_day]}
+            "by_day": [
+                {"day": d, "ops": c, "input": i, "output": o, "saved": s}
+                for d, c, i, o, s in by_day
+            ],
+        }
     except Exception as e:
         return {"error": str(e)}
 
 
 @mcp.tool()
-def record_llm_call(input_tokens: int = 0, output_tokens: int = 0,
-                    saved_tokens: int = 0, mode: str = "llm",
-                    op: str = "call", detail: str = "") -> Dict[str, Any]:
+def record_llm_call(
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    saved_tokens: int = 0,
+    mode: str = "llm",
+    op: str = "call",
+    detail: str = "",
+) -> Dict[str, Any]:
     """全量记账: 记录一次 LLM 调用消耗。供外部每次调用前后调用。
 
     input_tokens: 本次调用输入 tokens (含 history)
@@ -873,8 +1082,9 @@ def record_llm_call(input_tokens: int = 0, output_tokens: int = 0,
     """
     if input_tokens < 0 or output_tokens < 0 or saved_tokens < 0:
         return {"error": "tokens 不能为负"}
-    _record(op, saved_tokens, mode=mode, inp=input_tokens,
-            out=output_tokens, detail=detail)
+    _record(
+        op, saved_tokens, mode=mode, inp=input_tokens, out=output_tokens, detail=detail
+    )
     return stats()
 
 
@@ -896,16 +1106,21 @@ def prewarm() -> Dict[str, Any]:
         _init_db(conn)
         hits, saved = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(saved_tokens),0) FROM accounting "
-            "WHERE op='cache_hit'").fetchone()
+            "WHERE op='cache_hit'"
+        ).fetchone()
         cache_benefit = {"hits": hits or 0, "saved_tokens": saved or 0}
         conn.close()
     except Exception:
         pass
 
-    return {"ok": ok is not None, "model": _backend.model,
-            "model_ready": _backend.model_ready(), "elapsed_s": el,
-            "cache_benefit": cache_benefit,
-            "cache": cache_stats()}
+    return {
+        "ok": ok is not None,
+        "model": _backend.model,
+        "model_ready": _backend.model_ready(),
+        "elapsed_s": el,
+        "cache_benefit": cache_benefit,
+        "cache": cache_stats(),
+    }
 
 
 def weekly_report(weeks: int = 8) -> Dict[str, Any]:
@@ -920,14 +1135,23 @@ def weekly_report(weeks: int = 8) -> Dict[str, Any]:
             " SUM(input_tokens) AS inp,"
             " SUM(output_tokens) AS out"
             " FROM accounting GROUP BY wk ORDER BY wk DESC LIMIT ?",
-            (weeks,)).fetchall()
+            (weeks,),
+        ).fetchall()
         by_op = conn.execute(
             "SELECT op, COUNT(*), COALESCE(SUM(saved_tokens),0)"
-            " FROM accounting GROUP BY op ORDER BY 3 DESC").fetchall()
+            " FROM accounting GROUP BY op ORDER BY 3 DESC"
+        ).fetchall()
         conn.close()
-        series = [{"week": w, "ops": o, "saved_tokens": s,
-                   "input_tokens": i, "output_tokens": oo}
-                  for w, o, s, i, oo in rows]
+        series = [
+            {
+                "week": w,
+                "ops": o,
+                "saved_tokens": s,
+                "input_tokens": i,
+                "output_tokens": oo,
+            }
+            for w, o, s, i, oo in rows
+        ]
         total_saved = sum(s["saved_tokens"] for s in series)
         return {
             "weeks": series,
@@ -949,18 +1173,32 @@ def weekly_report_md(weeks: int = 8) -> str:
     lines.append("| 周 | 操作数 | 节省 token | 输入 token | 输出 token |")
     lines.append("|:--|--:|--:|--:|--:|")
     for w in r["weeks"]:
-        lines.append("| %s | %d | %d | %d | %d |" % (
-            w["week"], w["ops"], w["saved_tokens"],
-            w["input_tokens"], w["output_tokens"]))
+        lines.append(
+            "| %s | %d | %d | %d | %d |"
+            % (
+                w["week"],
+                w["ops"],
+                w["saved_tokens"],
+                w["input_tokens"],
+                w["output_tokens"],
+            )
+        )
     if not r["weeks"]:
         lines.append("| (暂无数据) | 0 | 0 | 0 | 0 |")
     lines.append("")
-    lines.append("**累计节省**: %s token ≈ ¥%.4f" % (
-        r["total_saved_tokens"], r["estimated_cost_saved_yuan"]))
+    lines.append(
+        "**累计节省**: %s token ≈ ¥%.4f"
+        % (r["total_saved_tokens"], r["estimated_cost_saved_yuan"])
+    )
     if r["by_op"]:
         lines.append("")
-        lines.append("**按操作**: " + " | ".join(
-            "%s×%d(省%s)" % (o["op"], o["ops"], o["saved_tokens"]) for o in r["by_op"]))
+        lines.append(
+            "**按操作**: "
+            + " | ".join(
+                "%s×%d(省%s)" % (o["op"], o["ops"], o["saved_tokens"])
+                for o in r["by_op"]
+            )
+        )
     return "\n".join(lines)
 
 
@@ -968,11 +1206,15 @@ def weekly_report_md(weeks: int = 8) -> str:
 # CLI 入口(供 PreCompact hook 等脚本直接调用)
 # ════════════════════════════════════════════════════════════════
 
+
 def _cli() -> None:
     import sys
+
     args = sys.argv[1:]
     if not args:
-        print("usage: python token_saver_mcp_server.py --cli {health|stats|summarize|trim|prewarm|weekly} [args]")
+        print(
+            "usage: python token_saver_mcp_server.py --cli {health|stats|summarize|trim|prewarm|weekly} [args]"
+        )
         return
     if args[0] == "--cli":
         args = args[1:]
@@ -999,6 +1241,7 @@ def _cli() -> None:
 
 if __name__ == "__main__":
     import sys
+
     if len(sys.argv) > 1 and sys.argv[1] == "--cli":
         _cli()
     else:

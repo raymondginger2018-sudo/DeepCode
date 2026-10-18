@@ -32,7 +32,9 @@ AUDIT = _load("skill_audit_under_test", "skill_audit.py")
 def _skill(root: Path, name: str, *, references: int = 1, payload: int = 16) -> Path:
     skill = root / name
     skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("---\nname: x\ndescription: y\n---\n", encoding="utf-8")
+    (skill / "SKILL.md").write_text(
+        "---\nname: x\ndescription: y\n---\n", encoding="utf-8"
+    )
     for index in range(references):
         (skill / f"ref{index}.md").write_text("x" * payload, encoding="utf-8")
     return skill
@@ -45,14 +47,18 @@ def _tiny_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(AUDIT, "SKILL_MAX_FILES", 2)
 
 
-def test_a_normal_skill_is_within_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_normal_skill_is_within_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(AUDIT, "ROOT", tmp_path)
     _skill(tmp_path, "small", references=1)
 
     assert AUDIT.audit_bloat([tmp_path]) == []
 
 
-def test_an_oversized_skill_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_an_oversized_skill_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(AUDIT, "ROOT", tmp_path)
     _skill(tmp_path, "fat", references=2, payload=64)
 
@@ -63,7 +69,9 @@ def test_an_oversized_skill_is_reported(tmp_path: Path, monkeypatch: pytest.Monk
     assert findings[0]["nested_git"] == []
 
 
-def test_too_many_files_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_too_many_files_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(AUDIT, "ROOT", tmp_path)
     _skill(tmp_path, "many", references=3)
 
@@ -101,7 +109,9 @@ def test_harmony_next_is_no_longer_bloated_by_a_nested_checkout(
     monkeypatch.setattr(AUDIT, "SKILL_MAX_FILES", 500)
     key = skill.relative_to(ROOT).as_posix()
 
-    findings = {finding["path"]: finding for finding in AUDIT.audit_bloat([skill.parent])}
+    findings = {
+        finding["path"]: finding for finding in AUDIT.audit_bloat([skill.parent])
+    }
 
     assert key in findings, "harmony-next still exceeds the 5 MiB budget"
     assert findings[key]["nested_git"] == []

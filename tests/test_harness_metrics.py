@@ -183,7 +183,11 @@ def test_argument_order_does_not_matter():
 
 def test_negative_tolerance_is_rejected():
     with pytest.raises(HarnessMetricsError, match="non-negative"):
-        judge_pair(_record(variant="base"), _record(variant="candidate"), capability_tolerance=-1)
+        judge_pair(
+            _record(variant="base"),
+            _record(variant="candidate"),
+            capability_tolerance=-1,
+        )
 
 
 # --------------------------------------------------------------------------
@@ -230,8 +234,12 @@ def test_roundtrip_through_dict_is_lossless():
         model=_MODEL,
         capability=CapabilityOutcome(passed=True, score=0.9, detail="5/5 checks"),
         efficiency=EfficiencySample(
-            tokens_cache_hit=10, tokens_cache_miss=20, cost_usd=0.5, turns=3,
-            tool_calls=7, wall_seconds=1.5,
+            tokens_cache_hit=10,
+            tokens_cache_miss=20,
+            cost_usd=0.5,
+            turns=3,
+            tool_calls=7,
+            wall_seconds=1.5,
         ),
         activated=True,
         notes="first firing",
@@ -272,7 +280,7 @@ def test_ledger_quarantine_reports_bad_lines(tmp_path):
     ledger = HarnessLedger(path)
     ledger.append(_record(variant="base"))
     with path.open("a", encoding="utf-8") as handle:
-        handle.write("{\"broken\": true}\n")
+        handle.write('{"broken": true}\n')
     bad = ledger.quarantine()
     assert len(bad) == 1
     assert bad[0][0] == 2
@@ -311,7 +319,9 @@ def test_mechanism_filter_isolates_experiments(tmp_path):
     ledger = HarnessLedger(tmp_path / "ledger.jsonl")
     for mechanism in ("action_fusion", "observation_pack"):
         ledger.append(_record(mechanism=mechanism, variant="base"))
-        ledger.append(_record(mechanism=mechanism, variant="candidate", tokens_miss=500))
+        ledger.append(
+            _record(mechanism=mechanism, variant="candidate", tokens_miss=500)
+        )
     assert len(ledger.pair_up("action_fusion")) == 1
     assert ledger.summary("observation_pack")["pairs"] == 1
 

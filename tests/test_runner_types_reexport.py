@@ -13,7 +13,9 @@ from core.agent_runtime import runner, runner_types
 def test_reexported_types_are_same_objects() -> None:
     assert runner.AgentRunResult is runner_types.AgentRunResult
     assert runner._SamplingLimit is runner_types._SamplingLimit
-    assert runner._build_precompact_checkpoint is runner_types._build_precompact_checkpoint
+    assert (
+        runner._build_precompact_checkpoint is runner_types._build_precompact_checkpoint
+    )
 
 
 def test_agent_run_spec_still_resident_in_runner() -> None:

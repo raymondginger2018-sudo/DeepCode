@@ -196,7 +196,10 @@ def test_receipt_serialises_for_a_ledger():
     payload = verify_reduction(reduce_log(original), original).to_dict()
     assert payload["verified"] is True
     assert isinstance(payload["retained_lines"], list)
-    assert payload["retained_count"] + payload["omitted_count"] == payload["original_lines"]
+    assert (
+        payload["retained_count"] + payload["omitted_count"]
+        == payload["original_lines"]
+    )
 
 
 # --------------------------------------------------------------------------

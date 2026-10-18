@@ -170,7 +170,9 @@ def test_failure_stops_the_sequence_by_default():
 
 def test_continue_on_error_runs_the_rest():
     recorder = _Recorder({"two": lambda: _ok("boom", code=1)})
-    outcome = _run(recorder, _steps("one", "two", "three"), run_kwargs={"stop_on_error": False})
+    outcome = _run(
+        recorder, _steps("one", "two", "three"), run_kwargs={"stop_on_error": False}
+    )
     assert outcome.contract == CONTRACT_OK
     assert outcome.stopped_at is None
     assert recorder.seen == [("one", None), ("two", None), ("three", None)]
@@ -259,7 +261,9 @@ def test_executor_exception_becomes_an_attributed_error():
 
 
 def test_nonzero_exit_without_error_flag_still_counts_as_failure():
-    recorder = _Recorder({"x": lambda: ToolResult("out", is_error=False, metadata={"exit_code": 2})})
+    recorder = _Recorder(
+        {"x": lambda: ToolResult("out", is_error=False, metadata={"exit_code": 2})}
+    )
     outcome = _run(recorder, _steps("x"))
     assert outcome.steps[0].is_error is False
     assert not outcome.steps[0].ok
@@ -287,7 +291,12 @@ def test_per_step_output_is_truncated_and_flagged():
 
 def test_total_output_budget_is_shared_across_steps():
     recorder = _Recorder({f"s{i}": lambda: _ok("z" * 1_000) for i in range(4)})
-    outcome = _run(recorder, _steps("s0", "s1", "s2", "s3"), max_total_chars=250, max_step_chars=1_000)
+    outcome = _run(
+        recorder,
+        _steps("s0", "s1", "s2", "s3"),
+        max_total_chars=250,
+        max_step_chars=1_000,
+    )
     assert outcome.output_chars <= 250
     # Every step keeps some evidence: the budget is shared, not first-come.
     assert all(step.output for step in outcome.steps)
@@ -305,7 +314,9 @@ def test_render_is_bounded():
     outcome = _run(
         recorder, _steps("s0", "s1", "s2"), max_total_chars=600, max_step_chars=600
     )
-    assert len(outcome.render(max_chars=600)) <= 600 + len("\n...[run_steps output truncated]")
+    assert len(outcome.render(max_chars=600)) <= 600 + len(
+        "\n...[run_steps output truncated]"
+    )
 
 
 def test_invalid_bounds_are_rejected():
@@ -419,9 +430,7 @@ def test_tool_executes_a_sequence_end_to_end():
     import asyncio
 
     bash = _StubBash()
-    result = asyncio.run(
-        RunStepsTool(bash).execute(steps=["pytest -q", "ruff check"])
-    )
+    result = asyncio.run(RunStepsTool(bash).execute(steps=["pytest -q", "ruff check"]))
     assert result.is_error is False
     assert result.metadata["contract"] == CONTRACT_OK
     assert result.metadata["executed"] == 2
@@ -440,7 +449,9 @@ def test_tool_returns_an_error_result_for_bad_arguments():
 def test_tool_surfaces_a_blocked_step_as_an_error_result():
     import asyncio
 
-    blocked = ToolResult("Error: command blocked by policy screen (destructive)", is_error=True)
+    blocked = ToolResult(
+        "Error: command blocked by policy screen (destructive)", is_error=True
+    )
     bash = _StubBash({"rm -rf /": blocked})
     result = asyncio.run(
         RunStepsTool(bash).execute(steps=["rm -rf /", "echo still-here"])
@@ -456,9 +467,7 @@ def test_tool_coerces_a_non_boolean_stop_on_error():
     import asyncio
 
     bash = _StubBash()
-    result = asyncio.run(
-        RunStepsTool(bash).execute(steps=["a"], stop_on_error="yes")
-    )
+    result = asyncio.run(RunStepsTool(bash).execute(steps=["a"], stop_on_error="yes"))
     assert result.metadata["contract"] == CONTRACT_OK
 
 
@@ -490,7 +499,11 @@ def test_run_steps_is_registered_and_shares_the_bash_instance(tmp_path):
     from core.harness.tools import default_coding_tools
 
     registry = default_coding_tools(str(tmp_path))
-    names = registry.tool_names if isinstance(registry.tool_names, list) else registry.tool_names()
+    names = (
+        registry.tool_names
+        if isinstance(registry.tool_names, list)
+        else registry.tool_names()
+    )
     assert "run_steps" in names
     bash = registry.get("bash")
     tool = registry.get("run_steps")

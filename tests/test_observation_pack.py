@@ -55,18 +55,18 @@ def test_gate_packs_oversized_payloads_on_first_sight():
 
 def test_gate_keeps_mid_size_first_sight_inline():
     """The whole point: no demonstrated reuse, no pointer."""
-    decision = LifetimeValueGate(min_chars=100, force_chars=5000, repeat_threshold=2).decide(
-        "x" * 300, seen_count=1
-    )
+    decision = LifetimeValueGate(
+        min_chars=100, force_chars=5000, repeat_threshold=2
+    ).decide("x" * 300, seen_count=1)
     assert not decision.should_pack
     assert "no demonstrated reuse" in decision.reasons[0]
 
 
 def test_gate_packs_mid_size_recurring_payload():
     """Recurrence is the non-oracle evidence of lifetime value."""
-    decision = LifetimeValueGate(min_chars=100, force_chars=5000, repeat_threshold=2).decide(
-        "x" * 300, seen_count=2
-    )
+    decision = LifetimeValueGate(
+        min_chars=100, force_chars=5000, repeat_threshold=2
+    ).decide("x" * 300, seen_count=2)
     assert decision.should_pack
     assert "lifetime value" in decision.reasons[0]
 
@@ -147,7 +147,9 @@ def test_identical_payloads_share_one_handle(store: ObservationPackStore):
     assert len(list(store.objects_dir.iterdir())) == 1
 
 
-def test_recurring_mid_size_payload_packs_only_on_second_sighting(store: ObservationPackStore):
+def test_recurring_mid_size_payload_packs_only_on_second_sighting(
+    store: ObservationPackStore,
+):
     # 152 chars: above min_chars (50), below force_chars (200).
     payload = _body(3)
     assert 50 <= len(payload) < 200
@@ -173,7 +175,9 @@ def test_pack_returns_none_when_store_is_unwritable(tmp_path):
     """Fail closed: the caller keeps the text, so declining beats raising."""
     blocker = tmp_path / "packs"
     blocker.write_text("i am a file, not a directory", encoding="utf-8")
-    store = ObservationPackStore(blocker, gate=LifetimeValueGate(min_chars=1, force_chars=2))
+    store = ObservationPackStore(
+        blocker, gate=LifetimeValueGate(min_chars=1, force_chars=2)
+    )
     assert store.pack("x" * 500) is None
 
 
@@ -264,7 +268,9 @@ def test_read_lines_returns_exact_range(store: ObservationPackStore):
     assert (page.first_line, page.last_line) == (5, 7)
 
 
-def test_read_lines_clamps_past_the_end_and_rejects_bad_ranges(store: ObservationPackStore):
+def test_read_lines_clamps_past_the_end_and_rejects_bad_ranges(
+    store: ObservationPackStore,
+):
     packed = store.pack(_body(10))
     assert packed is not None
     assert store.read_lines(packed.handle, 9, 999).last_line == 10
@@ -288,7 +294,9 @@ def test_line_count_matches_content(store: ObservationPackStore):
 def test_corrupted_object_is_detected_on_read(store: ObservationPackStore):
     packed = store.pack(_body(30))
     assert packed is not None
-    (store.objects_dir / f"{packed.digest}.txt").write_text("tampered", encoding="utf-8")
+    (store.objects_dir / f"{packed.digest}.txt").write_text(
+        "tampered", encoding="utf-8"
+    )
     with pytest.raises(ObservationPackCorrupt, match="is corrupt"):
         store.load(packed.handle)
     assert store.verify(packed.handle) is False
@@ -358,13 +366,19 @@ def _tool_message(content: str) -> dict:
     return {"role": "tool", "tool_call_id": "c1", "name": "bash", "content": content}
 
 
-def test_masking_replaces_superseded_observation_with_pointer(store: ObservationPackStore):
+def test_masking_replaces_superseded_observation_with_pointer(
+    store: ObservationPackStore,
+):
     old = _body(60)
     new = _body(60).replace("line 0001", "line 0001-CHANGED")
     store.pack(old)
     tracker = SupersessionTracker()
-    tracker.observe("file:app.py", __import__("hashlib").sha256(old.encode()).hexdigest())
-    tracker.observe("file:app.py", __import__("hashlib").sha256(new.encode()).hexdigest())
+    tracker.observe(
+        "file:app.py", __import__("hashlib").sha256(old.encode()).hexdigest()
+    )
+    tracker.observe(
+        "file:app.py", __import__("hashlib").sha256(new.encode()).hexdigest()
+    )
 
     messages = [_tool_message(old), _tool_message(new)]
     result = apply_selective_masking(messages, store=store, tracker=tracker)

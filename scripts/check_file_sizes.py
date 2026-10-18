@@ -25,7 +25,16 @@ DEFAULT_LIMIT = 1200
 
 def _tracked_python_files() -> list[str]:
     out = subprocess.run(
-        ["git", "-C", str(ROOT), "-c", f"safe.directory={ROOT}", "ls-files", "-z", "*.py"],
+        [
+            "git",
+            "-C",
+            str(ROOT),
+            "-c",
+            f"safe.directory={ROOT}",
+            "ls-files",
+            "-z",
+            "*.py",
+        ],
         capture_output=True,
         text=True,
         encoding="utf-8",

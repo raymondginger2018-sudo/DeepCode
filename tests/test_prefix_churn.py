@@ -97,7 +97,9 @@ def test_identical_prefix_is_append_only_and_fully_cacheable():
 
 
 def test_growing_history_is_append_only():
-    report = observe_prefix(_segments("a", "b"), _segments("a", "b", "c"), rate_card=CARD)
+    report = observe_prefix(
+        _segments("a", "b"), _segments("a", "b", "c"), rate_card=CARD
+    )
     assert report.append_only
     assert report.stable_segments == 2
     assert report.churned_tokens == 0
@@ -126,7 +128,9 @@ def test_head_divergence_is_flagged():
 
 
 def test_rewriting_the_prefix_costs_more_than_appending():
-    appended = observe_prefix(_segments("a", "b"), _segments("a", "b", "c"), rate_card=CARD)
+    appended = observe_prefix(
+        _segments("a", "b"), _segments("a", "b", "c"), rate_card=CARD
+    )
     rewritten = observe_prefix(
         _segments("a", "b", "c"), _segments("a", "b", "d"), rate_card=CARD
     )
@@ -169,7 +173,9 @@ def test_tracker_compares_consecutive_requests():
     tracker = PrefixChurnTracker(rate_card=CARD)
     tracker.observe(_msgs("a", "b"))  # baselined
     first = tracker.observe(_msgs("a", "b", "c"))  # append: baseline advances
-    second = tracker.observe(_msgs("a", "b", "d"))  # diverges from the advanced baseline
+    second = tracker.observe(
+        _msgs("a", "b", "d")
+    )  # diverges from the advanced baseline
     assert first is not None and first.append_only
     assert second is not None
     assert second.diverged_at == 2
@@ -243,9 +249,7 @@ def test_classify_head_churn_advises_tail_placement():
 
 
 def test_classify_body_rewrite_is_not_flagged_as_broken():
-    reports = [
-        observe_prefix(_segments("a", "b"), _segments("a", "c"), rate_card=CARD)
-    ]
+    reports = [observe_prefix(_segments("a", "b"), _segments("a", "c"), rate_card=CARD)]
     verdict = classify_churn(reports)
     assert verdict["verdict"] == "body_rewrite"
     assert "Expected in moderation" in verdict["advice"]
@@ -307,7 +311,10 @@ def test_volatile_developer_context_would_bust_the_head():
     """
     from core.agent_runtime.runner import AgentRunner
 
-    history = [{"role": "system", "content": "you are deepcode"}, {"role": "user", "content": "task"}]
+    history = [
+        {"role": "system", "content": "you are deepcode"},
+        {"role": "user", "content": "task"},
+    ]
     volatile = AgentRunner._with_transient_context(
         history, ({"role": "developer", "content": "now: 12:00:01"},)
     )
@@ -344,9 +351,15 @@ def test_stable_head_and_changing_tail_is_the_cheap_shape():
         ({"role": "user", "content": "ctx 1"},),
     )
     second = AgentRunner._with_transient_context(
-        [*system, {"role": "user", "content": "task 1"}, {"role": "assistant", "content": "a"}],
+        [
+            *system,
+            {"role": "user", "content": "task 1"},
+            {"role": "assistant", "content": "a"},
+        ],
         ({"role": "user", "content": "ctx 2"},),
     )
-    report = observe_prefix(segment_messages(first), segment_messages(second), rate_card=CARD)
+    report = observe_prefix(
+        segment_messages(first), segment_messages(second), rate_card=CARD
+    )
     assert not report.head_diverged
     assert report.stable_tokens > 0

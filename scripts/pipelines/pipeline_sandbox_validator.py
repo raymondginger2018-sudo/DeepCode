@@ -21,7 +21,8 @@ Hook 配置:
     "timeout": 15
   }]
 """
-import sys, json
+
+import sys
 from pathlib import Path
 
 VALIDATORS = {
@@ -67,12 +68,12 @@ def validate_file(filepath: str) -> dict:
         # 安全执行验证 - 使用受限的沙箱环境
         import subprocess
         import tempfile
-        
+
         # 创建临时文件存储验证代码
-        with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
             f.write(code)
             temp_file = f.name
-        
+
         try:
             # 使用 subprocess 执行，限制权限
             result = subprocess.run(
@@ -80,16 +81,25 @@ def validate_file(filepath: str) -> dict:
                 capture_output=True,
                 text=True,
                 timeout=10,  # 10秒超时
-                env={"PATH": "/usr/bin:/bin", "HOME": tempfile.gettempdir()}  # 最小环境
+                env={
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": tempfile.gettempdir(),
+                },  # 最小环境
             )
-            
+
             if result.returncode == 0:
                 return {"ok": True, "file": filepath, "validator": suffix}
             else:
-                return {"ok": False, "file": filepath, "error": result.stderr, "validator": suffix}
+                return {
+                    "ok": False,
+                    "file": filepath,
+                    "error": result.stderr,
+                    "validator": suffix,
+                }
         finally:
             # 清理临时文件
             import os
+
             os.unlink(temp_file)
     except Exception as e:
         return {"ok": False, "file": filepath, "error": str(e), "validator": suffix}
@@ -106,7 +116,9 @@ def main():
     if result["ok"]:
         sys.stderr.write(f"[validator] PASS: {Path(filepath).name}\n")
     else:
-        sys.stderr.write(f"[validator] FAIL: {Path(filepath).name} -- {result.get('error', 'unknown')}\n")
+        sys.stderr.write(
+            f"[validator] FAIL: {Path(filepath).name} -- {result.get('error', 'unknown')}\n"
+        )
         sys.exit(1)
 
 

@@ -90,10 +90,16 @@ class StepRequest:
         return self.label or self.command
 
     def to_dict(self) -> dict[str, Any]:
-        return {"command": self.command, "label": self.label, "timeout_s": self.timeout_s}
+        return {
+            "command": self.command,
+            "label": self.label,
+            "timeout_s": self.timeout_s,
+        }
 
 
-def parse_steps(raw: Any, *, max_steps: int = DEFAULT_MAX_STEPS) -> tuple[StepRequest, ...]:
+def parse_steps(
+    raw: Any, *, max_steps: int = DEFAULT_MAX_STEPS
+) -> tuple[StepRequest, ...]:
     """Parse the model-supplied step list, or explain why it is unusable.
 
     Fails closed on anything unexpected. A step list is a *request for a sequence
@@ -105,7 +111,9 @@ def parse_steps(raw: Any, *, max_steps: int = DEFAULT_MAX_STEPS) -> tuple[StepRe
     if not raw:
         raise ValueError("steps must not be empty")
     if len(raw) > max_steps:
-        raise ValueError(f"steps must contain at most {max_steps} entries, got {len(raw)}")
+        raise ValueError(
+            f"steps must contain at most {max_steps} entries, got {len(raw)}"
+        )
 
     steps: list[StepRequest] = []
     for index, entry in enumerate(raw, start=1):
@@ -184,7 +192,9 @@ class FusionOutcome:
 
     @property
     def failed_step(self) -> StepOutcome | None:
-        return next((step for step in self.steps if not step.ok and not step.skipped), None)
+        return next(
+            (step for step in self.steps if not step.ok and not step.skipped), None
+        )
 
     @property
     def ok(self) -> bool:
@@ -218,11 +228,19 @@ class FusionOutcome:
         blocks: list[str] = []
         for step in self.steps:
             if step.skipped:
-                blocks.append(f"--- step {step.index} [skipped] {step.label or step.command} ---")
+                blocks.append(
+                    f"--- step {step.index} [skipped] {step.label or step.command} ---"
+                )
                 continue
-            status = f"exit {step.exit_code}" if step.exit_code is not None else "no exit code"
+            status = (
+                f"exit {step.exit_code}"
+                if step.exit_code is not None
+                else "no exit code"
+            )
             suffix = " [output truncated]" if step.truncated else ""
-            blocks.append(f"--- step {step.index} [{status}]{suffix} {step.command} ---")
+            blocks.append(
+                f"--- step {step.index} [{status}]{suffix} {step.command} ---"
+            )
             if step.output:
                 blocks.append(step.output)
 
@@ -510,7 +528,9 @@ class RunStepsTool(Tool):
         try:
             steps = parse_steps(kwargs.get("steps"), max_steps=self._fusion.max_steps)
         except ValueError as exc:
-            return ToolResult(f"Error: {exc}", is_error=True, metadata={"contract": "invalid"})
+            return ToolResult(
+                f"Error: {exc}", is_error=True, metadata={"contract": "invalid"}
+            )
 
         stop_on_error = kwargs.get("stop_on_error", True)
         if not isinstance(stop_on_error, bool):

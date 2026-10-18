@@ -74,11 +74,7 @@ def _load_api_key() -> str:
     if settings_file.exists():
         try:
             data = json.loads(settings_file.read_text(encoding="utf-8"))
-            env = (
-                data.get("mcpServers", {})
-                .get("router-mcp", {})
-                .get("env", {})
-            )
+            env = data.get("mcpServers", {}).get("router-mcp", {}).get("env", {})
             key = str(env.get("DEEPSEEK_API_KEY", "")).strip()
             if key:
                 return key
@@ -90,7 +86,10 @@ def _load_api_key() -> str:
 
 _api_key = _load_api_key()
 if not _api_key:
-    print("[router-gateway] FATAL: DEEPSEEK_API_KEY 未找到（环境变量 / C:/DEEPCODE/.env / settings.json）", flush=True)
+    print(
+        "[router-gateway] FATAL: DEEPSEEK_API_KEY 未找到（环境变量 / C:/DEEPCODE/.env / settings.json）",
+        flush=True,
+    )
     sys.exit(1)
 os.environ.setdefault("DEEPSEEK_API_KEY", _api_key)
 
@@ -129,7 +128,11 @@ def _last_user_text(messages: list) -> str:
         if isinstance(content, str):
             return content
         if isinstance(content, list):
-            parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"]
+            parts = [
+                b.get("text", "")
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "text"
+            ]
             return "".join(parts)
     return ""
 
@@ -159,7 +162,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
     ALLOWED_IPS = {"127.0.0.1", "::1"}
     # 需要验证的 API 密钥（从环境变量读取）
     REQUIRED_API_KEY = os.environ.get("ROUTER_GATEWAY_API_KEY")
-    
+
     # ---- 工具方法 ----
 
     def _json_response(self, status: int, payload: dict) -> None:
@@ -175,21 +178,33 @@ class GatewayHandler(BaseHTTPRequestHandler):
         # 检查客户端 IP
         client_ip = self.client_address[0]
         if client_ip not in self.ALLOWED_IPS:
-            logger.warning(f"未授权的 IP 访问: {client_ip}")
+            print(
+                f"[router-gateway] WARN 未授权的 IP 访问: {client_ip}",
+                file=sys.stderr,
+                flush=True,
+            )
             return False
-        
+
         # 检查 API 密钥（如果配置了）
         if self.REQUIRED_API_KEY:
             auth_header = self.headers.get("Authorization", "")
             if not auth_header.startswith("Bearer "):
-                logger.warning("缺少 Authorization 头")
+                print(
+                    "[router-gateway] WARN 缺少 Authorization 头",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 return False
-            
+
             token = auth_header[7:]  # 去掉 "Bearer " 前缀
             if token != self.REQUIRED_API_KEY:
-                logger.warning("API 密钥验证失败")
+                print(
+                    "[router-gateway] WARN API 密钥验证失败",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 return False
-        
+
         return True
 
     def _proxy(self, payload: dict) -> None:
@@ -197,7 +212,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
         headers = {
             "Authorization": f"Bearer {API_KEY}",
             "Content-Type": "application/json",
-            "Accept": payload.get("stream", False) and "text/event-stream" or "application/json",
+            "Accept": payload.get("stream", False)
+            and "text/event-stream"
+            or "application/json",
         }
         try:
             with httpx.Client(timeout=None) as client:
@@ -208,7 +225,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     headers=headers,
                 ) as resp:
                     self.send_response(resp.status_code)
-                    self.send_header("Content-Type", resp.headers.get("content-type", "application/json"))
+                    self.send_header(
+                        "Content-Type",
+                        resp.headers.get("content-type", "application/json"),
+                    )
                     self.send_header("Cache-Control", "no-cache")
                     self.end_headers()
                     for chunk in resp.iter_bytes():
@@ -216,7 +236,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
         except Exception as e:  # noqa: BLE001 — 响应头已发出，只能尽力补写错误
             try:
-                err = json.dumps({"error": {"message": str(e)[:300]}}, ensure_ascii=False).encode("utf-8")
+                err = json.dumps(
+                    {"error": {"message": str(e)[:300]}}, ensure_ascii=False
+                ).encode("utf-8")
                 self.wfile.write(b"\n\ndata: " + err + b"\n\n")
             except Exception:  # noqa: BLE001
                 pass
@@ -227,28 +249,52 @@ class GatewayHandler(BaseHTTPRequestHandler):
         # 健康检查端点不需要鉴权
         path = urlparse(self.path).path
         if path == "/healthz":
-            self._json_response(200, {"status": "ok", "service": "router-mcp-gateway", "port": PORT})
+            self._json_response(
+                200, {"status": "ok", "service": "router-mcp-gateway", "port": PORT}
+            )
             return
-        
+
         # 其他端点需要鉴权
         if not self._check_auth():
-            self._json_response(401, {"error": {"message": "未授权访问", "type": "authentication_error"}})
+            self._json_response(
+                401,
+                {"error": {"message": "未授权访问", "type": "authentication_error"}},
+            )
             return
-        
+
         if path == "/v1/models":
             self._json_response(200, {"object": "list", "data": _GATEWAY_MODELS})
         else:
-            self._json_response(404, {"error": {"message": f"not found: {path}", "type": "invalid_request_error"}})
+            self._json_response(
+                404,
+                {
+                    "error": {
+                        "message": f"not found: {path}",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
         if path != "/v1/chat/completions":
-            self._json_response(404, {"error": {"message": f"not found: {path}", "type": "invalid_request_error"}})
+            self._json_response(
+                404,
+                {
+                    "error": {
+                        "message": f"not found: {path}",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
             return
 
         # 检查鉴权
         if not self._check_auth():
-            self._json_response(401, {"error": {"message": "未授权访问", "type": "authentication_error"}})
+            self._json_response(
+                401,
+                {"error": {"message": "未授权访问", "type": "authentication_error"}},
+            )
             return
 
         length = int(self.headers.get("Content-Length", 0) or 0)
@@ -261,13 +307,33 @@ class GatewayHandler(BaseHTTPRequestHandler):
                 text = raw.decode("gbk")
                 payload = json.loads(text)
             except (json.JSONDecodeError, UnicodeDecodeError, ValueError):
-                self._json_response(400, {"error": {"message": "invalid JSON body", "type": "invalid_request_error"}})
+                self._json_response(
+                    400,
+                    {
+                        "error": {
+                            "message": "invalid JSON body",
+                            "type": "invalid_request_error",
+                        }
+                    },
+                )
                 return
         if not isinstance(payload, dict):
-            self._json_response(400, {"error": {"message": "body must be a JSON object", "type": "invalid_request_error"}})
+            self._json_response(
+                400,
+                {
+                    "error": {
+                        "message": "body must be a JSON object",
+                        "type": "invalid_request_error",
+                    }
+                },
+            )
             return
 
-        messages = payload.get("messages", []) if isinstance(payload.get("messages"), list) else []
+        messages = (
+            payload.get("messages", [])
+            if isinstance(payload.get("messages"), list)
+            else []
+        )
         request_model = payload.get("model", "auto")
         resolved = resolve_model(request_model, messages)
         wire_model = MODEL_ID_MAP.get(resolved, resolved)
@@ -295,7 +361,10 @@ class GatewayHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), GatewayHandler)
-    print(f"[router-gateway] listening on http://{HOST}:{PORT} (backend={DEEPSEEK_BASE})", flush=True)
+    print(
+        f"[router-gateway] listening on http://{HOST}:{PORT} (backend={DEEPSEEK_BASE})",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

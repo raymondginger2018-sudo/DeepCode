@@ -64,7 +64,9 @@ def analyze_llm(path: Path, top: int = 15) -> None:
         print(f"[skip] {path} not found")
         return
     rows = []
-    for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+    for lineno, line in enumerate(
+        path.read_text(encoding="utf-8", errors="replace").splitlines(), 1
+    ):
         if not line.strip():
             continue
         try:
@@ -109,10 +111,7 @@ def analyze_llm(path: Path, top: int = 15) -> None:
     gaps.sort(reverse=True)
     print("\n-- largest inter-request gaps >5s (stall BETWEEN model calls) --")
     for gap, prev, nxt in gaps[:top]:
-        print(
-            f"  {gap:>7.1f} s  after {prev['ts']} ({prev['status']}) -> "
-            f"{nxt['ts']}"
-        )
+        print(f"  {gap:>7.1f} s  after {prev['ts']} ({prev['status']}) -> {nxt['ts']}")
     if not gaps:
         print("  none")
 
@@ -128,9 +127,7 @@ def grep_perf(paths: list[Path]) -> None:
         for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
             m = PERF_HOOK_RE.search(line)
             if m:
-                found_hooks.append(
-                    (int(m.group(4)), m.group(1), m.group(3), path.name)
-                )
+                found_hooks.append((int(m.group(4)), m.group(1), m.group(3), path.name))
                 continue
             m = PERF_HOOK_EVENT_RE.search(line)
             if m:

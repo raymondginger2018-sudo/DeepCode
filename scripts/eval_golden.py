@@ -45,7 +45,14 @@ DEFAULT_TASKS = [
 
 
 def _run_command(task: dict, work_dir: Path, timeout_s: int) -> dict:
-    cmd = [sys.executable, "-m", "cli.loop_cli", task["prompt"], "--workspace", str(work_dir)]
+    cmd = [
+        sys.executable,
+        "-m",
+        "cli.loop_cli",
+        task["prompt"],
+        "--workspace",
+        str(work_dir),
+    ]
     cmd += ["--trust"]  # ephemeral golden workspaces are trusted for the run
     if task.get("token_budget"):
         cmd += ["--token-budget", str(task["token_budget"])]
@@ -100,7 +107,9 @@ def main() -> int:
     results = []
     for task in tasks:
         if dry_run:
-            print(f"[dry-run] {task['id']}: python -m cli.loop_cli ... --workspace <tmp>")
+            print(
+                f"[dry-run] {task['id']}: python -m cli.loop_cli ... --workspace <tmp>"
+            )
             continue
         with tempfile.TemporaryDirectory(prefix="dc-golden-") as tmp:
             result = _run_command(task, Path(tmp), timeout_s=600)
@@ -111,7 +120,11 @@ def main() -> int:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         existing = []
         if out_path.is_file():
-            existing = [json.loads(line) for line in out_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            existing = [
+                json.loads(line)
+                for line in out_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
         existing.extend(results)
         out_path.write_text(
             "\n".join(json.dumps(r, ensure_ascii=False) for r in existing) + "\n",

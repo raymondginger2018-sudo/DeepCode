@@ -249,7 +249,9 @@ def verify_reduction(
         previous_end = max(previous_end, end)
 
     # V4: accounting — nothing may be dropped without being declared.
-    accounted = len(parsed.retained) + sum(end - start + 1 for start, end in parsed.elisions)
+    accounted = len(parsed.retained) + sum(
+        end - start + 1 for start, end in parsed.elisions
+    )
     if accounted != total:
         failures.append(
             f"V4 accounting: {len(parsed.retained)} retained + "
@@ -468,11 +470,15 @@ class EvidencePreservingReducer:
             if packed is not None:
                 reasons.append(f"original archived as {packed.handle}")
             else:
-                reasons.append("original not archived (gate declined or store unwritable)")
+                reasons.append(
+                    "original not archived (gate declined or store unwritable)"
+                )
 
         # A single line of text has no internal redundancy to exploit.
         if "\n" not in text:
-            return self._refuse(text, reasons, packed, "single-line input: no elision possible")
+            return self._refuse(
+                text, reasons, packed, "single-line input: no elision possible"
+            )
 
         produced, error = self._produce(text)
         if error:

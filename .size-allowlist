@@ -25,3 +25,4 @@ core/config.py  # 1275 [2026-10-07: HKUDS v2.3.0 merge 上游侧增长（pre-mer
 core/events/session.py  # 1248 [2026-10-07: HKUDS v2.3.0 merge 新增的上游文件，先记录后拆]
 cli/tui/app.py  # 1346 [HKUDS v2.3.1 merge 带入的上游 TUI 文件，先记录后拆]
 core/sessions/store.py  # 1208 [2026-10-18: upstream/main merge 上游 run-lease 增长（pre-merge 1038 行），先记录后拆]
+core/mcp_servers/token_saver_mcp_server.py  # 1248 [2026-10-18: HEAD 版 1005 行合规，ruff-format 强制重排长行后 1248（无新增逻辑），先记录后拆]

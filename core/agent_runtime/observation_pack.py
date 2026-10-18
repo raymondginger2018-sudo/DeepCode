@@ -350,7 +350,9 @@ class ObservationPackStore:
         cached = self._counts.get(digest)
         if cached is not None:
             return cached
-        observed = sum(1 for record in self._iter_index() if record.get("digest") == digest)
+        observed = sum(
+            1 for record in self._iter_index() if record.get("digest") == digest
+        )
         self._counts[digest] = observed
         return observed
 
@@ -691,4 +693,6 @@ def apply_selective_masking(
         masked += 1
         reclaimed += len(content) - len(pointer)
 
-    return MaskedHistory(updated if updated is not None else list(messages), masked, reclaimed)
+    return MaskedHistory(
+        updated if updated is not None else list(messages), masked, reclaimed
+    )

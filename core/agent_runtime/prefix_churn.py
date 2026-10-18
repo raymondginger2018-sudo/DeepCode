@@ -64,7 +64,11 @@ def estimate_tokens(value: Any) -> int:
     """
     if value is None:
         return 0
-    text = value if isinstance(value, str) else json.dumps(value, sort_keys=True, default=str)
+    text = (
+        value
+        if isinstance(value, str)
+        else json.dumps(value, sort_keys=True, default=str)
+    )
     if not text:
         return 0
     return max(1, len(text) // CHARS_PER_TOKEN)
@@ -90,7 +94,11 @@ class CacheRateCard:
     miss_multiplier: float = 1.0
 
     def __post_init__(self) -> None:
-        for name in ("cache_write_multiplier", "cache_read_multiplier", "miss_multiplier"):
+        for name in (
+            "cache_write_multiplier",
+            "cache_read_multiplier",
+            "miss_multiplier",
+        ):
             if getattr(self, name) < 0:
                 raise ValueError(f"{name} must be non-negative")
         if self.miss_multiplier <= 0:
@@ -131,7 +139,9 @@ class Segment:
 
 
 def _digest(payload: Any) -> str:
-    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8", "replace")
+    encoded = json.dumps(payload, sort_keys=True, default=str).encode(
+        "utf-8", "replace"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -264,9 +274,7 @@ def observe_prefix(
         + card.miss_cost(new_tokens)
     )
     # Without: every token of the current request is a miss.
-    cost_without_cache = card.miss_cost(
-        sum(segment.tokens for segment in current)
-    )
+    cost_without_cache = card.miss_cost(sum(segment.tokens for segment in current))
 
     diverged_at = stable if stable < min(len(previous), len(current)) else None
     diverged_role = None
@@ -316,7 +324,9 @@ class PrefixChurnTracker:
         """Fingerprint *messages* and compare with the session baseline."""
         segments = segment_messages(
             messages,
-            tool_signature=self.tool_signature if tool_signature is None else tool_signature,
+            tool_signature=self.tool_signature
+            if tool_signature is None
+            else tool_signature,
         )
         if self._baseline is None:
             self._baseline = segments
@@ -344,7 +354,9 @@ class PrefixChurnTracker:
             "observed": len(self._reports),
             "append_only_turns": append_only,
             "stable_fraction": append_only / len(self._reports),
-            "head_divergences": sum(1 for report in self._reports if report.head_diverged),
+            "head_divergences": sum(
+                1 for report in self._reports if report.head_diverged
+            ),
             "cache_saving": round(sum(r.cache_saving for r in self._reports), 3),
             "saving_fraction": round(
                 sum(r.cache_saving for r in self._reports)

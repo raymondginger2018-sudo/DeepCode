@@ -6,6 +6,7 @@ Usage:
     python scripts/sync_mcp_config.py          # Sync to settings.json and .mcp.json
     python scripts/sync_mcp_config.py --check  # Check consistency only
 """
+
 import json
 import os
 import re
@@ -51,6 +52,7 @@ def _load_dotenv(path):
 def _resolve_env_refs(value):
     """Recursively resolve ${VAR} references from environment variables."""
     if isinstance(value, str):
+
         def _replace(match):
             name = match.group(1)
             val = os.environ.get(name)
@@ -58,6 +60,7 @@ def _resolve_env_refs(value):
                 print(f"  [WARN] Env var '${{{name}}}' not set, keeping as-is")
                 return match.group(0)
             return val
+
         return _ENV_REF_PATTERN.sub(_replace, value)
     if isinstance(value, dict):
         return {k: _resolve_env_refs(v) for k, v in value.items()}

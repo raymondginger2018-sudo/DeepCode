@@ -92,7 +92,11 @@ class ModelIdentity:
     effort: str = ""
 
     def key(self) -> tuple[str, str, str]:
-        return (self.provider.strip().lower(), self.model.strip().lower(), self.effort.strip().lower())
+        return (
+            self.provider.strip().lower(),
+            self.model.strip().lower(),
+            self.effort.strip().lower(),
+        )
 
     def __post_init__(self) -> None:
         if not self.provider.strip() or not self.model.strip():
@@ -141,11 +145,15 @@ class EfficiencySample:
         for name in ("tokens_cache_hit", "tokens_cache_miss", "turns", "tool_calls"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                raise HarnessMetricsError(f"efficiency.{name} must be a non-negative int")
+                raise HarnessMetricsError(
+                    f"efficiency.{name} must be a non-negative int"
+                )
         if self.wall_seconds < 0:
             raise HarnessMetricsError("efficiency.wall_seconds must be non-negative")
         if self.cost_usd is not None and self.cost_usd < 0:
-            raise HarnessMetricsError("efficiency.cost_usd must be non-negative when present")
+            raise HarnessMetricsError(
+                "efficiency.cost_usd must be non-negative when present"
+            )
 
     @property
     def tokens_total(self) -> int:
@@ -221,10 +229,18 @@ class HarnessRecord:
         malformed measurement gate a mechanism.
         """
         if not isinstance(payload, Mapping):
-            raise HarnessMetricsError(f"record must be an object, got {type(payload).__name__}")
+            raise HarnessMetricsError(
+                f"record must be an object, got {type(payload).__name__}"
+            )
         allowed = {
-            "mechanism", "task_id", "variant", "activated", "notes",
-            "model", "capability", "efficiency",
+            "mechanism",
+            "task_id",
+            "variant",
+            "activated",
+            "notes",
+            "model",
+            "capability",
+            "efficiency",
         }
         unknown = set(payload) - allowed
         if unknown:
@@ -280,8 +296,12 @@ class HarnessRecord:
                 detail=_require_str(capability, "detail", "capability"),
             ),
             efficiency=EfficiencySample(
-                tokens_cache_hit=_require_int(efficiency, "tokens_cache_hit", "efficiency"),
-                tokens_cache_miss=_require_int(efficiency, "tokens_cache_miss", "efficiency"),
+                tokens_cache_hit=_require_int(
+                    efficiency, "tokens_cache_hit", "efficiency"
+                ),
+                tokens_cache_miss=_require_int(
+                    efficiency, "tokens_cache_miss", "efficiency"
+                ),
                 cost_usd=float(cost) if cost is not None else None,
                 turns=_require_int(efficiency, "turns", "efficiency"),
                 tool_calls=_require_int(efficiency, "tool_calls", "efficiency"),
@@ -426,8 +446,16 @@ def judge_pair(
         cost_gain = (base_cost - cand_cost) / base_cost
         deltas["cost_gain_fraction"] = round(cost_gain, 6)
 
-    tokens_improved = token_gain >= min_token_gain_fraction and cand_tokens < base_tokens
-    cost_improved = cost_gain is not None and cost_gain > 0 and cand_cost is not None and base_cost is not None and cand_cost < base_cost
+    tokens_improved = (
+        token_gain >= min_token_gain_fraction and cand_tokens < base_tokens
+    )
+    cost_improved = (
+        cost_gain is not None
+        and cost_gain > 0
+        and cand_cost is not None
+        and base_cost is not None
+        and cand_cost < base_cost
+    )
     efficiency_ok = tokens_improved or cost_improved
     if efficiency_ok:
         which = "tokens" if tokens_improved else "cost"
@@ -589,7 +617,9 @@ class HarnessLedger:
             "tokens_base": tokens_base,
             "tokens_candidate": tokens_cand,
             "token_gain_fraction": (
-                round((tokens_base - tokens_cand) / tokens_base, 6) if tokens_base else 0.0
+                round((tokens_base - tokens_cand) / tokens_base, 6)
+                if tokens_base
+                else 0.0
             ),
             "unpaired_or_malformed": len(self.quarantine()),
         }
