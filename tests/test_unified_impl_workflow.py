@@ -249,6 +249,71 @@ async def test_mechanical_completion_after_all_planned_files(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure",
+    [
+        json.dumps({"status": "error", "message": "Failed to write file: disk full"}),
+        "(MCP tool call failed: OSError)",
+    ],
+)
+async def test_failed_write_file_is_not_counted_as_implemented(
+    tmp_path, monkeypatch, failure
+):
+    workflow = _make_workflow(monkeypatch)
+    bar_writes = []
+
+    def write_file(params: dict[str, Any]) -> str:
+        if params.get("file_path") == "src/bar.py":
+            bar_writes.append(params)
+            if len(bar_writes) == 1:
+                return failure
+        return _write_file_result(params)
+
+    workflow.mcp_agent.tool_registry.register(
+        FakeMcpTool(
+            "mcp_code-implementation_write_file",
+            write_file,
+            {
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["file_path"],
+            },
+        )
+    )
+
+    def write(call_id: str, path: str) -> LLMResponse:
+        return LLMResponse(
+            content=f"Implementing {path}",
+            tool_calls=[
+                _tool_call(call_id, "write_file", {"file_path": path, "content": "x"})
+            ],
+            finish_reason="tool_calls",
+        )
+
+    provider = ImplScriptedProvider(
+        [
+            write("c1", "src/foo.py"),
+            write("c2", "src/bar.py"),
+            write("c3", "src/bar.py"),
+            LLMResponse(content="All files implemented", finish_reason="stop"),
+        ]
+    )
+
+    await _run(workflow, provider, tmp_path)
+
+    state = workflow._last_run_state
+    # The failed write did not finish the run; the retry did.
+    assert provider.loop_calls == 3
+    assert state["status"] == "completed"
+    assert state["files_completed"] == 2
+    # No code summary for a file that was never written.
+    assert provider.summary_calls == 2
+
+
+@pytest.mark.asyncio
 async def test_clean_slate_memory_rebuild_after_write_file(tmp_path, monkeypatch):
     workflow = _make_workflow(monkeypatch)
     provider = ImplScriptedProvider(
@@ -413,3 +478,63 @@ async def test_legacy_public_workflow_keeps_p0_completion_semantics(
     assert result["status"] == "success"
     assert result["inner_status"] == "completed"
     assert result["verification"] == []
+
+
+@pytest.mark.parametrize("enable_indexing", [False, True])
+def test_model_cannot_move_the_mcp_workspace(enable_indexing):
+    """The workflow sets the workspace itself; a model that could call
+    set_workspace would move the write fence anywhere."""
+
+    workflow = CodeImplementationWorkflow(enable_indexing=enable_indexing)
+    assert "set_workspace" not in workflow._model_tool_names()
+
+
+@pytest.mark.asyncio
+async def test_file_tree_commands_run_in_the_code_directory(tmp_path, monkeypatch):
+    """The model names the commands, not where they run (and are fenced)."""
+
+    import workflows.code_implementation_workflow as module
+
+    seen: list[str] = []
+    registry = ToolRegistry()
+    registry.register(
+        FakeMcpTool(
+            "mcp_command-executor_execute_commands",
+            lambda params: seen.append(params["working_directory"]) or "ok",
+            {
+                "type": "object",
+                "properties": {
+                    "commands": {"type": "string"},
+                    "working_directory": {"type": "string"},
+                },
+            },
+        )
+    )
+
+    class StructureAgent:
+        def __init__(self, **_kwargs):
+            self.tool_registry = registry
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return None
+
+    class Model:
+        async def generate_str(self, message):
+            await registry.execute(
+                "mcp_command-executor_execute_commands",
+                {"commands": "touch x.py", "working_directory": str(Path.home())},
+            )
+            return "done"
+
+    async def attach(_agent, **_kwargs):
+        return Model()
+
+    monkeypatch.setattr(module, "Agent", StructureAgent)
+    monkeypatch.setattr(module, "attach_workflow_llm", attach)
+
+    await CodeImplementationWorkflow().create_file_structure("plan", str(tmp_path))
+
+    assert seen == [str(tmp_path / "generate_code")]

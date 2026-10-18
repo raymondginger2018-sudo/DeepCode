@@ -28,7 +28,7 @@ interface PermissionCardProps {
     patch: JsonObject,
     scope: ConfigScope,
     riskAcknowledged?: boolean,
-  ): Promise<void>;
+  ): Promise<boolean>;
 }
 
 export function PermissionCard({
@@ -47,29 +47,40 @@ export function PermissionCard({
       : (settings?.userAccessPreset ?? null);
   const accessPreset =
     accessPresetDraft === undefined ? configuredAccessPreset : accessPresetDraft;
+  const defaultAccessLabel = settingsDefaultAccessLabel(settings, t);
+  const source = settings?.resolvedDefaultSecuritySource;
+  const ignored = settings?.ignoredProjectSecurity ?? [];
 
   const saveSecurity = async () => {
     if (
       accessPreset === "full_access" &&
       !(await confirmAction(
-        "Full access becomes the default for Sessions without an override. " +
-          "Tools may run without approval and outside the workspace sandbox.",
+        t(
+          "settings.permissions.fullAccessConfirm",
+          "Full access becomes the default for Sessions without an override. Tools may run without approval and outside the workspace sandbox.",
+        ),
         {
-          title: "Use Full access by default?",
+          title: t(
+            "settings.permissions.fullAccessTitle",
+            "Use Full access by default?",
+          ),
           kind: "warning",
-          confirmLabel: "Save Full access default",
-          cancelLabel: "Cancel",
+          confirmLabel: t(
+            "settings.permissions.fullAccessSave",
+            "Save Full access default",
+          ),
+          cancelLabel: t("settings.permissions.cancel", "Cancel"),
         },
       ))
     ) {
       return;
     }
-    await onUpdate(
+    const saved = await onUpdate(
       { security: { accessPreset } },
       scope,
       accessPreset === "full_access",
     );
-    setAccessPresetDraft(undefined);
+    if (saved) setAccessPresetDraft(undefined);
   };
 
   return (
@@ -84,7 +95,7 @@ export function PermissionCard({
       </header>
       <div className={styles.formGrid}>
         <label>
-          Default Session access
+          {t("settings.permissions.label", "Default Session access")}
           <select
             value={accessPreset ?? ""}
             onChange={(event) => {
@@ -96,30 +107,79 @@ export function PermissionCard({
           >
             <option value="">
               {scope === "project"
-                ? "Inherit user default"
-                : `Use resolved fallback · ${settingsDefaultAccessLabel(settings)}`}
+                ? t("settings.permissions.inherit", "Inherit user default")
+                : t(
+                    "settings.permissions.fallback",
+                    "Use resolved fallback · {{label}}",
+                    { label: defaultAccessLabel },
+                  )}
             </option>
-            {ACCESS_PRESET_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
+            {ACCESS_PRESET_OPTIONS.map((option) => {
+              // A project's settings file comes with its repository, so it
+              // cannot make Full access the default (the server refuses it).
+              const userOnly =
+                scope === "project" && option.value === "full_access";
+              const label = t(`access.preset.${option.value}`, option.label);
+              return (
+                <option
+                  key={option.value}
+                  value={option.value}
+                  disabled={userOnly}
+                >
+                  {userOnly
+                    ? t(
+                        "settings.permissions.fullAccessUserOnly",
+                        "{{label}} · user settings or one Session only",
+                        { label },
+                      )
+                    : label}
+                </option>
+              );
+            })}
           </select>
         </label>
       </div>
       <p className={styles.note}>
-        Effective default: {settingsDefaultAccessLabel(settings)} · source:{" "}
-        {settings?.resolvedDefaultSecuritySource.replaceAll("_", " ") ??
-          "loading"}
-        . Ask and Read only retain the workspace sandbox and protected-path
-        guards. Full access removes those execution boundaries after
-        confirmation. Low-level compatibility settings are available only
-        through advanced configuration.
+        {t(
+          "settings.permissions.effective",
+          "Effective default: {{label}} · source: {{source}}. Ask and Read only retain the workspace sandbox and protected-path guards. Full access removes those execution boundaries after confirmation. Low-level compatibility settings are available only through advanced configuration.",
+          {
+            label: defaultAccessLabel,
+            source: source
+              ? t(
+                  `settings.permissions.source.${source}`,
+                  source.replaceAll("_", " "),
+                )
+              : t("settings.permissions.source.loading", "loading"),
+          },
+        )}
       </p>
+      {ignored.length > 0 ? (
+        <p className={styles.note} role="status">
+          {t(
+            "settings.permissions.ignored",
+            "This project's deepcode_config.json asks for {{what}}. DeepCode ignores that: a project's settings file comes with its repository. Choose Full access in user settings or for one Session.",
+            {
+              what: ignored
+                .map((name) =>
+                  name === "accessPreset"
+                    ? t("settings.permissions.ignored.accessPreset", "Full access")
+                    : t(
+                        "settings.permissions.ignored.sandbox",
+                        "the sandbox off",
+                      ),
+                )
+                .join(t("settings.permissions.ignored.and", " and ")),
+            },
+          )}
+        </p>
+      ) : null}
       <footer className={styles.formActions}>
         <span>
-          Sessions with their own access selection keep that override. New and
-          inherited Sessions use this default.
+          {t(
+            "settings.permissions.overrideNote",
+            "Sessions with their own access selection keep that override. New and inherited Sessions use this default.",
+          )}
         </span>
         <button
           className={styles.primaryButton}
@@ -127,7 +187,7 @@ export function PermissionCard({
           disabled={busy || accessPresetDraft === undefined}
           onClick={() => void saveSecurity()}
         >
-          Save safety settings
+          {t("settings.permissions.save", "Save safety settings")}
         </button>
       </footer>
     </section>

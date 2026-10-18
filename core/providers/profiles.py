@@ -10,7 +10,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from core.config import ConfigError, ManualModelConfig
+from core.config import ConfigError, ManualModelConfig, enforce_provider_egress
 from core.domain.execution_profile import ExecutionProfile, ExecutionSelection
 from core.providers.base import GenerationSettings, LLMProvider
 from core.providers.catalog import resolve_model_info
@@ -311,6 +311,11 @@ class ConnectionResolver:
 
     def build_provider(self, profile: ExecutionProfile) -> LLMProvider:
         connection = self.connection_for_profile(profile)
+        # Sessions build providers here rather than in make_llm_provider, so
+        # the model-egress policy is applied here too.
+        enforce_provider_egress(
+            self.config, connection.spec, connection.api_base, phase="default"
+        )
         if connection.adapter == "anthropic":
             from core.providers.anthropic import AnthropicProvider
 
@@ -489,9 +494,13 @@ class ConnectionResolver:
                 f"Connection '{connection_id}' uses unknown template "
                 f"'{profile.template}'"
             )
-        env_name = (profile.api_key_env or spec.env_key or "").strip()
+        env_name = (profile.api_key_env or "").strip()
         legacy_key = None
         if connection_id == spec.name:
+            # The template's variable (OPENAI_API_KEY...) belongs to the
+            # template's own connection. Another connection made from it may
+            # point anywhere, and would win over that connection's own key.
+            env_name = env_name or (spec.env_key or "").strip()
             legacy_key = getattr(self.config.providers, spec.name).api_key
         api_key, source = self._credential(
             connection_id,

@@ -8,6 +8,7 @@ import pytest
 
 from core.application import DeepCodeApplication
 from core.application.errors import InvalidArgumentError, ProjectNotTrustedError
+from core.application.views import mcp_server_view
 from core.domain import TrustState
 from core.persistence.migrations import LATEST_SCHEMA_VERSION
 from core.plugins.registry import LocalPluginRegistry
@@ -275,6 +276,101 @@ def test_mcp_inventory_redacts_secrets_and_mutates_explicit_scope(
         application.close()
 
 
+def test_mcp_upsert_replaces_header_and_url_parameter_maps(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    monkeypatch.setenv("DEEPCODE_HOME", str(home))
+    monkeypatch.chdir(workspace)
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    project = application.projects.add(str(workspace))
+    remote = {"type": "streamableHttp", "url": "https://mcp.example.test/rpc"}
+    try:
+        application.mcp.upsert(
+            project_id=project.id,
+            scope="user",
+            name="remote",
+            patch={
+                **remote,
+                "envHttpHeaders": {"X-Team": "TEAM_HEADER", "X-Old": "OLD_HEADER"},
+                "envUrlParams": {"key": "API_KEY", "old": "OLD_PARAM"},
+            },
+        )
+        # An edit sends the maps as they now stand; a removed entry stays gone.
+        inventory = application.mcp.upsert(
+            project_id=project.id,
+            scope="user",
+            name="remote",
+            patch={
+                **remote,
+                "envHttpHeaders": {"X-Team": "TEAM_HEADER"},
+                "envUrlParams": {"key": "API_KEY"},
+            },
+        )
+        stored = json.loads((home / "deepcode_config.json").read_text())
+        assert stored["mcpServers"]["remote"]["envHttpHeaders"] == {
+            "X-Team": "TEAM_HEADER"
+        }
+        assert stored["mcpServers"]["remote"]["envUrlParams"] == {"key": "API_KEY"}
+        server = next(item for item in inventory.servers if item.name == "remote")
+        view = mcp_server_view(server)
+        assert view["envHttpHeaders"] == {"X-Team": "TEAM_HEADER"}
+        assert view["envUrlParams"] == {"key": "API_KEY"}
+    finally:
+        application.close()
+
+
+def test_mcp_upsert_replaces_credential_bindings(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    monkeypatch.setenv("DEEPCODE_HOME", str(home))
+    monkeypatch.chdir(workspace)
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    project = application.projects.add(str(workspace))
+    local = {"type": "stdio", "command": "python3"}
+    try:
+        application.mcp.upsert(
+            project_id=project.id,
+            scope="user",
+            name="local",
+            patch={
+                **local,
+                "credentialEnv": {
+                    "API_KEY": {"credentialRef": "provider:openrouter"},
+                    "OLD_KEY": {"credentialRef": "provider:anthropic"},
+                },
+            },
+        )
+        inventory = application.mcp.upsert(
+            project_id=project.id,
+            scope="user",
+            name="local",
+            patch={
+                **local,
+                "credentialEnv": {"API_KEY": {"credentialRef": "provider:openrouter"}},
+            },
+        )
+        stored = json.loads((home / "deepcode_config.json").read_text())
+        assert stored["mcpServers"]["local"]["credentialEnv"] == {
+            "API_KEY": {"credentialRef": "provider:openrouter"}
+        }
+        server = next(item for item in inventory.servers if item.name == "local")
+        assert mcp_server_view(server)["credentialEnv"] == {
+            "API_KEY": "provider:openrouter"
+        }
+    finally:
+        application.close()
+
+
 def test_mcp_inventory_includes_plugin_servers_with_effective_user_policy(
     tmp_path: Path,
     monkeypatch,
@@ -418,9 +514,10 @@ def test_settings_layering_and_scoped_updates_do_not_copy_project_overrides(
             is True
         )
 
+        rules = {"bash": {"git push *": "deny"}}
         with pytest.raises(ProjectNotTrustedError):
             application.settings.update(
-                {"security": {"sandbox": False}},
+                {"security": {"permissions": rules}},
                 scope="project",
                 project_id=project.id,
             )
@@ -428,17 +525,17 @@ def test_settings_layering_and_scoped_updates_do_not_copy_project_overrides(
         application.projects.update(project.id, trust_state=TrustState.TRUSTED)
         monkeypatch.chdir(workspace)
         project_result = application.settings.update(
-            {"security": {"sandbox": False}},
+            {"security": {"permissions": rules}},
             scope="project",
             project_id=project.id,
         )
-        assert project_result["security"]["sandbox"] is False
+        assert project_result["security"]["permissions"] == rules
         project_raw = json.loads(
             (workspace / "deepcode_config.json").read_text(encoding="utf-8")
         )
         assert project_raw == {
             "agents": {"defaults": {"model": "openai/project"}},
-            "security": {"sandbox": False},
+            "security": {"permissions": rules},
         }
 
         user_result = application.settings.update(
@@ -450,8 +547,8 @@ def test_settings_layering_and_scoped_updates_do_not_copy_project_overrides(
         assert user_result["security"] == {
             "accessPreset": None,
             "permissionMode": "plan",
-            "permissions": {},
-            "sandbox": False,
+            "permissions": rules,
+            "sandbox": True,
         }
         user_raw = json.loads(
             (home / "deepcode_config.json").read_text(encoding="utf-8")
@@ -459,6 +556,161 @@ def test_settings_layering_and_scoped_updates_do_not_copy_project_overrides(
         assert user_raw["agents"]["defaults"]["model"] == "openai/user"
         assert "project" not in json.dumps(user_raw)
         assert user_raw["security"] == {"permissionMode": "plan"}
+    finally:
+        application.close()
+
+
+def test_project_settings_are_written_to_the_file_they_are_read_from(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    repository = tmp_path / "repository"
+    package = repository / "package"
+    home.mkdir()
+    package.mkdir(parents=True)
+    monkeypatch.setenv("DEEPCODE_HOME", str(home))
+    # The project is a folder inside a repository whose config applies to it.
+    _write_json(
+        repository / "deepcode_config.json",
+        {
+            "agents": {"defaults": {"model": "openai/repository"}},
+            "security": {"accessPreset": "read_only"},
+        },
+    )
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    project = application.projects.add(str(package), trust_state=TrustState.TRUSTED)
+    try:
+        effective = application.settings.read(project.id)
+        assert effective["agents"]["defaults"]["model"] == "openai/repository"
+        assert effective["projectAccessPreset"] == "read_only"
+        assert effective["resolvedDefaultSecuritySource"] == "project"
+
+        rules = {"bash": {"git push *": "deny"}}
+        updated = application.settings.update(
+            {"security": {"permissions": rules}},
+            scope="project",
+            project_id=project.id,
+        )
+
+        assert updated["agents"]["defaults"]["model"] == "openai/repository"
+        assert updated["security"]["permissions"] == rules
+        assert updated["projectAccessPreset"] == "read_only"
+        assert not (package / "deepcode_config.json").exists()
+        assert json.loads(
+            (repository / "deepcode_config.json").read_text(encoding="utf-8")
+        ) == {
+            "agents": {"defaults": {"model": "openai/repository"}},
+            "security": {"accessPreset": "read_only", "permissions": rules},
+        }
+    finally:
+        application.close()
+
+
+def test_project_mcp_servers_are_written_to_the_file_they_are_read_from(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    home = tmp_path / "home"
+    repository = tmp_path / "repository"
+    package = repository / "package"
+    home.mkdir()
+    package.mkdir(parents=True)
+    monkeypatch.setenv("DEEPCODE_HOME", str(home))
+    _write_json(
+        repository / "deepcode_config.json",
+        {"mcpServers": {"shared": {"type": "stdio", "command": "python3"}}},
+    )
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    project = application.projects.add(str(package), trust_state=TrustState.TRUSTED)
+    try:
+        updated = application.mcp.upsert(
+            project_id=project.id,
+            scope="project",
+            name="added",
+            patch={"type": "stdio", "command": "python3"},
+        )
+
+        assert {server.name for server in updated.servers} == {"shared", "added"}
+        assert not (package / "deepcode_config.json").exists()
+    finally:
+        application.close()
+
+
+@pytest.mark.parametrize(
+    "security", [{"accessPreset": "full_access"}, {"sandbox": False}]
+)
+def test_settings_refuse_a_project_default_without_the_sandbox(
+    tmp_path: Path,
+    monkeypatch,
+    security,
+) -> None:
+    # The project file is part of the repository, so it is never where Full
+    # access or a sandbox-off default can live; saving one there would also
+    # be silently ignored.
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    monkeypatch.setenv("DEEPCODE_HOME", str(home))
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    project = application.projects.add(
+        str(workspace),
+        trust_state=TrustState.TRUSTED,
+    )
+    try:
+        with pytest.raises(InvalidArgumentError, match="user-scoped only"):
+            application.settings.update(
+                {"security": security},
+                scope="project",
+                project_id=project.id,
+            )
+        assert not (workspace / "deepcode_config.json").exists()
+
+        application.settings.update({"security": security}, scope="user")
+    finally:
+        application.close()
+
+
+@pytest.mark.parametrize(
+    ("security", "ignored", "source"),
+    [
+        ({"accessPreset": "full_access"}, ["accessPreset"], "built_in"),
+        (
+            {"permissionMode": "full_auto", "sandbox": False},
+            ["sandbox"],
+            "project_legacy",
+        ),
+    ],
+)
+def test_settings_say_which_project_security_is_ignored(
+    tmp_path: Path,
+    monkeypatch,
+    security,
+    ignored,
+    source,
+) -> None:
+    # A project file that asks for what it may not set must not be shown as
+    # where the effective default comes from.
+    home = tmp_path / "home"
+    workspace = tmp_path / "workspace"
+    home.mkdir()
+    workspace.mkdir()
+    monkeypatch.setenv("DEEPCODE_HOME", str(home))
+    _write_json(workspace / "deepcode_config.json", {"security": security})
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    project = application.projects.add(
+        str(workspace),
+        trust_state=TrustState.TRUSTED,
+    )
+    try:
+        settings = application.settings.read(project.id)
+
+        assert settings["ignoredProjectSecurity"] == ignored
+        assert settings["projectAccessPreset"] is None
+        assert settings["resolvedDefaultSecuritySource"] == source
+        assert settings["resolvedDefaultSecurityProfile"]["commandSandbox"] is True
+        assert application.settings.read()["ignoredProjectSecurity"] == []
     finally:
         application.close()
 
@@ -575,7 +827,7 @@ def test_settings_read_keeps_history_available_when_project_directory_is_missing
             match="project path does not exist",
         ):
             application.settings.update(
-                {"security": {"sandbox": False}},
+                {"security": {"accessPreset": "read_only"}},
                 scope="project",
                 project_id=project.id,
             )

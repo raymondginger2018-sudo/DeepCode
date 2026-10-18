@@ -34,7 +34,7 @@ interface SettingsDialogProps {
     patch: JsonObject,
     scope: ConfigScope,
     riskAcknowledged?: boolean,
-  ): Promise<void>;
+  ): Promise<boolean>;
   onClose(): void;
 }
 
@@ -135,7 +135,7 @@ export function SettingsDialog({
               onClick={() => void openConfigFile()}
             >
               <FileText size={14} />
-              {runtime.host?.nativeOpen === false ? "Copy configuration path" : t("settings.openConfig", "Open configuration file")}
+              {runtime.host?.nativeOpen === false ? t("settings.copyConfigPath", "Copy configuration path") : t("settings.openConfig", "Open configuration file")}
             </button>
             <button
               className={styles.close}
@@ -149,7 +149,10 @@ export function SettingsDialog({
         </header>
         {openError ? <p className={styles.openError}>{openError}</p> : null}
         <div className={styles.body}>
-          <nav className={styles.rail} aria-label="Settings sections">
+          <nav
+            className={styles.rail}
+            aria-label={t("settings.sectionsNav", "Settings sections")}
+          >
             {SETTINGS_SECTIONS.map((section) => {
               const Icon = section.icon;
               return (

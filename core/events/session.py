@@ -397,6 +397,7 @@ class AgentSession:
         approval_callback: Any | None = None,
         injection_callback: Any | None = None,
         context_note_sink: Any | None = None,
+        history_sink: Any | None = None,
         hooks_engine: Any | None = None,
         agent_context: tuple[str, str] | None = None,
         context_window_tokens: int | None = None,
@@ -424,6 +425,9 @@ class AgentSession:
         # Records mid-turn model-visible messages into canonical history
         # (model-visible means logged); None keeps the kernel host-agnostic.
         self._context_note_sink = context_note_sink
+        # Receives the model history each time the runner reports it, so a
+        # host can record a Turn as it happens rather than when it ends.
+        self._history_sink = history_sink
         # External-command hooks (C3). Fires SessionStart (once) + UserPromptSubmit
         # (each prompt) here, and PreToolUse/PostToolUse in the runner. None when
         # no hooks are configured, so the whole feature is dormant at zero cost.
@@ -650,6 +654,16 @@ class AgentSession:
                 _miss,
                 usage.get("latency_s"),
             )
+
+    def _keep_history(self, messages: list[dict[str, Any]]) -> None:
+        """Follow the runner's history as it grows.
+
+        A Turn that is stopped or fails keeps what the model already saw and
+        did, the same as one that finishes.
+        """
+        self._history = [m for m in messages if m.get("role") != "system"]
+        if self._history_sink is not None:
+            self._history_sink(self.history)
 
     def load_history(self, messages: list[dict[str, Any]]) -> None:
         """Replace the conversation history (session resume).
@@ -954,6 +968,8 @@ class AgentSession:
             for invocation in invocations:
                 self._emit(SkillLoaded(invocation=invocation))
             if skill_context is not None:
+                for warning in skill_context.warnings:
+                    self._emit(ErrorEvent(message=warning, warning=True))
                 # Progressive-disclosure loads happen during tool execution and
                 # join the same per-turn invocation ledger.
                 skill_context.on_invocation = lambda invocation: self._emit(
@@ -961,6 +977,9 @@ class AgentSession:
                 )
                 skill_context.on_failure = lambda message, skill_id: self._emit(
                     SkillLoadFailed(message=message, skill_id=skill_id)
+                )
+                skill_context.on_warning = lambda message: self._emit(
+                    ErrorEvent(message=message, warning=True)
                 )
             terminal = await self._execute_turn(text, skill_context)
         except asyncio.CancelledError:
@@ -1194,6 +1213,7 @@ class AgentSession:
             approval_callback=self._approval_callback,
             injection_callback=self._injection_callback,
             context_note_sink=self._context_note_sink,
+            history_sink=self._keep_history,
             pre_tool_hook=pre_tool_hook,
             post_tool_hook=post_tool_hook,
             permission_request_hook=permission_request_hook,

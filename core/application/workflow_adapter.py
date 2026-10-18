@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 from core.domain.common import JsonObject
+
+if TYPE_CHECKING:
+    from core.config import DeepCodeConfig
 
 
 WorkflowOutcomeStatus = Literal["completed", "incomplete", "cancelled"]
@@ -52,6 +57,10 @@ class WorkflowCallbacks:
 
 
 class WorkflowRunner(Protocol):
+    """Runs a workflow. A runner may also define ``preflight(config, *,
+    source_type, options, workspace)``, which ``workflow/start`` calls to
+    refuse a request before a run is created."""
+
     async def run(
         self,
         request: WorkflowExecutionRequest,
@@ -62,6 +71,17 @@ class WorkflowRunner(Protocol):
 class DefaultWorkflowRunner:
     """Lazy adapter; importing workflow/Docling code never slows App Server startup."""
 
+    def preflight(
+        self,
+        config: DeepCodeConfig,
+        *,
+        source_type: str,
+        options: JsonObject,
+        workspace: Path,
+    ) -> None:
+        """Refuse a request at ``workflow/start``, before a run exists."""
+        _require_mcp_servers(config, source_type, options, workspace)
+
     async def run(
         self,
         request: WorkflowExecutionRequest,
@@ -71,8 +91,16 @@ class DefaultWorkflowRunner:
             execute_chat_based_planning_pipeline,
             execute_multi_agent_research_pipeline,
         )
+        from core.compat.runtime import get_runtime
         from workflows.plan_review_runtime import PlanReviewCancelled
 
+        # Checked again: the configuration may have changed since the start.
+        _require_mcp_servers(
+            get_runtime().config,
+            request.source_type,
+            request.options,
+            request.workspace,
+        )
         workflow_root = request.workspace / ".deepcode" / "workflows"
         task_id = str(request.checkpoint.get("taskId") or request.run_id)
         await callbacks.progress(
@@ -165,6 +193,64 @@ class DefaultWorkflowRunner:
             result=_json_result(normalized),
             artifacts=artifacts,
         )
+
+
+def _require_mcp_servers(
+    config: DeepCodeConfig, source_type: str, options: JsonObject, workspace: Path
+) -> None:
+    """Refuse a run whose MCP servers (``tools.mcpServers``) are missing.
+
+    The kernel only logs a missing server, deep in the run, and its agent then
+    works with no tools: no file tree is created and no code is written. No
+    default configuration ships, so say what to add.
+    """
+    from core.config import ConfigError, home_config_path
+
+    required = ["code-implementation", "command-executor"]
+    if options.get("enableIndexing"):
+        required.append("code-reference-indexer")
+        if source_type in {"local", "url"}:
+            # Reference analysis and repository download.
+            required += ["fetch", "filesystem", "github-downloader"]
+    configured = config.mcp_servers
+    missing = [name for name in required if name not in configured]
+    if not missing:
+        return
+    examples = _mcp_server_examples(workspace)
+    raise ConfigError(
+        "Paper2Code needs MCP servers that are not configured: "
+        f'{", ".join(missing)}. Add them under "tools" > "mcpServers" in '
+        f"{home_config_path()}, for example:\n"
+        + ",\n".join(
+            f"  {json.dumps(name)}: {json.dumps(examples[name])}" for name in missing
+        )
+    )
+
+
+def _mcp_server_examples(workspace: Path) -> dict[str, JsonObject]:
+    """A working ``tools.mcpServers`` entry for each server the kernel uses."""
+
+    # The bundled servers live in the ``tools`` package beside ``core``.
+    root = str(Path(__file__).resolve().parents[2])
+
+    def bundled(module: str) -> JsonObject:
+        return {
+            "command": sys.executable,
+            "args": ["-m", module],
+            "env": {"PYTHONPATH": root},
+        }
+
+    return {
+        "code-implementation": bundled("tools.code_implementation_server"),
+        "command-executor": bundled("tools.command_executor"),
+        "code-reference-indexer": bundled("tools.code_reference_indexer"),
+        "github-downloader": bundled("tools.git_command"),
+        "fetch": {"command": "uvx", "args": ["mcp-server-fetch"]},
+        "filesystem": {
+            "command": "npx",
+            "args": ["-y", "@modelcontextprotocol/server-filesystem", str(workspace)],
+        },
+    }
 
 
 def _stage_for_progress(percent: int) -> str:

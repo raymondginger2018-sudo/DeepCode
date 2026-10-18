@@ -37,7 +37,14 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from loguru import logger
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 
 from core.keyring import keyring_get  # P0-3: env → .env → OS keyring fallback
@@ -610,6 +617,7 @@ class DeepCodeConfig(BaseSettings):
         slim dataclass), not the Pydantic schema, so we adapt here and keep
         ``self.tools.mcp_servers`` as the single edit surface.
         """
+        withheld = frozenset(credential_variables())
         return {
             name: MCPServerConfig(
                 name=name,
@@ -617,6 +625,7 @@ class DeepCodeConfig(BaseSettings):
                 command=server.command or None,
                 args=list(server.args),
                 env=dict(server.env) if server.env else None,
+                withheld_env=withheld,
                 url=server.url or None,
                 headers=dict(server.headers) if server.headers else None,
                 enabled_tools=list(server.enabled_tools) or ["*"],
@@ -821,12 +830,27 @@ def _load_raw(path: Path) -> dict[str, Any]:
         with path.open("r", encoding="utf-8") as fh:
             data = json.load(fh) or {}
     except json.JSONDecodeError as exc:
-        raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
+        raise ConfigError(f"Invalid JSON in {path}: {exc}") from exc
     if not isinstance(data, dict):
-        raise ValueError(
+        raise ConfigError(
             f"Top-level of {path} must be a JSON object (got {type(data).__name__})"
         )
     return data
+
+
+def _validated(raw: dict[str, Any], sources: list[Path]) -> DeepCodeConfig:
+    """The merged config; an invalid entry is a ConfigError that names it."""
+    try:
+        return DeepCodeConfig.model_validate(raw)
+    except ValidationError as exc:
+        problems = "; ".join(
+            f"{'.'.join(str(part) for part in error['loc'])}: {error['msg']}"
+            for error in exc.errors()[:3]
+        )
+        files = " or ".join(str(path) for path in sources if path.exists())
+        raise ConfigError(
+            f"Invalid setting in {files or 'the configuration'}: {problems}"
+        ) from exc
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -842,6 +866,26 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+def split_project_security(
+    raw: dict[str, Any],
+) -> tuple[dict[str, Any], list[str]]:
+    """A project layer's ``security`` block without what a project may not
+    set, and the (camelCase) names of the settings left out: Full access and
+    a sandbox that is off (see :func:`_project_runtime_layer`)."""
+
+    security = raw.get("security")
+    kept: dict[str, Any] = {}
+    ignored: list[str] = []
+    for key, value in (security if isinstance(security, dict) else {}).items():
+        if key in {"accessPreset", "access_preset"} and value == "full_access":
+            ignored.append("accessPreset")
+        elif key == "sandbox" and value is not True:
+            ignored.append("sandbox")
+        else:
+            kept[key] = value
+    return kept, ignored
+
+
 def _project_runtime_layer(raw: dict[str, Any]) -> dict[str, Any]:
     """Return project settings without user-owned provider routing.
 
@@ -855,11 +899,21 @@ def _project_runtime_layer(raw: dict[str, Any]) -> dict[str, Any]:
     ``dictation`` is discarded for the same reason: its endpoint receives raw
     microphone audio, so a cloned repository must not be able to point it at a
     host of its own choosing.
+
+    ``security`` may tighten but not remove the command sandbox: trusting a
+    folder lets the agent work there and never grants Full access, which the
+    user confirms for themselves. So ``accessPreset: full_access`` and a
+    legacy ``sandbox: false`` are discarded.
     """
 
     sanitized = dict(raw)
     if sanitized.pop("dictation", None) is not None:
         logger.trace("Ignoring project dictation endpoint; dictation is user-owned")
+    if isinstance(raw.get("security"), dict):
+        kept, ignored = split_project_security(raw)
+        if ignored:
+            logger.trace("Ignoring project security that would remove the sandbox")
+        sanitized["security"] = kept
     providers = raw.get("providers")
     if not isinstance(providers, dict):
         return sanitized
@@ -924,6 +978,43 @@ def _resolve_env_refs(value: Any, *, path: str = "") -> Any:
     return value
 
 
+def credential_variables() -> set[str]:
+    """Environment variables DeepCode's own model credentials are read from.
+
+    Each provider template's variable (``OPENAI_API_KEY`` ...), plus every
+    ``apiKeyEnv`` and every ``${NAME}`` under ``providers`` and ``dictation``
+    in the layers :func:`load_config` merges. The raw files are read, so a
+    reference to an unset variable — which makes :func:`load_config` fail —
+    does not hide the others. An unreadable layer contributes nothing.
+    """
+    names = {spec.env_key for spec in PROVIDERS if spec.env_key}
+
+    def collect(value: Any, key: str = "") -> None:
+        if isinstance(value, dict):
+            for child_key, child in value.items():
+                collect(child, str(child_key))
+        elif isinstance(value, list):
+            for child in value:
+                collect(child, key)
+        elif isinstance(value, str):
+            if key in {"apiKeyEnv", "api_key_env"}:
+                names.add(value.strip())
+            else:
+                names.update(_ENV_REF_PATTERN.findall(value))
+
+    for path, project in ((home_config_path(), False), (default_config_path(), True)):
+        try:
+            raw = _load_raw(path)
+        except (ConfigError, OSError):
+            continue
+        if project:
+            raw = _project_runtime_layer(raw)
+        for section in ("providers", "dictation"):
+            collect(raw.get(section))
+    names.discard("")
+    return names
+
+
 def load_config(config_path: str | Path | None = None) -> DeepCodeConfig:
     """Load and parse ``deepcode_config.json``.
 
@@ -935,16 +1026,15 @@ def load_config(config_path: str | Path | None = None) -> DeepCodeConfig:
     exists, defaults are returned so the process still boots for diagnostics.
     """
     if config_path is not None:
-        raw = _load_raw(Path(config_path).expanduser().resolve())
+        sources = [Path(config_path).expanduser().resolve()]
+        raw = _load_raw(sources[0])
     else:
-        base = _load_raw(home_config_path())  # user-level, cwd-independent
-        project = _project_runtime_layer(
-            _load_raw(default_config_path())
-        )  # cwd-scoped override
+        sources = [home_config_path(), default_config_path()]
+        base = _load_raw(sources[0])  # user-level, cwd-independent
+        project = _project_runtime_layer(_load_raw(sources[1]))  # cwd-scoped
         raw = _deep_merge(base, project)
 
-    raw = _resolve_env_refs(raw)
-    return DeepCodeConfig.model_validate(raw)
+    return _validated(_resolve_env_refs(raw), sources)
 
 
 # Any config path segment matching this marks its whole subtree as
@@ -1033,10 +1123,10 @@ def load_config_for_workspace(workspace: str | Path) -> DeepCodeConfig:
     Sessions from unrelated directories without global ``os.chdir()`` calls.
     """
 
-    base = _load_raw(home_config_path())
-    project = _project_runtime_layer(_load_raw(project_config_path(workspace)))
-    raw = _resolve_env_refs(_deep_merge(base, project))
-    return DeepCodeConfig.model_validate(raw)
+    sources = [home_config_path(), project_config_path(workspace)]
+    base = _load_raw(sources[0])
+    project = _project_runtime_layer(_load_raw(sources[1]))
+    return _validated(_resolve_env_refs(_deep_merge(base, project)), sources)
 
 
 # ---------------------------------------------------------------------------
@@ -1072,7 +1162,7 @@ def _resolve_spec_for_phase(
     return matched_cfg, spec, chosen_model, settings
 
 
-def _enforce_provider_egress(
+def enforce_provider_egress(
     config: DeepCodeConfig,
     spec: ProviderSpec,
     api_base: str | None,
@@ -1136,9 +1226,10 @@ def make_llm_provider(
     (``openai_compat``, ``anthropic``, ...) is instantiated. ``GenerationSettings``
     are derived from the resolved phase settings.
 
-    The resolved endpoint passes the model-egress policy once, here — this
-    function is the single construction point for LLM providers, so gating it
-    covers every backend without teaching each SDK client about policy.
+    The resolved endpoint passes the model-egress policy once, here — as it
+    does in ``ConnectionResolver.build_provider``, the other construction
+    point — so gating construction covers every backend without teaching each
+    SDK client about policy.
     """
     provider_cfg, spec, chosen_model, settings = _resolve_spec_for_phase(
         config, phase, provider_override=provider_name, model_override=model
@@ -1170,7 +1261,7 @@ def make_llm_provider(
     effective_base = api_base or spec.default_api_base or None
     # P0-1: one egress decision per provider construction. Placed after
     # `effective_base` so the spec's own default endpoint is judged too.
-    _enforce_provider_egress(config, spec, effective_base, phase=phase)
+    enforce_provider_egress(config, spec, effective_base, phase=phase)
 
     if backend == "anthropic":
         from core.providers.anthropic import AnthropicProvider
@@ -1233,6 +1324,7 @@ __all__ = [
     "ResolvedAgentSettings",
     "ToolsConfig",
     "WorkspaceConfig",
+    "credential_variables",
     "deepcode_home",
     "default_config_path",
     "home_config_path",

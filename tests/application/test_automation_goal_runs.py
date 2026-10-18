@@ -10,6 +10,7 @@ from typing import Literal
 
 import pytest
 
+import core.application.goal_extension as goal_extension
 from core.agent_runtime.goal_runtime import GoalRuntimeRouter
 from core.application import DeepCodeApplication
 from core.application.errors import AutomationNotFoundError, ConflictError
@@ -374,6 +375,129 @@ def test_run_stays_open_across_turns_until_agent_completes_the_goal(
         application.close()
 
 
+def test_run_blocks_when_its_goal_continues_unattended_too_long(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(goal_extension, "GOAL_UNATTENDED_CONTINUATION_LIMIT", 2)
+    # The Agent never decides: the initial Turn, then two continuations.
+    factory = _GoalAwareFactory(_TurnStep(None), _TurnStep(None), _TurnStep(None))
+    application, automation = _application(tmp_path, factory)
+    try:
+        execution = application.automations.run_now(
+            automation.id,
+            request_id="never-decides",
+        )
+        blocked = _wait_for_run(
+            application,
+            automation.id,
+            execution.run.id,
+            AutomationRunStatus.BLOCKED,
+        )
+
+        assert "Stopped after 2 automatic continuations" in blocked.detail
+        assert len(_turns(application, automation.thread_id)) == 3
+        goal = application.goals.read(automation.thread_id)
+        assert goal is not None
+        assert goal.status is ThreadGoalStatus.BLOCKED
+    finally:
+        application.close()
+
+
+def test_reading_runs_between_goal_turns_does_not_report_an_idle_goal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    first_turn_gate = threading.Event()
+    factory = _GoalAwareFactory(
+        _TurnStep(None, gate=first_turn_gate),
+        _TurnStep("complete"),
+    )
+    application, automation = _application(tmp_path, factory)
+    goals = application.goals
+    reconcile_turn_settlements = goals.reconcile_turn_settlements
+    start_continuation = goals._start_continuation_locked
+    reader_checked = threading.Event()
+    continuation_pending = threading.Event()
+    release_continuation = threading.Event()
+
+    def reconcile_while_the_turn_runs(*args, **kwargs):
+        applied = reconcile_turn_settlements(*args, **kwargs)
+        if threading.current_thread().name == "run-reader":
+            # The first Turn settles between this check and the rest of the read.
+            reader_checked.set()
+            continuation_pending.wait(timeout=1)
+        return applied
+
+    def hold_the_next_turn(goal, **kwargs):
+        if threading.current_thread().name != "run-reader":
+            continuation_pending.set()
+            release_continuation.wait(timeout=1)
+        return start_continuation(goal, **kwargs)
+
+    monkeypatch.setattr(
+        goals, "reconcile_turn_settlements", reconcile_while_the_turn_runs
+    )
+    monkeypatch.setattr(goals, "_start_continuation_locked", hold_the_next_turn)
+    read: list[AutomationRun] = []
+    try:
+        execution = application.automations.run_now(
+            automation.id,
+            request_id="read-between-turns",
+        )
+        _wait_until(lambda: factory.started_prompts, "the first Turn to start")
+        reader = threading.Thread(
+            name="run-reader",
+            target=lambda: read.extend(
+                application.automations.list_runs(automation.id).runs
+            ),
+        )
+        reader.start()
+        assert reader_checked.wait(timeout=5)
+        first_turn_gate.set()
+        reader.join(timeout=5)
+        release_continuation.set()
+
+        observed = next(run for run in read if run.id == execution.run.id)
+        assert observed.status is not AutomationRunStatus.BLOCKED, observed.detail
+        _wait_for_run(
+            application,
+            automation.id,
+            execution.run.id,
+            AutomationRunStatus.COMPLETED,
+        )
+    finally:
+        first_turn_gate.set()
+        release_continuation.set()
+        application.close()
+
+
+def test_a_goal_left_idle_still_blocks_its_run(tmp_path: Path) -> None:
+    factory = _GoalAwareFactory(_TurnStep(None))
+    application, automation = _application(tmp_path, factory)
+
+    def hold_for_review(_goal) -> None:
+        raise goal_extension.GoalContinuationRejected("held for review")
+
+    application.goals.add_continuation_guard(hold_for_review)
+    try:
+        execution = application.automations.run_now(
+            automation.id,
+            request_id="left-idle",
+        )
+        blocked = _wait_for_run(
+            application,
+            automation.id,
+            execution.run.id,
+            AutomationRunStatus.BLOCKED,
+        )
+
+        assert blocked.detail.startswith("Goal is active but idle")
+        assert len(_turns(application, automation.thread_id)) == 1
+    finally:
+        application.close()
+
+
 def test_prompt_update_creates_revision_while_open_run_keeps_old_instruction(
     tmp_path: Path,
 ) -> None:
@@ -583,6 +707,65 @@ def test_goal_ownership_change_during_attributed_turn_keeps_run_open_until_settl
         application.close()
 
 
+def test_run_closed_while_its_turn_settles_never_ends_before_the_turn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    turn_gate = threading.Event()
+    factory = _GoalAwareFactory(_TurnStep(None, gate=turn_gate))
+    application, automation = _application(tmp_path, factory)
+    try:
+        execution = application.automations.run_now(
+            automation.id,
+            request_id="settle-during-reconciliation",
+        )
+        running = _wait_for_run(
+            application,
+            automation.id,
+            execution.run.id,
+            AutomationRunStatus.RUNNING,
+        )
+        assert running.goal_id is not None
+        assert running.turn_id is not None
+        application.goals.clear(
+            automation.thread_id,
+            expected_goal_id=running.goal_id,
+        )
+
+        # Settle the attributed Turn after reconciliation has begun but before
+        # it looks for an active Turn: the window a poll (list_runs) can hit.
+        reconcile_settlements = application.goals.reconcile_turn_settlements
+
+        def settle_turn_first(*args, **kwargs):
+            turn_gate.set()
+            _wait_until(
+                lambda: application.turns.read(running.turn_id).turn.completed_at,
+                "the attributed Turn to settle",
+            )
+            return reconcile_settlements(*args, **kwargs)
+
+        monkeypatch.setattr(
+            application.goals,
+            "reconcile_turn_settlements",
+            settle_turn_first,
+        )
+        application.automations.reconcile_runs()
+
+        interrupted = _wait_for_run(
+            application,
+            automation.id,
+            running.id,
+            AutomationRunStatus.INTERRUPTED,
+        )
+        settled_turn = application.turns.read(running.turn_id).turn
+        assert settled_turn.completed_at is not None
+        assert interrupted.completed_at is not None
+        assert interrupted.completed_at >= settled_turn.completed_at
+    finally:
+        turn_gate.set()
+        application.close()
+
+
 def test_retire_preserves_history_and_rejects_new_manual_occurrences(
     tmp_path: Path,
 ) -> None:
@@ -638,6 +821,67 @@ def test_retire_preserves_history_and_rejects_new_manual_occurrences(
             )
             == counts_before
         )
+    finally:
+        application.close()
+
+
+def test_run_detail_comes_from_the_goal_state_it_was_judged_by(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = _GoalAwareFactory(_TurnStep("blocked"))
+    application, automation = _application(tmp_path, factory)
+    reason = "Agent requested blocked in scripted Turn 0."
+    try:
+        execution = application.automations.run_now(
+            automation.id,
+            request_id="judged-by-one-state",
+        )
+        _wait_until(
+            lambda: any(
+                run.id == execution.run.id
+                and run.status is AutomationRunStatus.BLOCKED
+                and run.detail == reason
+                for run in _runs(application, automation.id)
+            ),
+            "the Run to carry the agent's blocking reason",
+        )
+        goal_id = execution.run.goal_id
+        assert goal_id is not None
+
+        # The user resumes the Goal while a reconciliation is part way through
+        # judging the Run: after it has read the blocked Goal, while it checks
+        # that the Goal's Turns are accounted.
+        turns_accounted = application.goals.are_turns_accounted
+        resumed = False
+
+        def resume_then_check(*args, **kwargs):
+            nonlocal resumed
+            if not resumed:
+                resumed = True
+                application.thread_goal_store.update(
+                    automation.thread_id,
+                    expected_goal_id=goal_id,
+                    transform=lambda current: current.user_transition(
+                        ThreadGoalStatus.ACTIVE
+                    ),
+                    reason="resumed by user",
+                    source="user",
+                )
+            return turns_accounted(*args, **kwargs)
+
+        monkeypatch.setattr(application.goals, "are_turns_accounted", resume_then_check)
+        application.automations.reconcile_runs()
+
+        assert resumed
+        run = next(
+            run
+            for run in _runs(application, automation.id)
+            if run.id == execution.run.id
+        )
+        # Judged blocked, it keeps the reason the Goal was blocked for, not
+        # "Goal is blocked" from an outcome read after the resume cleared it.
+        assert run.detail == reason
     finally:
         application.close()
 
@@ -1018,9 +1262,11 @@ def test_pending_initial_turn_reservation_rejects_competing_submission(
         application.close()
 
 
+@pytest.mark.parametrize("settled_by", ["reconciliation", "turn_settlement"])
 def test_legacy_unreserved_turn_is_never_adopted_as_automation_initial_turn(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    settled_by: str,
 ) -> None:
     foreign_gate = threading.Event()
     factory = _GoalAwareFactory(
@@ -1073,13 +1319,22 @@ def test_legacy_unreserved_turn_is_never_adopted_as_automation_initial_turn(
         )
         assert accepted
         assert interrupted.status is TurnStatus.INTERRUPTED
-        application.automations.reconcile_runs()
-        completed = _wait_for_run(
-            application,
-            automation.id,
-            execution.run.id,
-            AutomationRunStatus.COMPLETED,
+        if settled_by == "reconciliation":
+            application.automations.reconcile_runs()
+        # Read the Run without reconciling it, so that only the path under test
+        # (an explicit pass, or the foreign Turn's settlement) decides it.
+        completed = _wait_until(
+            lambda: next(
+                (
+                    run
+                    for run in _runs(application, automation.id)
+                    if run.id == execution.run.id and run.status.is_terminal
+                ),
+                None,
+            ),
+            f"Run {execution.run.id} to settle",
         )
+        assert completed.status is AutomationRunStatus.COMPLETED, completed.detail
 
         turns = _turns(application, automation.thread_id)
         assert len(turns) == 2

@@ -21,6 +21,7 @@ from core.agent_runtime.goal_runtime import (
 )
 from core.application.agent_adapter import (
     AgentSessionFactory,
+    AgentSessionPort,
     DefaultAgentSessionFactory,
 )
 from core.application.approval_service import ApprovalService
@@ -32,6 +33,7 @@ from core.application.errors import (
     InvalidArgumentError,
     ProjectNotTrustedError,
     ThreadNotFoundError,
+    ThreadUnreadableError,
     TurnAlreadyRunningError,
     TurnInterruptTimeoutError,
     TurnNotFoundError,
@@ -112,9 +114,10 @@ from core.skills.models import MAX_SELECTED_SKILLS, SkillInvocation, SkillSelect
 TurnSettledListener = Callable[[Turn], None]
 ParticipantResultT = TypeVar("ParticipantResultT")
 _DURABLE_STATE_POLL_INTERVAL = 0.1
-# Waits between attempts to finish a Turn the database refused to finish.
-# Each attempt already waits out SQLite's busy timeout.
-_FINISH_RETRY_DELAYS_S = (0.5, 2.0)
+# Waits between attempts to finish a Turn the database refused to finish;
+# the last one repeats until it lands. Each attempt already waits out
+# SQLite's busy timeout.
+_FINISH_RETRY_DELAYS_S = (0.5, 2.0, 10.0)
 
 logger = logging.getLogger(__name__)
 
@@ -238,7 +241,6 @@ class TurnService:
         self.turn_inputs = TurnInputService(
             database,
             self.session_runtimes,
-            session_store,
             self._publish,
         )
         self._observer_lock = threading.Lock()
@@ -559,6 +561,13 @@ class TurnService:
             # so admission revalidates the security override and repairs the
             # projection inside the same transaction that creates the Turn.
             canonical_session = self.session_store.get_session(thread_id)
+            if (
+                canonical_session is None
+                and not self.session_store.is_deletion_pending(thread_id)
+                and not self.session_store.is_missing(thread_id)
+            ):
+                # On disk but unreadable: a Turn could not see its history.
+                raise ThreadUnreadableError(thread_id)
             if canonical_session is not None:
                 try:
                     canonical_access = parse_access_preset_override(
@@ -983,13 +992,14 @@ class TurnService:
         thread_id: str | None = None
         try:
             thread_id = self.read(dispatch.turn_id).turn.thread_id
-            self._finish_unstarted(
+            self._finish_now_or_later(
                 dispatch.turn_id,
                 status=TurnStatus.FAILED,
                 stop_reason="scheduler_error",
                 error_code="SCHEDULER_ERROR",
                 error_message=str(error),
                 claim=dispatch.claim,
+                ensure_completion=True,
             )
         finally:
             if thread_id is not None:
@@ -1012,11 +1022,12 @@ class TurnService:
             return
         if turn.status is TurnStatus.QUEUED:
             try:
-                self._finish_unstarted(
+                self._finish_now_or_later(
                     claim.turn_id,
                     status=TurnStatus.INTERRUPTED,
                     stop_reason="interrupted",
                     claim=claim,
+                    ensure_completion=True,
                 )
             finally:
                 self._remove_observer(claim.turn_id)
@@ -1037,7 +1048,9 @@ class TurnService:
             TurnStatus.WAITING_APPROVAL.value,
         }:
             raise ValueError(f"cannot recover orphan status: {orphan.status}")
-        self._finish(
+        # A later attempt no longer holds the proof, and needs none: a worker
+        # proven dead stays dead.
+        self._finish_now_or_later(
             orphan.turn_id,
             status=TurnStatus.INTERRUPTED,
             stop_reason="worker_crashed",
@@ -1053,19 +1066,13 @@ class TurnService:
         The authoritative gate is the run lease taken around execution
         (`SessionRuntimeRegistry.acquire`), but by then the Turn is already
         created and marked running, so a refusal there surfaces as a failed
-        Turn. Probing at submission turns the common case into a clean
+        Turn. Checking at submission turns the common case into a clean
         refusal before anything exists. Our own process holding the lease is
         not a refusal: that is an active local Turn, and queueing behind it
         is exactly what submission is for.
         """
-        probe = self.session_store.acquire_run_lease(
-            thread_id, holder=self.holder_label
-        )
-        if probe is not None:
-            probe.close()
-            return
         holder = self.session_store.run_holder(thread_id)
-        if holder == self.holder_label:
+        if holder is None or holder == self.holder_label:
             return
         raise ConflictError(
             f"session is being run by {holder or 'another process'}: {thread_id}",
@@ -1363,6 +1370,8 @@ class TurnService:
         error_code: str | None = "PROTOCOL_INCOMPLETE"
         error_message: str | None = "agent stream ended without task_complete"
         turn_usage: dict[str, int] = {}
+        session: AgentSessionPort | None = None
+        history_saved = False
         try:
             turn, workspace, execution_profile = self._mark_running(
                 turn_id,
@@ -1390,19 +1399,6 @@ class TurnService:
                     reason=reason,
                 )
 
-            session = await self.session_runtimes.acquire(
-                turn.thread_id,
-                workspace=workspace,
-                model=execution_profile.model_id,
-                execution_profile=execution_profile,
-                execution_security_profile=turn.execution_security_profile,
-                permission_mode_override=turn.execution_permission_mode,
-                approval_callback=approve,
-            )
-            self.session_runtimes.prepare_inputs(
-                turn.thread_id,
-                turn_id=turn.id,
-            )
             skill_invocations: dict[str, SkillInvocation] = {}
             stored_user = False
             inputs_active = False
@@ -1434,6 +1430,54 @@ class TurnService:
                 else {}
             )
             turn_client = _client_surface_value(initial_input_metadata.get("client"))
+
+            def save_history(history: object) -> None:
+                self.session_runtimes.persist_kernel_history(
+                    turn.thread_id,
+                    history,
+                    extra_metadata={
+                        "schemaVersion": 3,
+                        "client": turn_client,
+                        "turnId": turn.id,
+                        "executionProfile": execution_profile.to_dict(),
+                        "executionSecurityProfile": (
+                            turn.execution_security_profile.to_dict()
+                            if turn.execution_security_profile is not None
+                            else None
+                        ),
+                        **turn_identity_metadata,
+                        # Turn-level facts belong on every record this Turn
+                        # persists. Leaving them only on the fallback append
+                        # lost them entirely once the history path started
+                        # writing the assistant record itself.
+                        "skillInvocations": [
+                            invocation.to_metadata()
+                            for invocation in skill_invocations.values()
+                        ],
+                    },
+                )
+
+            def record_history(history: list[dict[str, Any]]) -> None:
+                # The Turn is written as the model's history grows, in its
+                # order; nothing of it ahead of its prompt, which TurnStarted
+                # writes (whatever comes before that is written right after).
+                if stored_user:
+                    save_history(history)
+
+            session = await self.session_runtimes.acquire(
+                turn.thread_id,
+                workspace=workspace,
+                model=execution_profile.model_id,
+                execution_profile=execution_profile,
+                execution_security_profile=turn.execution_security_profile,
+                permission_mode_override=turn.execution_permission_mode,
+                approval_callback=approve,
+                history_recorder=record_history,
+            )
+            self.session_runtimes.prepare_inputs(
+                turn.thread_id,
+                turn_id=turn.id,
+            )
             async for event in session.run_stream(
                 UserInput(
                     text=turn.prompt,
@@ -1497,38 +1541,16 @@ class TurnService:
             raw_usage = getattr(session, "last_usage", {})
             if not projection.usage:
                 turn_usage = normalize_usage(raw_usage)
-            self.session_runtimes.persist_kernel_history(
-                turn.thread_id,
-                getattr(session, "history", ()),
-                extra_metadata={
-                    "schemaVersion": 3,
-                    "client": turn_client,
-                    "turnId": turn.id,
-                    "executionProfile": execution_profile.to_dict(),
-                    "executionSecurityProfile": (
-                        turn.execution_security_profile.to_dict()
-                        if turn.execution_security_profile is not None
-                        else None
-                    ),
-                    **turn_identity_metadata,
-                    # Turn-level facts belong on every record this Turn
-                    # persists. Leaving them only on the fallback append lost
-                    # them entirely once the history path started writing the
-                    # assistant record itself.
-                    "skillInvocations": [
-                        invocation.to_metadata()
-                        for invocation in skill_invocations.values()
-                    ],
-                },
-            )
+            # Normally all written already, as it happened.
+            save_history(getattr(session, "history", ()))
             if projection.saw_terminal:
                 if projection.final_text:
                     canonical = self.session_store.get_session(turn.thread_id)
-                    already_stored = (
-                        canonical is not None
-                        and canonical.messages
-                        and canonical.messages[-1].role == "assistant"
-                        and canonical.messages[-1].content == projection.final_text
+                    already_stored = canonical is not None and any(
+                        message.role == "assistant"
+                        and message.content == projection.final_text
+                        and (message.metadata or {}).get("turnId") == turn.id
+                        for message in canonical.messages
                     )
                     continuation_metadata = assistant_continuation_metadata(
                         getattr(session, "history", ())
@@ -1581,6 +1603,7 @@ class TurnService:
                 else:
                     status = TurnStatus.COMPLETED
                     error_code = error_message = None
+            history_saved = True
         except asyncio.CancelledError:
             status = TurnStatus.INTERRUPTED
             stop_reason = "interrupted"
@@ -1593,6 +1616,16 @@ class TurnService:
             if projection is not None:
                 projection.add_error(code=error_code, message=error_message)
         finally:
+            if session is not None and not history_saved:
+                # The Turn stopped before it had saved what the model saw of
+                # it. Save that now, under this Turn, and have the next Turn
+                # start from the session file: anything the agent still holds
+                # from this one would otherwise be saved as the next one's.
+                try:
+                    save_history(getattr(session, "history", ()))
+                except Exception:  # noqa: BLE001 - the Turn must still finish
+                    logger.exception("could not save what turn %s did", turn_id)
+                self.session_runtimes.mark_stale(turn.thread_id)
             if session_thread_id is not None:
                 self.session_runtimes.release(
                     session_thread_id,
@@ -1640,25 +1673,76 @@ class TurnService:
             self.live_items.finish_turn(turn_id)
 
     async def _finish_ran(self, turn_id: str, **finish: Any) -> None:
-        """Finish a Turn that ran, retrying while the database refuses.
+        """Finish a Turn, trying again until it is finished.
 
         The finish is one transaction, so a refused attempt leaves nothing
-        behind, and a Turn that is already finished returns at once.
+        behind, and a Turn that is already finished returns at once. It does
+        not give up: nothing else finishes a Turn whose process is alive, so
+        one left unfinished would hold its Session, and the execution claim
+        the heartbeat keeps renewing, until the service restarted. A refused
+        write is tried again as it was; any other error would come back on
+        every attempt, so after one the Turn is finished as failed instead.
         """
-        for delay in (*_FINISH_RETRY_DELAYS_S, None):
+        delays = iter(_FINISH_RETRY_DELAYS_S)
+        delay = 0.0
+        while True:
             try:
                 self._finish(turn_id, **finish)
                 return
+            except (TurnNotFoundError, TurnWriteConflictError):
+                # Gone, or no longer this process's Turn to finish.
+                logger.warning("gave up finishing turn %s", turn_id, exc_info=True)
+                return
             except sqlite3.OperationalError:
-                if delay is None:
-                    raise
+                delay = next(delays, delay)
                 logger.warning(
                     "could not finish turn %s; trying again in %ss",
                     turn_id,
                     delay,
                     exc_info=True,
                 )
-                await asyncio.sleep(delay)
+            except Exception as exc:  # noqa: BLE001 - the Turn must still finish
+                delay = next(delays, delay)
+                logger.exception(
+                    "could not finish turn %s; finishing it as failed in %ss",
+                    turn_id,
+                    delay,
+                )
+                finish = {
+                    **finish,
+                    "status": TurnStatus.FAILED,
+                    "stop_reason": "error",
+                    "error_code": "TURN_FINISH_FAILED",
+                    "error_message": f"{type(exc).__name__}: {exc}",
+                    "ensure_completion": True,
+                }
+            await asyncio.sleep(delay)
+
+    def _finish_now_or_later(self, turn_id: str, **finish: Any) -> None:
+        """Finish a Turn now, or keep trying in the background until it is.
+
+        For the paths that end a Turn outside its own execution: cancelled
+        before it started, refused at start, recovered from a dead worker.
+        """
+        try:
+            self._finish(turn_id, **finish)
+        except Exception:  # noqa: BLE001 - retried below
+            logger.warning(
+                "could not finish turn %s; trying again in the background",
+                turn_id,
+                exc_info=True,
+            )
+            try:
+                self.registry.start(
+                    f"finish:{turn_id}",
+                    lambda: self._finish_ran(turn_id, **finish),
+                    bounded=False,
+                )
+            except ValueError:
+                pass  # already being finished in the background
+            except ExecutionRegistryClosed:
+                # Shutting down; recovery finishes it on the next start.
+                logger.warning("turn %s is left for recovery", turn_id)
 
     def _cancel_before_start(
         self,
@@ -1669,11 +1753,12 @@ class TurnService:
         thread_id: str | None = None
         try:
             thread_id = self.read(turn_id).turn.thread_id
-            self._finish_unstarted(
+            self._finish_now_or_later(
                 turn_id,
                 status=TurnStatus.INTERRUPTED,
                 stop_reason="interrupted",
                 claim=claim,
+                ensure_completion=True,
             )
         finally:
             if thread_id is not None:

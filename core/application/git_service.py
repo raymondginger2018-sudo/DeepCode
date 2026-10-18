@@ -19,6 +19,7 @@ from core.application.errors import (
 from core.application.workspace_service import WorkspaceService
 from core.persistence.database import Database
 from core.persistence.execution_repository import TurnRepository
+from core.safe_git import safe_git_options
 
 
 MAX_GIT_OUTPUT = 8 * 1024 * 1024
@@ -182,6 +183,7 @@ class GitService:
                 arguments = [
                     "diff",
                     "--no-ext-diff",
+                    "--no-textconv",
                     "--no-color",
                     "--find-renames",
                     "--unified=3",
@@ -345,7 +347,7 @@ class GitService:
         environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
         try:
             process = subprocess.Popen(
-                ["git", *arguments],
+                ["git", *safe_git_options(workspace), *arguments],
                 cwd=workspace,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

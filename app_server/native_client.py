@@ -13,6 +13,7 @@ import aiohttp
 
 from app_server.errors import RpcError
 from app_server.protocol.codec import DEFAULT_MAX_MESSAGE_BYTES, encode_message
+from app_server.protocol.timeouts import request_timeout
 from app_server.service_client import (
     ServiceClient,
     ServiceOperationError,
@@ -22,22 +23,6 @@ from app_server.service_state import ServiceFiles, ServiceRecord
 from core.version import __version__
 
 logger = logging.getLogger(__name__)
-
-
-# Requests that wait on a model or an external process (a provider probe, a
-# /compact summary, an MCP server start that may take up to its configured
-# 300s) legitimately outlast the default budget; the server keeps working on
-# them either way, so timing out early only hides a result that is coming.
-_SLOW_METHOD_TIMEOUTS = {
-    "provider/test": 120.0,
-    "thread/context/compact": 600.0,
-    "mcp/probe": 330.0,
-}
-_DEFAULT_TIMEOUT = 25.0
-
-
-def request_timeout(method: str) -> float:
-    return _SLOW_METHOD_TIMEOUTS.get(method, _DEFAULT_TIMEOUT)
 
 
 _RESTART_YOURSELF = (
@@ -77,6 +62,7 @@ class NativeRpcClient:
         self.notify = notify or (lambda _: None)
         self._on_close = on_close or (lambda: None)
         self.info: dict[str, Any] | None = None
+        self.port: int | None = None  # of the service this connection reached
         self._session: aiohttp.ClientSession | None = None
         self._socket: aiohttp.ClientWebSocketResponse | None = None
         self._reader: asyncio.Task | None = None
@@ -85,14 +71,21 @@ class NativeRpcClient:
         self.closed = asyncio.Event()
 
     async def connect(
-        self, initialize: dict, *, start: bool = False, port: int | None = None
+        self,
+        initialize: dict,
+        *,
+        start: bool = False,
+        port: int | None = None,
+        previous_port: int | None = None,
     ) -> dict:
         if self._session is not None:
             raise RuntimeError("connection already opened")
         if start:
             from cli.service_cli import start_service
 
-            await asyncio.to_thread(start_service, self.files, port=port)
+            await asyncio.to_thread(
+                start_service, self.files, port=port, previous_port=previous_port
+            )
         record, token, status = await self._discover()
         if record.version != __version__:
             await self._restart_older_service(record, status, allowed=start)
@@ -127,6 +120,7 @@ class NativeRpcClient:
                 raise ServiceUnavailable(
                     "Service handshake does not match the authenticated instance"
                 )
+            self.port = record.port
             return self.info
         except BaseException:
             await self.close()

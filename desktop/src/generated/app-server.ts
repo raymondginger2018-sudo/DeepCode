@@ -933,6 +933,12 @@ export interface InitializeResult {
     eventReplay: boolean;
     liveEvents: boolean;
     maxMessageBytes: number;
+    requestTimeouts?: {
+      defaultSeconds: number;
+      methodSeconds: {
+        [k: string]: number;
+      };
+    };
     requestRetry?: {
       default: "never";
       readMethods: string[];
@@ -1091,6 +1097,10 @@ export interface SettingsSnapshot {
   projectAccessPreset: ExecutionAccessPreset | null;
   resolvedDefaultSecurityProfile: ExecutionSecurityProfile;
   resolvedDefaultSecuritySource: "user" | "project" | "environment" | "user_legacy" | "project_legacy" | "built_in";
+  /**
+   * Security settings the project's config file asks for but cannot set: Full access, or the sandbox off.
+   */
+  ignoredProjectSecurity: ("accessPreset" | "sandbox")[];
   providers: SettingsProvider[];
   models: SettingsModel[];
 }
@@ -1292,7 +1302,16 @@ export interface McpServerInfo {
   requiredEnvKeys: string[];
   missingEnvKeys: string[];
   credentialEnvKeys: string[];
+  credentialEnv: {
+    [k: string]: string;
+  };
   headerKeys: string[];
+  envHttpHeaders: {
+    [k: string]: string;
+  };
+  envUrlParams: {
+    [k: string]: string;
+  };
   source: "user" | "project" | "plugin";
   configurationState: "configured" | "invalid" | "disabled" | "blocked" | "missing_credentials";
   configurationMessage: string;

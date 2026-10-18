@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -77,13 +78,18 @@ class PermissionMode(str, Enum):
 # Patterns are matched against normalized absolute
 # paths with fnmatch (``*`` spans path separators here, which is what we want:
 # ``*/.ssh/*`` should catch any depth). Kept deliberately small and auditable.
+# A credential directory is listed by itself too, since a search given the
+# directory reads everything in it.
 SENSITIVE_PATH_PATTERNS: tuple[str, ...] = (
     "*/.ssh",
     "*/.ssh/*",
-    "*/.aws/credentials",
-    "*/.aws/config",
+    "*/.aws",
+    "*/.aws/*",
+    "*/.config/gcloud",
     "*/.config/gcloud/*",
+    "*/.azure",
     "*/.azure/*",
+    "*/.gnupg",
     "*/.gnupg/*",
     "*/.docker/config.json",
     "*/.kube/config",
@@ -102,8 +108,38 @@ SENSITIVE_PATH_PATTERNS: tuple[str, ...] = (
     "*id_ed25519*",
 )
 
-# Argument keys inspected to find the "path" a tool touches.
+# The stores above that sit at fixed places in the home directory. The OS
+# sandbox cannot match patterns, so bash and code mode are kept out of these
+# paths instead. Name patterns (.env, *.pem, *.key …) stay with the tools:
+# builds read files like those (certifi's cacert.pem, a project's .env). So
+# does ~/.npmrc, which also says which registry npm installs from.
+_SENSITIVE_HOME_PATHS: tuple[str, ...] = (
+    ".ssh",
+    ".aws",
+    ".config/gcloud",
+    ".azure",
+    ".gnupg",
+    ".docker/config.json",
+    ".kube/config",
+    ".netrc",
+    ".pypirc",
+    ".git-credentials",
+)
+# What in ~/.ssh is not secret and lets ssh reach a host through an agent
+# (SSH_AUTH_SOCK): its config, the host keys it trusts and public keys. Every
+# other file there, private keys whatever their name, stays out of reach.
+_SSH_PUBLIC_FILES = ("config", "config.d/*", "known_hosts*", "*.pub")
+
+# Argument keys whose value a permission rule pattern is matched against.
 _PATH_ARG_KEYS = ("file_path", "path", "root", "workspace_path", "target", "filename")
+# For the protected-path check an argument names a path when its key says so,
+# at any depth: MCP tools spell paths many ways (paths, source, destination,
+# output_dir ...). Values under other keys (content, pattern, query ...) are
+# left alone; text that merely mentions .env is not a path.
+_PATH_KEY = re.compile(
+    r"path|file|dir|folder|root|source|src|dest|dst|target|location|cwd",
+    re.IGNORECASE,
+)
 _PATCH_PATH_PREFIXES = (
     "*** Add File: ",
     "*** Update File: ",
@@ -190,6 +226,61 @@ def _normalize_path(raw: str, cwd: str | None) -> str:
         return raw
 
 
+def is_sensitive_path(raw: str, cwd: str | None = None) -> bool:
+    """Whether ``raw`` names a protected credential location.
+
+    The path is checked as written and with symlinks resolved, so a link in
+    the workspace cannot reach ``~/.ssh/id_rsa``, and without regard to case,
+    since the default macOS and Windows filesystems ignore it.
+    """
+    normalized = _normalize_path(raw, cwd)
+    try:
+        candidates = {normalized, os.path.realpath(normalized)}
+    except (OSError, ValueError):
+        candidates = {normalized}
+    for candidate in candidates:
+        probe = candidate.replace(os.sep, "/").casefold()
+        name = probe.rsplit("/", 1)[-1]
+        for pattern in SENSITIVE_PATH_PATTERNS:
+            if fnmatch.fnmatchcase(probe, pattern) or fnmatch.fnmatchcase(
+                name, pattern
+            ):
+                return True
+    return False
+
+
+def sensitive_locations() -> tuple[str, ...]:
+    """The credential stores on this machine a sandboxed command may not read."""
+    from core.config import deepcode_home  # lazy: core.config is heavy
+
+    home = Path.home()
+    deepcode = deepcode_home()
+    return (
+        *(str(home / name) for name in _SENSITIVE_HOME_PATHS),
+        str(deepcode / "credentials.json"),
+        str(deepcode / "deepcode_config.json"),
+    )
+
+
+def public_files_in_sensitive_locations() -> tuple[str, ...]:
+    """Glob patterns for files in :func:`sensitive_locations` that a sandboxed
+    command may still read (never write)."""
+    ssh = Path.home() / ".ssh"
+    return tuple(str(ssh / name) for name in _SSH_PUBLIC_FILES)
+
+
+def _path_values(arguments: Mapping[str, object]):
+    """Strings under path-like keys in ``arguments``, nested ones included."""
+    for name, value in arguments.items():
+        name = str(name)
+        items = value if isinstance(value, (list, tuple)) else [value]
+        for item in items:
+            if isinstance(item, Mapping):
+                yield from _path_values(item)
+            elif isinstance(item, str) and item.strip() and _PATH_KEY.search(name):
+                yield item
+
+
 _SHELL_TOOL_NAMES = ("bash", "exec", "execute_bash", "execute_commands")
 
 
@@ -250,13 +341,7 @@ class PermissionEngine:
         return False
 
     def _candidate_paths(self, arguments: Mapping[str, object]) -> list[str]:
-        paths: list[str] = []
-        for key in _PATH_ARG_KEYS:
-            value = arguments.get(key)
-            if isinstance(value, str) and value.strip():
-                paths.append(value)
-            elif isinstance(value, (list, tuple)):
-                paths.extend(v for v in value if isinstance(v, str) and v.strip())
+        paths = list(_path_values(arguments))
         # apply_patch carries paths in a structured patch envelope rather than
         # separate JSON fields. Extract only its declarative path directives so
         # the same central protection applies without a tool-name special case.
@@ -274,13 +359,8 @@ class PermissionEngine:
     def hits_sensitive_path(self, arguments: Mapping[str, object]) -> str | None:
         """Return the offending raw path if any argument targets a secret."""
         for raw in self._candidate_paths(arguments):
-            normalized = _normalize_path(raw, self.cwd)
-            probe = normalized.replace(os.sep, "/")
-            for pattern in SENSITIVE_PATH_PATTERNS:
-                if fnmatch.fnmatch(probe, pattern) or fnmatch.fnmatch(
-                    os.path.basename(probe), pattern
-                ):
-                    return raw
+            if is_sensitive_path(raw, self.cwd):
+                return raw
         return None
 
     @staticmethod

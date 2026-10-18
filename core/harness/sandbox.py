@@ -43,12 +43,23 @@ by native Windows Python). Set ``DEEPCODE_SHELL`` to pin a specific shell.
 
 from __future__ import annotations
 
+import glob
 import os
 import platform
 import shutil
-import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from functools import lru_cache
+from pathlib import Path
+
+from loguru import logger
+
+from core.harness.permissions import (
+    public_files_in_sensitive_locations,
+    sensitive_locations,
+)
+from core.platform_compat import script_command
 
 # Absolute path — never resolved via PATH (PATH-injection defense).
 _MACOS_SANDBOX_EXEC = "/usr/bin/sandbox-exec"
@@ -64,17 +75,37 @@ _MACOS_SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 _POSIX_SHELL = "/bin/bash"
 _SHELL_ENV_VAR = "DEEPCODE_SHELL"
 
+_WINDOWS_JOB_LAUNCHER = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "windows_sandbox.py"
+)
+
+
+def _is_wsl_launcher(path: str) -> bool:
+    """``bash.exe`` in the Windows directory or a Store app alias starts WSL."""
+    lowered = path.replace("/", "\\").lower()
+    windows = os.environ.get("SystemRoot", "C:\\Windows").replace("/", "\\").lower()
+    return (
+        lowered.startswith(windows.rstrip("\\") + "\\") or "\\windowsapps\\" in lowered
+    )
+
 
 @lru_cache(maxsize=1)
 def _probe_shell() -> str:
     """Best executable shell for this platform, probed once per process."""
     if os.name != "nt":
         return _POSIX_SHELL
-    # Git for Windows ships bash outside the POSIX layout (…\Git\usr\bin\bash.exe);
-    # PATH lookup is the only portable way to find it.
+    # Prefer the bash that ships beside Git for Windows' cmd directory: it is
+    # the most reliable Windows shell and needs no POSIX mount table.
+    git = shutil.which("git")
+    if git:
+        bash = Path(git).resolve().parent.parent / "bin" / "bash.exe"
+        if bash.is_file():
+            return str(bash)
+    # Any other bash on PATH (MSYS2, Cygwin, ...), except the WSL launcher,
+    # which runs a Linux distro instead of the user's Windows tools.
     for candidate in ("bash", "sh"):
         found = shutil.which(candidate)
-        if found:
+        if found and not _is_wsl_launcher(found):
             return found
     # Nothing usable found. Keep the POSIX default rather than silently
     # substituting a different shell language: the failure then surfaces at the
@@ -102,18 +133,27 @@ class SandboxPolicy:
 
     ``writable_roots`` are absolute directories the command may modify;
     everything else on disk is read-only. Reads are unrestricted (agents
-    routinely need to read system headers, site-packages, etc.).
+    routinely need to read system headers, site-packages, etc.) except for
+    ``unreadable``: credential stores the command may neither read nor write.
+    ``readable`` names files inside them (glob patterns) it may still read.
     """
 
     writable_roots: tuple[str, ...] = ()
     allow_network: bool = False
+    unreadable: tuple[str, ...] = ()
+    readable: tuple[str, ...] = ()
 
     @classmethod
     def for_workspace(
         cls, workspace: str | os.PathLike[str], *, allow_network: bool = False
     ) -> SandboxPolicy:
         root = os.path.abspath(str(workspace))
-        return cls(writable_roots=(root,), allow_network=allow_network)
+        return cls(
+            writable_roots=(root,),
+            allow_network=allow_network,
+            unreadable=sensitive_locations(),
+            readable=public_files_in_sensitive_locations(),
+        )
 
     def normalized_roots(self) -> list[str]:
         return [os.path.abspath(r) for r in self.writable_roots if r]
@@ -278,9 +318,89 @@ _SEATBELT_NETWORK_POLICY = r"""
 """
 
 
+# Paths in a writable root that DeepCode itself acts on later, outside the
+# sandbox: the next session loads the project's hooks (.deepcode/hooks.json,
+# .claude/settings.json) and config from them. A sandboxed command may not
+# create or change them.
+_CONTROL_DIRS = (".deepcode", ".claude")
+_CONTROL_FILE = "deepcode_config.json"
+_CONTROL_PATHS = (*_CONTROL_DIRS, _CONTROL_FILE)
+# In a repository that already exists, the parts of .git that make git run a
+# program (hooks, config) or take those from another git dir (commondir,
+# submodule and linked-worktree git dirs), plus .git itself so it cannot be
+# swapped for one the command wrote. The rest stays writable, so commits and
+# branches still work. A repository the command starts is not covered, which
+# keeps git init working.
+_GIT_CONTROL_PATHS = (
+    "config",
+    "config.worktree",
+    "commondir",
+    "hooks",
+    "modules",
+    "worktrees",
+)
+
+
+def _control_paths(root: str) -> list[str]:
+    """What a sandboxed command may not change inside writable ``root``
+    (besides ``.git`` itself)."""
+    paths = [os.path.join(root, name) for name in _CONTROL_PATHS]
+    git = os.path.join(root, ".git")
+    if os.path.isdir(git):
+        paths += [os.path.join(git, name) for name in _GIT_CONTROL_PATHS]
+    return paths
+
+
+def _sbpl_string(path: str) -> str:
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _sbpl_regex(directory: str, name_glob: str) -> str:
+    """A seatbelt regex for ``name_glob`` (``*`` only) inside ``directory``.
+
+    Each character that is not plainly literal goes in a bracket: seatbelt's
+    regex dialect rejects some backslash escapes (``\\-``).
+    """
+
+    def literal(text: str) -> str:
+        return "".join(
+            ch
+            if ch.isalnum() or ch in "/_-~ ,:@%="
+            else {"^": "\\^", "]": "[]]", "\\": "[\\]"}.get(ch, f"[{ch}]")
+            for ch in text
+        )
+
+    pattern = "[^/]*".join(literal(part) for part in name_glob.split("*"))
+    return f"^{literal(directory)}/{pattern}$"
+
+
+def _public_in(store: str, readable) -> list[str]:
+    """The ``readable`` patterns inside ``store``, relative to it."""
+    prefix = os.path.abspath(store) + os.sep
+    return [
+        pattern[len(prefix) :]
+        for pattern in map(os.path.abspath, readable)
+        if pattern.startswith(prefix)
+    ]
+
+
+def _as_resolved(paths) -> list[str]:
+    """Each path as given and resolved. Seatbelt matches the resolved path (in
+    the filesystem's case), so naming where a path really is also covers it
+    when reached through a symlink."""
+    return list(
+        dict.fromkeys(
+            variant
+            for path in paths
+            for variant in (os.path.abspath(path), os.path.realpath(path))
+        )
+    )
+
+
 def _seatbelt_profile(policy: SandboxPolicy) -> str:
     """Deny-by-default seatbelt (.sbpl): the curated base + broad reads + writes
-    to ephemeral/device areas and the policy's roots + optional network."""
+    to ephemeral/device areas and the policy's roots + optional network, minus
+    the roots' control paths and the policy's credential stores."""
     parts = [
         _SEATBELT_BASE_POLICY.rstrip(),
         "",
@@ -298,41 +418,115 @@ def _seatbelt_profile(policy: SandboxPolicy) -> str:
         "",
         "; writable: the policy's workspace roots",
     ]
-    for root in policy.normalized_roots():
-        escaped = root.replace("\\", "\\\\").replace('"', '\\"')
-        parts.append(f'(allow file-write* (subpath "{escaped}"))')
+    roots = policy.normalized_roots()
+    for root in roots:
+        parts.append(f"(allow file-write* (subpath {_sbpl_string(root)}))")
+    if roots:
+        gits = [os.path.join(root, ".git") for root in roots]
+        controls = [path for root in roots for path in _control_paths(root)]
+        parts.append("")
+        parts.append("; control paths in the roots: DeepCode acts on them unsandboxed")
+        parts.append("(deny file-write*")
+        parts.extend(
+            f"  (literal {_sbpl_string(git)})"
+            for git in _as_resolved(git for git in gits if os.path.lexists(git))
+        )
+        parts.extend(
+            f"  (subpath {_sbpl_string(path)})" for path in _as_resolved(controls)
+        )
+        parts[-1] += ")"
+    if policy.unreadable:
+        parts.append("")
+        parts.append("; credential stores: not writable, and not readable")
+        parts.append("; except for the files the policy names as public")
+        parts.append("(deny file-write*")
+        parts.extend(
+            f"  (subpath {_sbpl_string(path)})"
+            for path in _as_resolved(policy.unreadable)
+        )
+        parts[-1] += ")"
+        parts.append("(deny file-read*")
+        for store in policy.unreadable:
+            public = _public_in(store, policy.readable)
+            for path in _as_resolved([store]):
+                keep = "".join(
+                    f' (require-not (regex #"{_sbpl_regex(path, name)}"))'
+                    for name in public
+                )
+                parts.append(
+                    f"  (require-all (subpath {_sbpl_string(path)}){keep})"
+                    if keep
+                    else f"  (subpath {_sbpl_string(path)})"
+                )
+        parts[-1] += ")"
     if policy.allow_network:
         parts.append(_SEATBELT_NETWORK_POLICY.rstrip())
     return "\n".join(parts) + "\n"
 
 
-def _write_seatbelt_profile(policy: SandboxPolicy) -> str:
-    """Write the profile to a temp file and return its path (caller cleans up)."""
-    fd, path = tempfile.mkstemp(prefix="deepcode-sb-", suffix=".sbpl")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(_seatbelt_profile(policy))
-    except Exception:
-        os.unlink(path)
-        raise
-    return path
+# bwrap can only mount over a path that exists. A control directory the
+# workspace lacks is held, for as long as a command runs, by an empty
+# placeholder mounted read-only; commands running at once share it.
+_placeholders: dict[str, int] = {}
+_placeholders_lock = threading.Lock()
+
+
+def _hold_placeholder(path: str) -> bool:
+    with _placeholders_lock:
+        if path not in _placeholders:
+            try:
+                os.mkdir(path)
+            except OSError:
+                return False  # it exists (or cannot be made): nothing to hold
+            _placeholders[path] = 0
+        _placeholders[path] += 1
+        return True
+
+
+def _release_placeholder(path: str) -> None:
+    with _placeholders_lock:
+        _placeholders[path] -= 1
+        if _placeholders[path]:
+            return
+        del _placeholders[path]
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass  # DeepCode itself wrote into it meanwhile: it is real now
 
 
 @dataclass
 class WrappedCommand:
-    """A sandboxed command plus any temp artifact to clean up after run."""
+    """A sandboxed command, and what to undo once it has run.
+
+    ``placeholders`` are the empty directories holding bwrap's mounts.
+    ``watched`` is a project config file that did not exist: one that does
+    after the command was made by it (bwrap could not stop that), and is set
+    aside before DeepCode would load it. Callers run :meth:`cleanup` after
+    the command.
+    """
 
     argv: list[str]
-    cleanup_path: str | None = None
     backend: str = "none"
     extra_env: dict[str, str] = field(default_factory=dict)
+    placeholders: list[str] = field(default_factory=list)
+    watched: list[str] = field(default_factory=list)
 
     def cleanup(self) -> None:
-        if self.cleanup_path and os.path.exists(self.cleanup_path):
-            try:
-                os.unlink(self.cleanup_path)
-            except OSError:
-                pass
+        for path in self.placeholders:
+            _release_placeholder(path)
+        self.placeholders = []
+        for path in self.watched:
+            if os.path.lexists(path):
+                aside = f"{path}.from-sandbox-{time.time_ns()}"
+                try:
+                    os.rename(path, aside)
+                except OSError:
+                    continue
+                logger.warning(
+                    "A sandboxed command created {}; set aside as {}", path, aside
+                )
+        self.watched = []
 
 
 def wrap_argv_command(
@@ -349,42 +543,72 @@ def wrap_argv_command(
     backend = sandbox_backend()
 
     if backend == "seatbelt":
-        profile_path = _write_seatbelt_profile(policy)
-        argv = [_MACOS_SANDBOX_EXEC, "-f", profile_path, *inner_argv]
-        return WrappedCommand(argv=argv, cleanup_path=profile_path, backend=backend)
+        # Inline, not a file: a profile file would sit in the temp directory,
+        # which sandboxed commands may write, so one still running could
+        # swap the profile of the next command before it starts.
+        argv = [_MACOS_SANDBOX_EXEC, "-p", _seatbelt_profile(policy), *inner_argv]
+        return WrappedCommand(argv=argv, backend=backend)
 
     if backend == "bwrap":
         argv = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
-        argv += ["--tmpfs", "/tmp"]
+        # Its own process namespace: nothing the command starts outlives it
+        # (to write where the placeholders below no longer stand guard).
+        argv += ["--unshare-pid", "--tmpfs", "/tmp"]
+        placeholders: list[str] = []
+        watched: list[str] = []
         for root in policy.normalized_roots():
             if os.path.exists(root):
                 argv += ["--bind", root, root]
+        for root in policy.normalized_roots():
+            # Real paths, as for the stores below: bwrap does not follow a
+            # symlinked destination.
+            git = os.path.realpath(os.path.join(root, ".git"))
+            if os.path.isdir(git):
+                # Mounted on itself: a mount point cannot be moved away.
+                argv += ["--bind", git, git]
+            elif os.path.isfile(git):
+                argv += ["--ro-bind", git, git]
+            for path in map(os.path.realpath, _control_paths(root)):
+                name = os.path.basename(path)
+                if name in _CONTROL_DIRS and _hold_placeholder(path):
+                    placeholders.append(path)
+                if os.path.exists(path):
+                    argv += ["--ro-bind", path, path]
+                elif name == _CONTROL_FILE:
+                    watched.append(path)
+        # Mounted over after the binds so they win even inside a writable
+        # root. bwrap can only mount over what exists; a store that does not
+        # exist has nothing to hide. A symlinked store (dotfile managers) is
+        # masked where it really is: bwrap would not follow the link there.
+        for store in policy.unreadable:
+            path = os.path.realpath(store)
+            if os.path.isdir(path):
+                argv += ["--tmpfs", path]
+                # ... with the files the policy names as public back in it.
+                for name in _public_in(store, policy.readable):
+                    for public in sorted(glob.glob(os.path.join(path, name))):
+                        if os.path.isfile(public):
+                            argv += ["--ro-bind", public, public]
+            elif os.path.exists(path):
+                argv += ["--ro-bind", "/dev/null", path]
         if not policy.allow_network:
             argv += ["--unshare-net"]
         argv += ["--die-with-parent", *inner_argv]
-        return WrappedCommand(argv=argv, backend=backend)
+        return WrappedCommand(
+            argv=argv, backend=backend, placeholders=placeholders, watched=watched
+        )
 
     if backend == "job":
-        # Windows Job Object launcher: same wrapper pattern as seatbelt/bwrap, but
-        # launched by *file path* rather than ``-m core.harness.windows_sandbox``.
-        # The ``-m`` form needs the repo root on ``sys.path``, so it only resolved when
-        # the caller's cwd happened to be the repo; measured 2026-09-27, from any other
-        # cwd it died with ``ModuleNotFoundError: No module named 'core'`` and rc=1, i.e.
-        # sandboxing failed exactly where it is most needed — a shell whose cwd walked
-        # away from the checkout.  ``windows_sandbox.py`` imports only the stdlib, so an
-        # absolute path resolves from anywhere.  It creates a KILL_ON_JOB_CLOSE job,
-        # spawns the inner command into it suspended, and resumes it — the whole process
-        # tree dies with the wrapper.
-        import sys as _sys
-
-        argv = [
-            _sys.executable,
-            os.path.join(
-                os.path.dirname(os.path.abspath(__file__)), "windows_sandbox.py"
-            ),
-            "--",
-            *inner_argv,
-        ]
+        # Windows Job Object launcher: same wrapper pattern as seatbelt/bwrap.
+        # ``python windows_sandbox.py -- <inner argv...>`` creates a
+        # KILL_ON_JOB_CLOSE job, spawns the inner command into it suspended,
+        # and resumes it — the whole process tree dies with the wrapper. It
+        # runs by path, not ``-m``: it needs only the standard library, and a
+        # command's environment does not carry DeepCode's PYTHONPATH. Measured
+        # 2026-09-27, the ``-m`` form died with
+        # ``ModuleNotFoundError: No module named 'core'`` from any cwd outside
+        # the checkout; the absolute path resolves from anywhere.
+        argv = [*script_command(_WINDOWS_JOB_LAUNCHER), "--", *inner_argv]
         return WrappedCommand(argv=argv, backend=backend)
 
     return WrappedCommand(argv=list(inner_argv), backend="none")

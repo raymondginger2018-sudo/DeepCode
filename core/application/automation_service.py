@@ -606,11 +606,7 @@ class AutomationService:
                     raise AutomationNotFoundError(f"automation run not found: {run_id}")
                 if current.status.is_terminal:
                     return current
-                current = (
-                    self._provision_run(current).run
-                    if current.goal_id is not None and current.turn_id is None
-                    else self._reconcile_run(current)
-                )
+                current = self._converge_run(current)
                 if current.status.is_terminal:
                     return current
 
@@ -677,21 +673,28 @@ class AutomationService:
             with self.database.read() as connection:
                 run = AutomationRunRepository(connection).get_for_goal(turn.goal_id)
             if run is not None and not run.status.is_terminal:
-                self._reconcile_run(run)
+                self._converge_run(run)
 
     def _reconcile_runs_locked(self) -> int:
         with self.database.read() as connection:
             active = AutomationRunRepository(connection).list_active()
         changed = 0
         for run in active:
-            before = run
-            if run.goal_id is not None and run.turn_id is None:
-                after = self._provision_run(run).run
-            else:
-                after = self._reconcile_run(run)
-            if after != before:
+            if self._converge_run(run) != run:
                 changed += 1
         return changed
+
+    def _converge_run(self, run: AutomationRun) -> AutomationRun:
+        """Take one open Run a step towards settlement.
+
+        A Run whose initial Turn was never attached is provisioned, whichever
+        path reaches it first. Judging it by its Goal's other Turns instead,
+        as the settlement of a foreign Turn did, interrupted it for a Turn it
+        never owned while a reconciliation pass would have started its own.
+        """
+        if run.goal_id is not None and run.turn_id is None:
+            return self._provision_run(run).run
+        return self._reconcile_run(run)
 
     def _trigger(
         self,
@@ -1118,7 +1121,9 @@ class AutomationService:
             raise AutomationNotFoundError(f"automation run not found: {run.id}")
         if latest.status.is_terminal:
             return latest
-        desired = self._desired_run_state(latest)
+        # Between two Goal Turns, a Run must not read as blocked by an idle Goal.
+        with self.goals.settlement_scope(latest.thread_id):
+            desired = self._desired_run_state(latest)
         # Reconciliation may inspect a stable non-terminal state repeatedly.
         # ``updated_at`` is an observation timestamp, not a state transition;
         # do not turn it into a write/event heartbeat when every durable
@@ -1128,8 +1133,8 @@ class AutomationService:
         return self._persist_run_state(latest, desired)
 
     def _desired_run_state(self, run: AutomationRun) -> AutomationRun:
-        now = _not_before(run.updated_at)
         if run.goal_id is None:
+            now = _not_before(run.updated_at)
             if run.turn_id is None:
                 return replace(
                     run,
@@ -1156,6 +1161,9 @@ class AutomationService:
             continue_from_latest_completion=True,
         )
         active = self.turns.active_for_thread(run.thread_id)
+        # Read the clock only after looking for the active Turn: it may settle
+        # while this runs, and a Run closed without it must not end before it.
+        now = _not_before(run.updated_at)
         if active is not None and active.goal_id == run.goal_id:
             if run.turn_id is None:
                 return replace(
@@ -1172,7 +1180,9 @@ class AutomationService:
             # one-open-run guard while its attributed Turn is still executing.
             return _run_from_turn(run, active, terminal_from_turn=False)
 
-        goal = self.goals.read(run.thread_id)
+        # The outcome is read with the Goal, not later: the Goal may change
+        # while the Run is judged, and its reason must be the judged state's.
+        goal, outcome = self.goals.read_with_outcome(run.thread_id)
         if goal is None:
             if run.turn_id is None:
                 return run
@@ -1263,7 +1273,6 @@ class AutomationService:
         else:
             latest_goal_turn = goal_turns[-1] if goal_turns else initial
 
-        outcome = self.goals.read_outcome(run.thread_id)
         if goal.status is ThreadGoalStatus.COMPLETE:
             return replace(
                 run,

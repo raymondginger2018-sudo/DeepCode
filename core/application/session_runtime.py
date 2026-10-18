@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import logging
 import os
 import re
 import threading
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -33,10 +35,15 @@ from core.application.agent_adapter import (
     AgentSessionPort,
     ApprovalCallback,
 )
-from core.application.errors import ConflictError, ThreadNotFoundError
+from core.application.errors import (
+    ConflictError,
+    ThreadNotFoundError,
+    ThreadUnreadableError,
+)
 from core.domain.execution_permission import ExecutionPermissionMode
 from core.domain.execution_profile import ExecutionProfile
 from core.domain.execution_security import ExecutionSecurityProfile
+from core.domain.message_provenance import InputDeliveryState, TurnInputSource
 from core.file_lock import FileLease
 from core.sessions import Session, SessionStore
 from core.sessions.transcript import (
@@ -44,6 +51,8 @@ from core.sessions.transcript import (
     visible_kernel_history,
 )
 from core.skills.host import SkillWorkspaceRegistry
+
+logger = logging.getLogger(__name__)
 
 # How often a Turn re-checks a Session that `/compact` is still rewriting.
 _COMPACTION_POLL_SECONDS = 0.05
@@ -70,6 +79,18 @@ class ApprovalRouter:
         return bool(result)
 
 
+class HistoryRouter:
+    """Keep a stable AgentSession history sink while Turns provide the recorder."""
+
+    def __init__(self) -> None:
+        self.current: Callable[[list[dict[str, Any]]], None] | None = None
+
+    def __call__(self, history: list[dict[str, Any]]) -> None:
+        recorder = self.current
+        if recorder is not None:
+            recorder(history)
+
+
 @dataclass(slots=True)
 class LiveSessionRuntime:
     session_id: str
@@ -80,6 +101,7 @@ class LiveSessionRuntime:
     permission_mode_override: ExecutionPermissionMode | None
     agent: AgentSessionPort
     approvals: ApprovalRouter
+    history: HistoryRouter
     canonical_message_count: int
     runtime_key: object
     inputs: TurnInputMailbox
@@ -121,6 +143,12 @@ class SessionRuntimeRegistry:
         self._runtimes: OrderedDict[str, LiveSessionRuntime] = OrderedDict()
         self._mailbox_lock = threading.Lock()
         self._mailboxes: dict[str, TurnInputMailbox] = {}
+        # The record a committed Steer is written with when the Turn reads
+        # it, by (session, message id); a Steer never read leaves no record.
+        self._steer_records: dict[tuple[str, str], dict[str, Any]] = {}
+        # Notes a running Turn will not read, held until it ends (see the
+        # note sink), by session.
+        self._held_notes: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._goal_handler: GoalRuntimeHandler | None = None
         self._goal_runtimes: dict[str, GoalRuntimeRouter] = {}
 
@@ -142,10 +170,18 @@ class SessionRuntimeRegistry:
         execution_security_profile: ExecutionSecurityProfile | None = None,
         permission_mode_override: ExecutionPermissionMode | None = None,
         approval_callback: ApprovalCallback,
+        history_recorder: Callable[[list[dict[str, Any]]], None] | None = None,
     ) -> AgentSessionPort:
+        """Take the Session's agent for one Turn.
+
+        ``history_recorder`` receives the model history as the agent reports
+        it, for the Turn to record as it happens.
+        """
         await self._wait_for_compaction(session_id)
         canonical = self.store.get_session(session_id)
         if canonical is None:
+            if not self.store.is_missing(session_id):
+                raise ThreadUnreadableError(session_id)
             raise ThreadNotFoundError(f"session not found: {session_id}")
 
         # The canonical Session carries its own resolved composition (the
@@ -204,6 +240,7 @@ class SessionRuntimeRegistry:
             )
         runtime.run_lease = run_lease
         runtime.approvals.current = approval_callback
+        runtime.history.current = history_recorder
         runtime.active = True
         self._runtimes[session_id] = runtime
         await self._evict_idle()
@@ -253,13 +290,30 @@ class SessionRuntimeRegistry:
         if turn_id is not None:
             self._mailbox(session_id).deactivate(turn_id)
             self._goal_runtime(session_id).deactivate(turn_id)
+            with self._mailbox_lock:
+                for key, record in tuple(self._steer_records.items()):
+                    if key[0] == session_id and record.get("turnId") == turn_id:
+                        del self._steer_records[key]
         if runtime is None:
             return
         runtime.approvals.current = None
+        runtime.history.current = None
+        # Still holding the Session, so nothing another process runs next
+        # lands ahead of them.
+        self._write_held_notes(session_id)
         runtime.active = False
         if runtime.run_lease is not None:
             runtime.run_lease.close()
             runtime.run_lease = None
+
+    def _write_held_notes(self, session_id: str) -> None:
+        with self._mailbox_lock:
+            held = self._held_notes.pop(session_id, [])
+        for text, metadata in held:
+            try:
+                self.store.append_message(session_id, "user", text, metadata=metadata)
+            except Exception:  # noqa: BLE001 - releasing the Session must go on
+                logger.exception("could not write a held note for %s", session_id)
 
     def reserve_input(
         self,
@@ -274,7 +328,18 @@ class SessionRuntimeRegistry:
         self,
         session_id: str,
         reservation: TurnInputReservation,
+        *,
+        record: dict[str, Any] | None = None,
     ) -> None:
+        """Hand reserved input to the Turn; ``record`` is a Steer's metadata.
+
+        The Steer is written to the canonical Session with it when the Turn
+        reads it, in the place the model reads it.
+        """
+
+        if record is not None:
+            with self._mailbox_lock:
+                self._steer_records[(session_id, reservation.message_id)] = record
         self._mailbox(session_id).commit(reservation)
 
     def cancel_input(
@@ -283,6 +348,8 @@ class SessionRuntimeRegistry:
         reservation: TurnInputReservation,
     ) -> None:
         self._mailbox(session_id).cancel(reservation)
+        with self._mailbox_lock:
+            self._steer_records.pop((session_id, reservation.message_id), None)
 
     def inject_transient(
         self,
@@ -298,6 +365,14 @@ class SessionRuntimeRegistry:
         canonical = self.store.get_session(session_id)
         if runtime is not None and canonical is not None:
             runtime.canonical_message_count = len(canonical.messages)
+
+    def mark_stale(self, session_id: str) -> None:
+        """Rebuild the resident history from the canonical Session next time."""
+
+        runtime = self._runtimes.get(session_id)
+        if runtime is not None:
+            # No Session has this many messages, so the next acquire reloads.
+            runtime.canonical_message_count = -1
 
     def clear_live_history(self, session_id: str) -> None:
         """Clear only the resident model context, preserving canonical history."""
@@ -430,6 +505,7 @@ class SessionRuntimeRegistry:
         agent_preset: AgentPresetSnapshot | None = None,
     ) -> LiveSessionRuntime:
         approvals = ApprovalRouter()
+        history = HistoryRouter()
         inputs = self._mailbox(canonical.session_id)
         goals = self._goal_runtime(canonical.session_id)
         create = self.factory.create
@@ -453,6 +529,8 @@ class SessionRuntimeRegistry:
             create_kwargs["active_turn_id_provider"] = lambda: inputs.active_turn_id
         if _accepts_keyword(create, "runtime_input_sink"):
             create_kwargs["runtime_input_sink"] = inputs.put_transient
+        if _accepts_keyword(create, "history_sink"):
+            create_kwargs["history_sink"] = history
         if _accepts_keyword(create, "subagent_transcript_sink"):
             # The child-autopsy channel: every sub-agent turn dumps its full
             # conversation under the parent Session's own directory, where
@@ -488,6 +566,7 @@ class SessionRuntimeRegistry:
             permission_mode_override=permission_mode_override,
             agent=agent,
             approvals=approvals,
+            history=history,
             canonical_message_count=len(canonical.messages),
             runtime_key=runtime_key,
             inputs=inputs,
@@ -676,31 +755,62 @@ class SessionRuntimeRegistry:
     def _context_note_sink(self, session_id: str, inputs: TurnInputMailbox):
         """The runner's mid-turn persistence callback for one live Session."""
 
-        def note(content: str, source: str, *, already_in_history: bool = True) -> None:
-            text = str(content or "").strip()
-            if not text:
+        def note(
+            content: str,
+            source: str,
+            *,
+            already_in_history: bool = True,
+            message_id: str | None = None,
+        ) -> None:
+            # Kept exactly as the model reads it, or the record would not be
+            # recognized as this message and would be written a second time.
+            text = str(content or "")
+            if not text.strip():
+                return
+            metadata: dict[str, Any] = {
+                "schemaVersion": 3,
+                "delivery": ("mid_turn" if already_in_history else "between_turns"),
+                "source": source,
+                **({"turnId": inputs.active_turn_id} if inputs.active_turn_id else {}),
+            }
+            if source == TurnInputSource.STEER.value and message_id is not None:
+                # A Steer is user input, not a note: it keeps the receipt it
+                # was accepted with, and it was delivered since it is read now.
+                with self._mailbox_lock:
+                    record = self._steer_records.pop((session_id, message_id), None)
+                metadata = {
+                    "schemaVersion": 3,
+                    "messageId": message_id,
+                    "source": source,
+                    **(record or {}),
+                    "deliveryState": InputDeliveryState.ACCEPTED.value,
+                }
+            runtime = self._runtimes.get(session_id)
+            if (
+                not already_in_history
+                and runtime is not None
+                and runtime.history.current is not None
+            ):
+                # A Turn is writing this Session as it happens, and will not
+                # read this (a sub-agent result its full or closing mailbox
+                # refused). Written now it could land between a tool call and
+                # its result, which providers refuse; it is written when the
+                # Turn ends, for the next Turn to read.
+                with self._mailbox_lock:
+                    self._held_notes.setdefault(session_id, []).append((text, metadata))
                 return
             stored = self.store.append_message(
                 session_id,
                 "user",
                 text,
-                metadata={
-                    "schemaVersion": 3,
-                    "delivery": ("mid_turn" if already_in_history else "between_turns"),
-                    "source": source,
-                    **(
-                        {"turnId": inputs.active_turn_id}
-                        if inputs.active_turn_id
-                        else {}
-                    ),
-                },
+                metadata=metadata,
             )
             if stored is None:
                 return
             # ``already_in_history`` decides whether the live runtime's model
-            # history already contains this text. Mid-turn notes do (the
-            # runner appended them before reporting), so the count is synced
-            # to keep the resident history authoritative. A note written
+            # history holds this text. Mid-turn notes do (the runner adds each
+            # one right after reporting it), so the count is synced to keep
+            # the resident history authoritative. A note written
             # AFTER its Turn closed — a sub-agent result that lost the
             # delivery race — is only in the canonical log, so the count is
             # deliberately left stale: the next acquire sees the mismatch and
@@ -749,6 +859,7 @@ def _accepts_keyword(callable_object, name: str) -> bool:
 
 __all__ = [
     "ApprovalRouter",
+    "HistoryRouter",
     "LiveSessionRuntime",
     "SessionRuntimeRegistry",
 ]

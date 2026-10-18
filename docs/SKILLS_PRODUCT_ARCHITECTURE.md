@@ -14,7 +14,11 @@ code are explicitly out of scope.
    cross-directory Session discovery remain backward compatible.
 3. A Skill never grants filesystem, process, network, or tool permissions. Its
    `allowed-tools` declaration can only narrow the tools already allowed by the
-   Session policy.
+   Session policy. It narrows by tool name: a Claude-style `Bash(git status:*)`
+   admits the whole bash tool, and an entry that is not a tool name is ignored;
+   both are reported as catalog warnings. A name the Session has no tool for
+   is a warning in the Turn, and a declaration naming no tool the Session has
+   restricts nothing rather than leaving the Turn without tools.
 4. Project Skills are code from the working tree. Desktop may expose their
    metadata while a Project is untrusted, but it must not expose instructions
    or execute a Turn until the Project is trusted. Starting the CLI with an
@@ -57,10 +61,11 @@ New imports and creator output use `.agents/skills` only. Compatibility roots
 are never migrated, overwritten, or deleted automatically, so existing IDs and
 Sessions remain valid.
 
-Only the first enabled candidate is active for implicit name lookup. Other
-candidates remain visible as `shadowed`. Structured selection by `skillId` is
-unambiguous. A plain `$name` that is ambiguous among selectable entries fails
-before model execution instead of guessing.
+Only the first enabled candidate is active for its name. Other candidates
+remain visible as `shadowed`. A name, whether `$name`, `/skill name`, or the
+model's `skill` tool, selects the active candidate, so a project or user Skill
+overrides a bundled one with the same name. Structured selection by `skillId`
+is unambiguous and still reaches a shadowed candidate.
 
 ## Provider boundary
 
@@ -227,8 +232,8 @@ Anthropic, and compatible providers one consistent role model without
 elevating user-authored Skill bodies.
 
 Plain `$name` mentions are a compatibility path. They are parsed in the core
-runtime, never in a frontend, and become explicit selections only when the name
-is unambiguous. The visible user message is not rewritten.
+runtime, never in a frontend, and become explicit selections of the Skill that
+is active for that name. The visible user message is not rewritten.
 
 The model may still use the progressive-disclosure `skill` tool for implicit
 selection. A per-Turn invocation ledger ensures the same Skill revision is
@@ -369,7 +374,7 @@ The feature is complete only when:
 - Desktop Composer and management views share one deduplicated catalog state;
 - a fake contributed Provider works through the public source seam without
   local-path access or frontend special cases;
-- structured and unambiguous `$name` invocation resolve to the same snapshot;
+- structured and `$name` invocation resolve to the same snapshot;
 - explicit instructions are present before the first model-provider call;
 - catalog listing retains no instruction bodies and every content read stays on
   the listing Provider;

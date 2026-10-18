@@ -27,6 +27,7 @@ from core.persistence.event_repository import EventRepository
 from core.persistence.execution_repository import TurnRepository
 from core.persistence.project_repository import ProjectRepository
 from core.persistence.thread_repository import ThreadRepository
+from core.safe_git import safe_git_options
 from core.sessions import SessionStore
 
 
@@ -411,7 +412,7 @@ class WorktreeService:
     ) -> subprocess.CompletedProcess[str]:
         try:
             completed = subprocess.run(
-                ["git", *arguments],
+                ["git", *safe_git_options(cwd), *arguments],
                 cwd=cwd,
                 capture_output=True,
                 text=True,

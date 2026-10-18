@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from core.agent_runtime.processes import (
-    subprocess_group_kwargs,
+    start_process_group,
     terminate_process_tree,
 )
 from core.harness.env_sanitize import child_env
@@ -67,18 +67,18 @@ async def run_command(handler: Handler, payload_json: str, cwd: str) -> CommandR
     """Run one hook command, feeding ``payload_json`` on stdin, with a timeout."""
     started = time.monotonic()
     argv = [*_default_shell(), handler.command]
-    # Full environment unless DEEPCODE_BASH_SCRUB_ENV=1 drops credential-shaped
-    # variables; ``handler.env`` merges last either way.
+    # Never DeepCode's own model keys or PYTHONPATH; with
+    # DEEPCODE_BASH_SCRUB_ENV=1 no credential-shaped variable either.
+    # ``handler.env`` merges last either way.
     env = child_env(handler.env)
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await start_process_group(
             *argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             env=env,
-            **subprocess_group_kwargs(),
         )
     except OSError as exc:
         return CommandResult(None, "", "", f"failed to spawn hook: {exc}", 0)

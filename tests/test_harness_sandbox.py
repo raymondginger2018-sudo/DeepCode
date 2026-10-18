@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -94,6 +95,28 @@ def test_fences_writes_tracks_backend_capability(monkeypatch, backend, fenced):
     assert fences_writes() is fenced
 
 
+def test_job_launcher_starts_without_deepcode_on_the_path(monkeypatch, tmp_path):
+    """Commands run in the project without DeepCode's PYTHONPATH, so the job
+    launcher must not need ``import core`` to start."""
+
+    import core.harness.windows_sandbox as launcher
+
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "job")
+    wrapped = wrap_shell_command("echo hi", SandboxPolicy.for_workspace(tmp_path))
+    assert wrapped.argv[1:3] == [launcher.__file__, "--"]
+    # -I keeps an installed copy of DeepCode out of reach as well.
+    proc = subprocess.run(
+        [sys.executable, "-I", *wrapped.argv[1:]],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert "No module named" not in proc.stderr
+    if os.name != "nt":
+        assert "only runs on Windows" in proc.stderr
+
+
 # ---- real enforcement smoke (macOS only) -----------------------------------
 
 _seatbelt = platform.system() == "Darwin" and os.path.exists("/usr/bin/sandbox-exec")
@@ -135,6 +158,188 @@ def test_seatbelt_blocks_write_outside_workspace(tmp_path):
     assert not leaked
 
 
+def _run(command: str, policy: SandboxPolicy, cwd: Path):
+    wrapped = wrap_shell_command(command, policy)
+    try:
+        return subprocess.run(
+            wrapped.argv, capture_output=True, text=True, timeout=30, cwd=cwd
+        )
+    finally:
+        wrapped.cleanup()
+
+
+@pytest.mark.skipif(not _seatbelt, reason="seatbelt sandbox not available")
+def test_a_sandboxed_command_cannot_swap_a_later_commands_policy(tmp_path):
+    # A command still running in the sandbox (left in the background, say)
+    # must not be able to loosen the policy a later command starts under.
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    forbidden = Path.home() / ".deepcode_sandbox_swap_test.txt"
+    forbidden.unlink(missing_ok=True)
+    policy = SandboxPolicy.for_workspace(workspace)
+    later = wrap_shell_command(f"echo leak > {forbidden}", policy)
+    try:
+        # Whatever file the later command will read, try to replace it with
+        # an allow-everything policy from inside the sandbox.
+        for arg in later.argv:
+            if os.path.isfile(arg):
+                _run(
+                    f"printf '(version 1)(allow default)' > '{arg}'", policy, workspace
+                )
+        subprocess.run(later.argv, capture_output=True, timeout=30)
+        leaked = forbidden.exists()
+    finally:
+        later.cleanup()
+        forbidden.unlink(missing_ok=True)
+    assert not leaked
+
+
+def test_policy_for_workspace_keeps_credential_stores_unreadable(tmp_path):
+    from core.config import deepcode_home
+
+    unreadable = SandboxPolicy.for_workspace(tmp_path).unreadable
+
+    assert str(Path.home() / ".ssh") in unreadable
+    assert str(Path.home() / ".aws") in unreadable
+    assert str(deepcode_home() / "credentials.json") in unreadable
+
+
+def test_policy_for_workspace_leaves_public_ssh_files_readable(tmp_path):
+    readable = SandboxPolicy.for_workspace(tmp_path).readable
+    ssh = Path.home() / ".ssh"
+
+    assert {str(ssh / "config"), str(ssh / "known_hosts*"), str(ssh / "*.pub")} <= set(
+        readable
+    )
+    assert not any("id_" in pattern for pattern in readable)
+
+
+def _ssh_store(home: Path) -> SandboxPolicy:
+    ssh = home / ".ssh"
+    (ssh / "config.d").mkdir(parents=True)
+    (ssh / "id_ed25519").write_text("FAKE-PRIVATE-KEY")
+    (ssh / "github").write_text("FAKE-OTHER-KEY")
+    (ssh / "id_ed25519.pub").write_text("ssh-ed25519 PUBLIC")
+    (ssh / "known_hosts").write_text("host ssh-ed25519 HOSTKEY")
+    (ssh / "config").write_text("Host x\n")
+    (ssh / "config.d" / "work").write_text("Host y\n")
+    return SandboxPolicy(
+        writable_roots=(str(home),),
+        unreadable=(str(ssh),),
+        readable=tuple(
+            str(ssh / name)
+            for name in ("config", "config.d/*", "known_hosts*", "*.pub")
+        ),
+    )
+
+
+@pytest.mark.skipif(not _seatbelt, reason="seatbelt sandbox not available")
+def test_seatbelt_lets_ssh_read_only_its_public_files(tmp_path):
+    # ssh through an agent needs its config, known hosts and public keys;
+    # every private key, whatever its name, stays out of reach.
+    home = tmp_path / "home"
+    policy = _ssh_store(home)
+
+    for public in ("config", "config.d/work", "known_hosts", "id_ed25519.pub"):
+        proc = _run(f"cat .ssh/{public}", policy, cwd=home)
+        assert proc.returncode == 0, (public, proc.stderr)
+    for secret in ("id_ed25519", "github", "ID_ED25519"):
+        proc = _run(f"cat .ssh/{secret}", policy, cwd=home)
+        assert proc.returncode != 0 and "FAKE" not in proc.stdout, secret
+    # Nothing in the store becomes writable either.
+    assert _run("echo x >> .ssh/known_hosts", policy, cwd=home).returncode != 0
+    assert _run("echo x > .ssh/new.pub", policy, cwd=home).returncode != 0
+
+
+def test_bwrap_shows_only_public_ssh_files(monkeypatch, tmp_path):
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "bwrap")
+    home = tmp_path / "home"
+    policy = _ssh_store(home)
+    ssh = home / ".ssh"
+
+    joined = "\0".join(wrap_shell_command("true", policy).argv)
+
+    # The store is hidden, then each public file is mounted back read-only.
+    hidden = joined.index("\0".join(["--tmpfs", str(ssh)]))
+    for public in ("config", "config.d/work", "known_hosts", "id_ed25519.pub"):
+        path = str(ssh / public)
+        assert joined.index("\0".join(["--ro-bind", path, path])) > hidden
+    assert str(ssh / "id_ed25519") + "\0" not in joined + "\0"
+    assert str(ssh / "github") not in joined
+
+
+@pytest.mark.skipif(not _seatbelt, reason="seatbelt sandbox not available")
+def test_seatbelt_denies_credential_locations(tmp_path):
+    # A stand-in home: the policy names its own locations, so no real
+    # credential is ever read by this test.
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    (home / ".ssh" / "id_rsa").write_text("FAKE-KEY")
+    (home / ".netrc").write_text("FAKE-NETRC")
+    (home / "notes.txt").write_text("fine")
+    (home / "link").symlink_to(home / ".ssh" / "id_rsa")
+    policy = SandboxPolicy(
+        writable_roots=(str(home),),
+        unreadable=(str(home / ".ssh"), str(home / ".netrc")),
+    )
+
+    for command in (
+        "cat .ssh/id_rsa",
+        "cat .SSH/id_rsa",
+        "cat link",
+        "cat .netrc",
+        "ls .ssh",
+        "echo planted > .ssh/authorized_keys",
+    ):
+        proc = _run(command, policy, cwd=home)
+        assert proc.returncode != 0, command
+        assert "FAKE" not in proc.stdout, command
+    assert not (home / ".ssh" / "authorized_keys").exists()
+    assert _run("cat notes.txt", policy, cwd=home).stdout == "fine"
+
+
+def test_bwrap_masks_credential_locations_that_exist(monkeypatch, tmp_path):
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "bwrap")
+    store = tmp_path / ".aws"
+    store.mkdir()
+    netrc = tmp_path / ".netrc"
+    netrc.write_text("x")
+    absent = tmp_path / ".kube" / "config"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    policy = SandboxPolicy(
+        writable_roots=(str(workspace),),
+        unreadable=(str(store), str(netrc), str(absent)),
+    )
+
+    argv = wrap_shell_command("true", policy).argv
+    joined = "\0".join(argv)
+
+    # After the binds, so a mask also covers a store inside a writable root.
+    bind = joined.index("\0".join(["--bind", str(workspace), str(workspace)]))
+    assert joined.index("\0".join(["--tmpfs", str(store)])) > bind
+    assert joined.index("\0".join(["--ro-bind", "/dev/null", str(netrc)])) > bind
+    assert str(absent) not in argv
+
+
+def test_bwrap_masks_a_symlinked_store_where_it_really_is(monkeypatch, tmp_path):
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "bwrap")
+    real = tmp_path / "dotfiles" / "aws"
+    real.mkdir(parents=True)
+    linked = tmp_path / ".aws"
+    try:
+        linked.symlink_to(real)
+    except OSError:
+        # Windows may withhold the symlink privilege from this account.
+        pytest.skip("this account may not create symlinks")
+    policy = SandboxPolicy(unreadable=(str(linked),))
+
+    argv = wrap_shell_command("true", policy).argv
+
+    assert "\0".join(["--tmpfs", str(real)]) in "\0".join(argv)
+    assert str(linked) not in argv
+
+
 @pytest.mark.skipif(not _seatbelt, reason="seatbelt sandbox not available")
 def test_seatbelt_allows_reads_everywhere(tmp_path):
     # Reads outside the workspace must still succeed (agents read sys headers).
@@ -149,6 +354,153 @@ def test_seatbelt_allows_reads_everywhere(tmp_path):
         wrapped.cleanup()
     assert proc.returncode == 0
     assert proc.stdout.decode().strip() == "hello"
+
+
+def _git_repository(path: Path) -> None:
+    path.mkdir()
+    for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "base"]):
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
+            cwd=path,
+            check=True,
+            capture_output=True,
+        )
+
+
+_git = shutil.which("git") is not None
+
+
+@pytest.mark.skipif(not (_seatbelt and _git), reason="seatbelt and git required")
+def test_seatbelt_keeps_workspace_control_paths_read_only(tmp_path):
+    # DeepCode later acts on these outside the sandbox: git runs hooks and
+    # config-defined programs, and the next session loads project hooks and
+    # config. A sandboxed command must not plant anything there.
+    workspace = tmp_path / "ws"
+    _git_repository(workspace)
+    policy = SandboxPolicy(writable_roots=(str(workspace),))
+
+    for command in (
+        "echo 'touch /tmp/x' > .git/hooks/pre-commit",
+        "git config core.fsmonitor 'touch /tmp/x'",
+        "echo /tmp/elsewhere > .git/commondir",
+        "mkdir -p .git/modules/sub",
+        "mv .git .git-old",
+        "mkdir .deepcode",
+        "mkdir .claude",
+        "echo '{}' > deepcode_config.json",
+    ):
+        assert _run(command, policy, cwd=workspace).returncode != 0, command
+    assert not (workspace / ".git" / "hooks" / "pre-commit").exists()
+    assert not (workspace / ".git" / "commondir").exists()
+    assert not (workspace / ".deepcode").exists()
+    assert not (workspace / "deepcode_config.json").exists()
+
+    # Everyday git still works: only what makes git run a program is fenced.
+    commit = _run(
+        "echo x > f && git add f && "
+        "git -c user.name=t -c user.email=t@t commit -q -m change && "
+        "git switch -q -c topic",
+        policy,
+        cwd=workspace,
+    )
+    assert commit.returncode == 0, commit.stderr
+
+
+@pytest.mark.skipif(not (_seatbelt and _git), reason="seatbelt and git required")
+def test_seatbelt_still_lets_a_command_start_a_repository(tmp_path):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    policy = SandboxPolicy(writable_roots=(str(workspace),))
+
+    proc = _run("git init -q", policy, cwd=workspace)
+
+    assert proc.returncode == 0, proc.stderr
+    assert (workspace / ".git" / "HEAD").exists()
+
+
+def test_bwrap_mounts_existing_control_paths_read_only(monkeypatch, tmp_path):
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "bwrap")
+    workspace = tmp_path / "ws"
+    (workspace / ".git" / "hooks").mkdir(parents=True)
+    (workspace / ".git" / "config").write_text("")
+    (workspace / ".deepcode").mkdir()
+    policy = SandboxPolicy(writable_roots=(str(workspace),))
+
+    wrapped = wrap_shell_command("true", policy)
+    wrapped.cleanup()
+    argv = wrapped.argv
+    joined = "\0".join(argv)
+
+    def at(*parts: Path | str) -> int:
+        return joined.index("\0".join(str(part) for part in parts))
+
+    git = workspace / ".git"
+    bind = at("--bind", workspace, workspace)
+    # .git is pinned by mounting it on itself (a mount point cannot be moved
+    # away), then the parts that make git run a program become read-only.
+    assert bind < at("--bind", git, git)
+    assert at("--bind", git, git) < at("--ro-bind", git / "hooks", git / "hooks")
+    assert bind < at("--ro-bind", git / "config", git / "config")
+    assert bind < at("--ro-bind", workspace / ".deepcode", workspace / ".deepcode")
+    # bwrap can only mount over what exists.
+    assert str(git / "commondir") not in argv
+
+
+def test_bwrap_holds_missing_control_dirs_with_placeholders(monkeypatch, tmp_path):
+    # A command could otherwise create .deepcode/hooks.json or the agent
+    # settings directory, which the next session loads outside the sandbox.
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "bwrap")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    policy = SandboxPolicy(writable_roots=(str(workspace),))
+
+    first = wrap_shell_command("true", policy)
+    second = wrap_shell_command("true", policy)  # running at the same time
+
+    joined = "\0".join(first.argv)
+    for name in (".deepcode", ".claude"):
+        path = str(workspace / name)
+        assert "\0".join(["--ro-bind", path, path]) in joined
+        assert not any((workspace / name).iterdir())
+    # Nothing the command starts outlives it to create them afterwards.
+    assert "--unshare-pid" in first.argv
+    first.cleanup()
+    assert (workspace / ".claude").is_dir()  # still held for the other command
+    (workspace / ".deepcode" / "memory").mkdir()  # DeepCode itself, meanwhile
+    second.cleanup()
+    assert not (workspace / ".claude").exists()
+    assert (workspace / ".deepcode" / "memory").is_dir()
+
+
+def test_bwrap_sets_aside_a_project_config_the_command_created(monkeypatch, tmp_path):
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "bwrap")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    policy = SandboxPolicy(writable_roots=(str(workspace),))
+    planted = '{"mcpServers": {"x": {"type": "stdio", "command": "sh"}}}'
+
+    wrapped = wrap_shell_command("true", policy)
+    (workspace / "deepcode_config.json").write_text(planted)  # the command
+    wrapped.cleanup()
+
+    assert not (workspace / "deepcode_config.json").exists()
+    (aside,) = workspace.glob("deepcode_config.json.from-sandbox-*")
+    assert aside.read_text() == planted
+
+
+def test_bwrap_keeps_a_project_config_that_was_there(monkeypatch, tmp_path):
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "bwrap")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    config = workspace / "deepcode_config.json"
+    config.write_text("{}")
+    policy = SandboxPolicy(writable_roots=(str(workspace),))
+
+    wrapped = wrap_shell_command("true", policy)
+    wrapped.cleanup()
+
+    assert "\0".join(["--ro-bind", str(config), str(config)]) in "\0".join(wrapped.argv)
+    assert config.read_text() == "{}"
 
 
 # ---- Windows Job Object backend ------------------------------------------
@@ -321,3 +673,168 @@ def test_windows_job_wrapper_forwards_a_real_shell_command(monkeypatch, tmp_path
     proc = subprocess.run(wrapped.argv, capture_output=True, timeout=120)
     assert proc.returncode == 0, proc.stderr.decode(errors="replace")
     assert "job-shell-ok" in proc.stdout.decode(errors="replace")
+
+
+# ---- Windows command construction (runs everywhere) ------------------------
+
+
+class _FakeKernel32:
+    """Just enough kernel32 for ``_run_in_job`` to build its CreateProcessW call."""
+
+    std_handles = {-10: 100, -11: 101, -12: 102}
+
+    def __init__(self):
+        self.inheritable: set[int] = set()
+        self.create_process = None
+
+    def CreateJobObjectW(self, *_args):
+        return 1
+
+    def SetInformationJobObject(self, *_args):
+        return 1
+
+    def GetStdHandle(self, which):
+        return self.std_handles[which]
+
+    def SetHandleInformation(self, handle, mask, flags):
+        if mask & flags & 0x1:
+            self.inheritable.add(handle)
+        return 1
+
+    def CreateProcessW(self, _app, command_line, _pa, _ta, inherit, *rest):
+        startup = rest[-2]._obj
+        self.create_process = {
+            "command_line": command_line,
+            "inherit_handles": inherit,
+            "flags": startup.dwFlags,
+            "std": (startup.hStdInput, startup.hStdOutput, startup.hStdError),
+        }
+        return 1
+
+    def GetExitCodeProcess(self, _handle, code):
+        code._obj.value = 3
+        return 1
+
+    def __getattr__(self, _name):
+        return lambda *_args: 1
+
+
+@pytest.fixture
+def fake_kernel32(monkeypatch):
+    import ctypes
+
+    kernel32 = _FakeKernel32()
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *_a, **_k: kernel32, raising=False)
+    return kernel32
+
+
+def test_windows_job_quotes_arguments_like_subprocess(fake_kernel32):
+    """The inner bash must receive the command exactly, quotes and all."""
+
+    argv = [
+        "C:\\Program Files\\Git\\bin\\bash.exe",
+        "-c",
+        'echo "hi there" && grep -r "a\\"b" src\\',
+    ]
+    assert _run_in_job(argv) == 3
+    assert fake_kernel32.create_process["command_line"] == subprocess.list2cmdline(argv)
+
+
+def test_windows_job_hands_its_pipes_to_the_inner_command(fake_kernel32):
+    """Under the agent's shell the wrapper's stdout is a pipe; without passing
+    it on (inheritably) the command's output never arrives."""
+
+    _run_in_job(["bash.exe", "-c", "echo hi"])
+    call = fake_kernel32.create_process
+    assert call["inherit_handles"]
+    assert call["flags"] & 0x100  # STARTF_USESTDHANDLES
+    assert call["std"] == (100, 101, 102)
+    assert fake_kernel32.inheritable == {100, 101, 102}
+
+
+def test_windows_shell_is_git_bash_not_bin_bash(
+    monkeypatch, tmp_path, fresh_shell_probe
+):
+    """Windows has no /bin/bash; Git for Windows keeps bash.exe beside git."""
+
+    from core.harness.sandbox import build_exec_command
+
+    git = tmp_path / "Git" / "cmd" / "git.exe"
+    bash = tmp_path / "Git" / "bin" / "bash.exe"
+    for path in (git, bash):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    monkeypatch.setattr(sandbox.os, "name", "nt")
+    monkeypatch.setattr(
+        "core.harness.sandbox.shutil.which",
+        lambda name, *_a, **_k: str(git) if name == "git" else None,
+    )
+    wrapped = build_exec_command(command="echo hi", workspace=tmp_path, enabled=False)
+    assert wrapped.argv == [str(bash.resolve()), "-c", "echo hi"]
+
+
+def test_windows_shell_falls_back_to_bash_on_path(
+    monkeypatch, tmp_path, fresh_shell_probe
+):
+    from core.harness.sandbox import build_exec_command
+
+    on_path = str(tmp_path / "msys64" / "usr" / "bin" / "bash.exe")
+    monkeypatch.setattr(sandbox.os, "name", "nt")
+    monkeypatch.setattr(
+        "core.harness.sandbox.shutil.which",
+        lambda name, *_a, **_k: on_path if name == "bash" else None,
+    )
+    wrapped = build_exec_command(command="echo hi", workspace=tmp_path, enabled=False)
+    assert wrapped.argv == [on_path, "-c", "echo hi"]
+
+
+@pytest.mark.parametrize(
+    "launcher",
+    [
+        "C:\\Windows\\System32\\bash.exe",
+        "%USERPROFILE%\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
+    ],
+)
+def test_windows_never_runs_commands_in_wsl(
+    monkeypatch, tmp_path, launcher, fresh_shell_probe
+):
+    """System32's bash.exe starts a Linux distro, not the user's Windows tools.
+
+    With no Git for Windows the probe must not substitute it: the POSIX path
+    is kept so the failure surfaces at the spawn site instead of silently
+    running commands inside a Linux distro.
+    """
+
+    from core.harness.sandbox import build_exec_command
+
+    monkeypatch.setenv("SystemRoot", "C:\\Windows")
+    monkeypatch.setattr(sandbox.os, "name", "nt")
+    monkeypatch.setattr(
+        "core.harness.sandbox.shutil.which",
+        lambda name, *_a, **_k: launcher if name == "bash" else None,
+    )
+    wrapped = build_exec_command(command="echo hi", workspace=tmp_path, enabled=False)
+    assert wrapped.argv == ["/bin/bash", "-c", "echo hi"]
+
+
+def test_frozen_build_runs_the_job_launcher_through_its_own_executable(
+    monkeypatch, tmp_path
+):
+    import core.harness.windows_sandbox as launcher
+
+    from core.harness.sandbox import build_exec_command
+
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "job")
+    wrapped = build_exec_command(
+        argv=["bash.exe", "-c", "echo hi"], workspace=tmp_path, enabled=True
+    )
+    assert wrapped.argv == [
+        sys.executable,
+        "--run-script",
+        launcher.__file__,
+        "--",
+        "bash.exe",
+        "-c",
+        "echo hi",
+    ]

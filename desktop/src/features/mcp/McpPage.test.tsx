@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { afterEach, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import type {
   McpInventory,
@@ -8,6 +8,7 @@ import type {
   MethodResults,
   Project,
 } from "../../generated/app-server";
+import { __setLocaleForTests, initI18n } from "../../app/i18n";
 import type { ClientRuntime, RpcMethod } from "../../rpc/contracts";
 import { McpPage } from "./McpPage";
 
@@ -133,7 +134,10 @@ class McpRuntime {
             requiredEnvKeys: [],
             missingEnvKeys: [],
             credentialEnvKeys: ["OPENROUTER_API_KEY"],
+            credentialEnv: { OPENROUTER_API_KEY: "provider:openrouter" },
             headerKeys: [],
+            envHttpHeaders: {},
+            envUrlParams: {},
             source: request.scope,
             configurationState: "configured",
             configurationMessage: "Configuration is ready; connection is checked on use",
@@ -179,7 +183,10 @@ function mcpServer(
     requiredEnvKeys: [],
     missingEnvKeys: [],
     credentialEnvKeys: [],
+    credentialEnv: {},
     headerKeys: [],
+    envHttpHeaders: {},
+    envUrlParams: {},
     source: "user",
     configurationState: "configured",
     configurationMessage: "Configuration is ready; connection is checked on use",
@@ -193,6 +200,10 @@ function mcpServer(
   };
 }
 
+beforeEach(() => {
+  initI18n();
+  __setLocaleForTests("en");
+});
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
@@ -267,7 +278,10 @@ test("shows Plugin MCP servers without exposing native edit actions", async () =
         requiredEnvKeys: [],
         missingEnvKeys: [],
         credentialEnvKeys: [],
+        credentialEnv: {},
         headerKeys: [],
+        envHttpHeaders: {},
+        envUrlParams: {},
         source: "plugin",
         configurationState: "configured",
         configurationMessage: "Configuration is ready; connection is checked on use",
@@ -334,5 +348,127 @@ test("adds a bundled preset disabled, tests it, then enables agent use", async (
   expect(runtime.requests).toContainEqual({
     method: "mcp/set-enabled",
     params: { projectId: project.id, name: "context7", enabled: true },
+  });
+});
+
+test("clears a saved working directory and tool allow-list", async () => {
+  const runtime = new McpRuntime();
+  runtime.inventory = {
+    ...runtime.inventory,
+    servers: [
+      mcpServer("files", { cwd: "/workspace/tools", enabledTools: ["read"] }),
+    ],
+  };
+  render(
+    <McpPage
+      runtime={runtime as unknown as ClientRuntime}
+      project={project}
+    />,
+  );
+
+  await screen.findByRole("heading", { name: "files" });
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const cwd = screen.getByLabelText("Working directory") as HTMLInputElement;
+  const enabledTools = screen.getByLabelText(
+    "Enabled tools",
+  ) as HTMLInputElement;
+  expect(cwd.value).toBe("/workspace/tools");
+  expect(enabledTools.value).toBe("read");
+  fireEvent.change(cwd, { target: { value: "" } });
+  fireEvent.change(enabledTools, { target: { value: " " } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+  await waitFor(() =>
+    expect(
+      runtime.requests.find((request) => request.method === "mcp/upsert")
+        ?.params,
+    ).toMatchObject({
+      name: "files",
+      server: { type: "stdio", cwd: null, enabledTools: null },
+    }),
+  );
+});
+
+test("removes a header or URL parameter mapping from a saved server", async () => {
+  const runtime = new McpRuntime();
+  runtime.inventory = {
+    ...runtime.inventory,
+    servers: [
+      mcpServer("remote", {
+        transport: "streamableHttp",
+        command: null,
+        url: "https://mcp.example.test/rpc",
+        envHttpHeaders: { "X-Old": "OLD_HEADER", "X-Team": "TEAM_HEADER" },
+        envUrlParams: { key: "API_KEY", old: "OLD_PARAM" },
+      }),
+    ],
+  };
+  render(
+    <McpPage
+      runtime={runtime as unknown as ClientRuntime}
+      project={project}
+    />,
+  );
+
+  await screen.findByRole("heading", { name: "remote" });
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const headers = screen.getByLabelText(
+    "Headers from environment",
+  ) as HTMLTextAreaElement;
+  const params = screen.getByLabelText(
+    "URL parameters from environment",
+  ) as HTMLTextAreaElement;
+  expect(headers.value).toBe("X-Old=OLD_HEADER\nX-Team=TEAM_HEADER");
+  expect(params.value).toBe("key=API_KEY\nold=OLD_PARAM");
+  fireEvent.change(headers, { target: { value: "X-Team=TEAM_HEADER" } });
+  fireEvent.change(params, { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+  await waitFor(() => {
+    const upsert = runtime.requests.find(
+      (request) => request.method === "mcp/upsert",
+    )?.params as MethodParams["mcp/upsert"] | undefined;
+    expect(upsert?.server.envHttpHeaders).toEqual({ "X-Team": "TEAM_HEADER" });
+    expect(upsert?.server.envUrlParams).toEqual({});
+  });
+});
+
+test("removes a credential binding from a saved server", async () => {
+  const runtime = new McpRuntime();
+  runtime.inventory = {
+    ...runtime.inventory,
+    servers: [
+      mcpServer("local", {
+        credentialEnvKeys: ["API_KEY", "OLD_KEY"],
+        credentialEnv: {
+          API_KEY: "provider:openrouter",
+          OLD_KEY: "provider:anthropic",
+        },
+      }),
+    ],
+  };
+  render(
+    <McpPage
+      runtime={runtime as unknown as ClientRuntime}
+      project={project}
+    />,
+  );
+
+  await screen.findByRole("heading", { name: "local" });
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const bindings = screen.getByLabelText(
+    "Credential bindings",
+  ) as HTMLTextAreaElement;
+  expect(bindings.value).toBe("API_KEY=openrouter\nOLD_KEY=anthropic");
+  fireEvent.change(bindings, { target: { value: "API_KEY=openrouter" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+  await waitFor(() => {
+    const upsert = runtime.requests.find(
+      (request) => request.method === "mcp/upsert",
+    )?.params as MethodParams["mcp/upsert"] | undefined;
+    expect(upsert?.server.credentialEnv).toEqual({
+      API_KEY: { credentialRef: "provider:openrouter" },
+    });
   });
 });

@@ -1180,6 +1180,25 @@
             "maxMessageBytes": {
               "type": "integer"
             },
+            "requestTimeouts": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "defaultSeconds": {
+                  "type": "number"
+                },
+                "methodSeconds": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "number"
+                  }
+                }
+              },
+              "required": [
+                "defaultSeconds",
+                "methodSeconds"
+              ]
+            },
             "requestRetry": {
               "type": "object",
               "additionalProperties": false,
@@ -1377,6 +1396,16 @@
             "built_in"
           ]
         },
+        "ignoredProjectSecurity": {
+          "description": "Security settings the project's config file asks for but cannot set: Full access, or the sandbox off.",
+          "type": "array",
+          "items": {
+            "enum": [
+              "accessPreset",
+              "sandbox"
+            ]
+          }
+        },
         "providers": {
           "type": "array",
           "items": {
@@ -1400,6 +1429,7 @@
         "projectAccessPreset",
         "resolvedDefaultSecurityProfile",
         "resolvedDefaultSecuritySource",
+        "ignoredProjectSecurity",
         "providers",
         "models"
       ]
@@ -3236,9 +3266,27 @@
             "type": "string"
           }
         },
+        "credentialEnv": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "headerKeys": {
           "type": "array",
           "items": {
+            "type": "string"
+          }
+        },
+        "envHttpHeaders": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "envUrlParams": {
+          "type": "object",
+          "additionalProperties": {
             "type": "string"
           }
         },
@@ -3322,7 +3370,10 @@
         "requiredEnvKeys",
         "missingEnvKeys",
         "credentialEnvKeys",
+        "credentialEnv",
         "headerKeys",
+        "envHttpHeaders",
+        "envUrlParams",
         "source",
         "configurationState",
         "configurationMessage",

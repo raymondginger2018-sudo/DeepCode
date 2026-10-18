@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import sqlite3
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +17,7 @@ from core.application.errors import (
     InvalidArgumentError,
     ProjectNotFoundError,
     ThreadNotFoundError,
+    ThreadUnreadableError,
     WorkspaceOutOfScopeError,
 )
 from core.application.event_service import EventBroker
@@ -34,6 +36,7 @@ from core.domain.execution_security import (
     parse_access_preset_override,
 )
 from core.domain.item import Item, ItemKind, ItemStatus
+from core.domain.message_provenance import TurnInputSource
 from core.domain.project import Project, TrustState
 from core.domain.runtime_coordination import ExecutionClass
 from core.domain.thread import Thread, ThreadMode, ThreadStatus
@@ -145,6 +148,7 @@ class ThreadService:
         # App Server exits so list/read reconciliation cannot silently undo the
         # user's explicit choice.
         self._workspace_overrides: dict[str, Path] = {}
+        self._unreadable_reported: set[str] = set()
 
     def reconcile(self) -> int:
         """Repair both sides without treating established sessions as legacy."""
@@ -291,6 +295,8 @@ class ThreadService:
     ) -> Thread:
         session = self.session_store.get_session(session_id)
         if session is None:
+            if self._session_unreadable(session_id):
+                raise ThreadUnreadableError(session_id)
             raise ThreadNotFoundError(f"session not found: {session_id}")
         override = None
         if workspace_path is not None:
@@ -427,6 +433,8 @@ class ThreadService:
 
         if self.session_store.is_deletion_pending(thread_id):
             raise ThreadNotFoundError(f"thread not found: {thread_id}")
+        if self._session_unreadable(thread_id):
+            raise ThreadUnreadableError(thread_id)
 
         # A projection-only thread may be encountered before startup
         # reconciliation. Adopt it in place (preserving its id) only when
@@ -471,11 +479,20 @@ class ThreadService:
         visible = [
             thread
             for thread in rows
-            if self.session_store.get_session(thread.id) is not None
+            if self._listable(thread.id)
             and (project_id is None or thread.project_id == project_id)
             and (exact_cwd is None or thread.workspace_path == exact_cwd)
         ]
         return visible[offset : offset + limit]
+
+    def _listable(self, thread_id: str) -> bool:
+        # A Session that can't be read right now is still listed: it has not
+        # gone anywhere, and opening it says why it can't be read.
+        if self.session_store.get_session(thread_id) is not None:
+            return True
+        return not self.session_store.is_deletion_pending(
+            thread_id
+        ) and not self.session_store.is_missing(thread_id)
 
     def rename(self, thread_id: str, title: str) -> Thread:
         clean_title = title.strip()
@@ -660,6 +677,49 @@ class ThreadService:
             or self._workspace_overrides.get(session.session_id)
             or self._workspace_for(session)
         )
+        # Nearly every read, list and resume finds the projection current.
+        # Reconcile in a read-only snapshot first, so comparing a long Session
+        # neither takes nor waits for the write lock. Only when that pass has
+        # something to write does it run again, in a write transaction.
+        try:
+            with self.database.snapshot() as connection:
+                projected, _events = self._reconcile_projection(
+                    connection,
+                    session,
+                    workspace=workspace,
+                    project_hint=project_hint,
+                    event_type=event_type,
+                )
+            return projected, False
+        except sqlite3.OperationalError as exc:
+            if exc.sqlite_errorcode != sqlite3.SQLITE_READONLY:
+                raise
+        with self.database.transaction() as connection:
+            projected, events = self._reconcile_projection(
+                connection,
+                session,
+                workspace=workspace,
+                project_hint=project_hint,
+                event_type=event_type,
+            )
+        for event in events:
+            self.broker.publish(event)
+        return projected, bool(events)
+
+    def _reconcile_projection(
+        self,
+        connection,
+        session: Session,
+        *,
+        workspace: Path,
+        project_hint: str | None,
+        event_type: str | None,
+    ) -> tuple[Thread, list[DomainEvent]]:
+        """Repair one Thread's projection from its Session; return its events.
+
+        It must write only what differs: a current projection is recognized
+        by this running in a snapshot that refuses writes.
+        """
         canonical_created = self._parse_time(session.created_at)
         canonical_updated = self._parse_time(session.updated_at)
         metadata = session.metadata or {}
@@ -674,106 +734,96 @@ class ThreadService:
             self._parse_time(str(metadata.get("archived_at"))) if archived else None
         )
         events: list[DomainEvent] = []
-        changed = False
 
-        with self.database.transaction() as connection:
-            projects = ProjectRepository(connection)
-            project = self._project_for_workspace(
-                projects,
-                workspace,
-                project_hint=project_hint,
+        projects = ProjectRepository(connection)
+        project = self._project_for_workspace(
+            projects,
+            workspace,
+            project_hint=project_hint,
+        )
+        threads = ThreadRepository(connection)
+        existing = threads.get(session.session_id)
+        parent_id = self._parent_for(metadata, threads)
+        title = session.title.strip() or f"Session {session.session_id}"
+
+        if existing is None:
+            projected = Thread(
+                id=session.session_id,
+                project_id=project.id,
+                parent_thread_id=parent_id,
+                title=title,
+                mode=mode,
+                status=ThreadStatus.ARCHIVED if archived else ThreadStatus.IDLE,
+                model=model,
+                connection_id=connection_id,
+                reasoning_effort=reasoning_effort,
+                context_window=context_window,
+                access_preset_override=access_preset_override,
+                workspace_path=str(workspace),
+                created_at=canonical_created,
+                updated_at=canonical_updated,
+                archived_at=archived_at,
             )
-            threads = ThreadRepository(connection)
-            existing = threads.get(session.session_id)
-            parent_id = self._parent_for(metadata, threads)
-            title = session.title.strip() or f"Session {session.session_id}"
-
-            if existing is None:
-                projected = Thread(
-                    id=session.session_id,
-                    project_id=project.id,
-                    parent_thread_id=parent_id,
-                    title=title,
-                    mode=mode,
-                    status=ThreadStatus.ARCHIVED if archived else ThreadStatus.IDLE,
-                    model=model,
-                    connection_id=connection_id,
-                    reasoning_effort=reasoning_effort,
-                    context_window=context_window,
-                    access_preset_override=access_preset_override,
-                    workspace_path=str(workspace),
-                    created_at=canonical_created,
-                    updated_at=canonical_updated,
-                    archived_at=archived_at,
+            threads.add(projected)
+            event = EventRepository(connection).append(
+                thread_id=projected.id,
+                type=event_type or "thread.projected",
+                payload={"thread": thread_view(projected)},
+            )
+            events.append(event)
+        else:
+            status = (
+                ThreadStatus.ARCHIVED
+                if archived
+                else (
+                    ThreadStatus.IDLE
+                    if existing.status is ThreadStatus.ARCHIVED
+                    else existing.status
                 )
-                threads.add(projected)
-                changed = True
+            )
+            # Canonical transcript time drives recency, but projection-only
+            # runtime transitions (recovery, approval, worktree state) may
+            # legitimately be newer and must never move backwards.
+            updated_at = max(existing.updated_at, canonical_updated)
+            projected = replace(
+                existing,
+                project_id=project.id,
+                parent_thread_id=parent_id,
+                title=title,
+                mode=mode,
+                status=status,
+                model=model,
+                connection_id=connection_id,
+                reasoning_effort=reasoning_effort,
+                context_window=context_window,
+                access_preset_override=access_preset_override,
+                workspace_path=str(workspace),
+                updated_at=updated_at,
+                archived_at=archived_at,
+            )
+            if projected != existing:
+                threads.update(projected)
                 event = EventRepository(connection).append(
                     thread_id=projected.id,
-                    type=event_type or "thread.projected",
+                    type=event_type or "thread.reconciled",
                     payload={"thread": thread_view(projected)},
                 )
                 events.append(event)
-            else:
-                status = (
-                    ThreadStatus.ARCHIVED
-                    if archived
-                    else (
-                        ThreadStatus.IDLE
-                        if existing.status is ThreadStatus.ARCHIVED
-                        else existing.status
-                    )
-                )
-                # Canonical transcript time drives recency, but projection-only
-                # runtime transitions (recovery, approval, worktree state) may
-                # legitimately be newer and must never move backwards.
-                updated_at = max(existing.updated_at, canonical_updated)
-                projected = replace(
-                    existing,
-                    project_id=project.id,
-                    parent_thread_id=parent_id,
-                    title=title,
-                    mode=mode,
-                    status=status,
-                    model=model,
-                    connection_id=connection_id,
-                    reasoning_effort=reasoning_effort,
-                    context_window=context_window,
-                    access_preset_override=access_preset_override,
-                    workspace_path=str(workspace),
-                    updated_at=updated_at,
-                    archived_at=archived_at,
-                )
-                if projected != existing:
-                    threads.update(projected)
-                    changed = True
-                    event = EventRepository(connection).append(
-                        thread_id=projected.id,
-                        type=event_type or "thread.reconciled",
-                        payload={"thread": thread_view(projected)},
-                    )
-                    events.append(event)
 
-            transcript_events = self._reconcile_transcript(
-                connection,
-                projected,
-                session,
-            )
-            if transcript_events:
-                changed = True
-                events.extend(transcript_events)
-            workflow_events = self._reconcile_session_tasks(
-                connection,
-                projected,
-                session,
-            )
-            if workflow_events:
-                changed = True
-                events.extend(workflow_events)
+        transcript_events = self._reconcile_transcript(
+            connection,
+            projected,
+            session,
+        )
+        events.extend(transcript_events)
+        workflow_events = self._reconcile_session_tasks(
+            connection,
+            projected,
+            session,
+        )
+        events.extend(workflow_events)
 
-        for event in events:
-            self.broker.publish(event)
-        return projected, changed
+        return projected, events
 
     def _reconcile_transcript(
         self,
@@ -799,15 +849,33 @@ class ThreadService:
             and not self._is_context_note(message)
             and not _is_compaction_checkpoint(message)
         ]
+        items = ItemRepository(connection)
+        projected_items = _visible_conversation_items(
+            items.conversation_for_thread(thread.id)
+        )
+        # A Turn this service ran is projected live, and the records it wrote
+        # to JSONL carry its id. It is on both sides already, though not in
+        # the same order: steering reaches JSONL when it arrives and the
+        # Turn's replies when it ends, and what the model said before an
+        # interrupt or a failure is only in SQLite. Comparing such a Turn
+        # declares a conflict, which stops all later projection, so only the
+        # rest is compared.
+        ran_here = {item.turn_id for item in projected_items} & {
+            (message.metadata or {}).get("turnId") for message in timeline
+        }
+        timeline = [
+            message
+            for message in timeline
+            if (message.metadata or {}).get("turnId") not in ran_here
+        ]
+        projected_items = [
+            item for item in projected_items if item.turn_id not in ran_here
+        ]
         canonical = [
             message
             for message in timeline
             if message.role in {"user", "assistant"} and message.content
         ]
-        items = ItemRepository(connection)
-        projected_items = _visible_conversation_items(
-            items.conversation_for_thread(thread.id)
-        )
         projected = [
             (
                 "user" if item.kind is ItemKind.USER_MESSAGE else "assistant",
@@ -862,8 +930,12 @@ class ThreadService:
             # ride a user-role record. Treating it as a prompt opened an empty
             # Turn in the Desktop projection whose title was the summary
             # preamble; it belongs to the Turn it closed, not to a new one.
-            starts_turn = message.role == "user" and not _is_compaction_checkpoint(
-                message
+            # A Steer is user input to the Turn it was read in, not a prompt.
+            starts_turn = (
+                message.role == "user"
+                and not _is_compaction_checkpoint(message)
+                and (message.metadata or {}).get("source")
+                != TurnInputSource.STEER.value
             )
             if starts_turn or not groups:
                 groups.append([message])
@@ -1176,10 +1248,31 @@ class ThreadService:
                 thread.id
             ) is not None or self.session_store.is_deletion_pending(thread.id):
                 continue
+            if self._session_unreadable(thread.id):
+                continue
             if self._sqlite_is_system_of_record(thread.id):
                 self._adopt_thread(thread)
             else:
                 self._drop_stale_projection(thread)
+
+    def _session_unreadable(self, thread_id: str) -> bool:
+        """True when the Session is on disk but could not be loaded.
+
+        Its Thread is then neither adopted, which would rewrite the transcript,
+        nor dropped, which would delete its turns, approvals and events for
+        good. A later read can still succeed: the file may be locked, mid-sync
+        or briefly unreadable.
+        """
+
+        if self.session_store.is_missing(thread_id):
+            return False
+        if thread_id not in self._unreadable_reported:
+            self._unreadable_reported.add(thread_id)
+            logger.warning(
+                "Session %s is on disk but could not be read; its thread is kept",
+                thread_id,
+            )
+        return True
 
     def _sqlite_is_system_of_record(self, thread_id: str) -> bool:
         """True when this Thread legitimately predates its canonical Session."""
@@ -1405,11 +1498,18 @@ class ThreadService:
         JSONL. The projection timeline tracks conversational turns only, so
         pair-matching must skip them or every noted Turn would read as a
         projection conflict.
+
+        The marker an interrupted Turn leaves for the model is the same kind
+        of record: it closes that Turn, it does not open one.
         """
         metadata = message.metadata or {}
+        if message.role != "user":
+            return False
+        if metadata.get("source") == TurnInputSource.TURN_INTERRUPT.value:
+            return True
         # User input also carries delivery provenance (current_turn/next_turn).
         # Only the context-note sink's markers identify internal user-role notes.
-        return message.role == "user" and metadata.get("delivery") in (
+        return metadata.get("delivery") in (
             "mid_turn",
             "between_turns",
         )

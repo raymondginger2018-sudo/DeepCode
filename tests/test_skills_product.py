@@ -252,7 +252,97 @@ async def test_skill_policy_denies_unexposed_tool_even_if_model_requests_it(
         event.msg for event in events if event.msg.type == "tool_completed"
     )
     assert completed.is_error is True
-    assert "not allowed" in completed.result_preview
+    assert "not available in this turn" in completed.result_preview
+
+
+def test_claude_style_allowed_tools_keep_the_skill_usable(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    root = workspace / ".claude" / "skills"
+    _write_skill(
+        root,
+        "commit",
+        allowed_tools="Bash(git status:*), Bash(git diff:*), Read, not a tool",
+    )
+    _write_skill(root, "research", allowed_tools="WebSearch")
+    runtime = SkillRuntime(workspace, include_user=False, include_system=False)
+    catalog = runtime.catalog()
+    commit = catalog.get_active("commit")
+    assert commit is not None, catalog.warnings
+    assert commit.allowed_tools == ("Bash", "Read")
+    assert any(
+        "Bash(git status:*)" in warning and "not enforced" in warning
+        for warning in catalog.warnings
+    )
+    assert any("'not a tool'" in warning for warning in catalog.warnings)
+    registered = ("bash", "read", "write", "skill")
+
+    _context, token = runtime.begin_turn("$commit", available_tools=registered)
+    try:
+        assert runtime.visible_tool_names(registered) == {"bash", "read", "skill"}
+    finally:
+        runtime.end_turn(token)
+    # A tool DeepCode does not have must not leave the Turn without tools.
+    _context, token = runtime.begin_turn("$research", available_tools=registered)
+    try:
+        assert runtime.visible_tool_names(registered) is None
+    finally:
+        runtime.end_turn(token)
+
+
+@pytest.mark.asyncio
+async def test_unknown_allowed_tools_are_a_warning_in_the_turn(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    _write_skill(
+        workspace / ".agents" / "skills",
+        "research",
+        allowed_tools="Read, WebSearch",
+    )
+    runtime = SkillRuntime(workspace, include_user=False, include_system=False)
+    session = AgentSession(
+        CapturingProvider(),
+        default_coding_tools(workspace, skill_runtime=runtime),
+        model="fake-model",
+        skill_runtime=runtime,
+    )
+
+    events = [
+        event.msg async for event in session.run_stream(UserInput(text="$research go"))
+    ]
+
+    warnings = [event for event in events if event.type == "error"]
+    assert len(warnings) == 1
+    assert warnings[0].warning is True
+    assert "research" in warnings[0].message
+    assert "WebSearch" in warnings[0].message
+    assert events[-1].stop_reason == "completed"
+
+
+def test_agent_skill_allowed_tools_accept_argument_patterns(tmp_path: Path) -> None:
+    root = tmp_path / "skills"
+    directory = root / "commit"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(
+        "---\nname: commit\ndescription: Commit changes\n"
+        "allowed-tools: Bash(git status:*) Read\n---\nCommit the change.\n",
+        encoding="utf-8",
+    )
+
+    record = read_skill_candidate(
+        root=root,
+        directory=directory,
+        scope=SkillScope.USER,
+        source_root=SkillSourceRoot.AGENTS,
+        trust_boundary=root,
+        writable=False,
+        validation_profile=SkillValidationProfile.AGENT_SKILLS_V1,
+    )
+
+    assert record.status is SkillStatus.ACTIVE, record.error
+    assert record.allowed_tools == ("Bash", "Read")
 
 
 @pytest.mark.asyncio
@@ -461,8 +551,39 @@ def test_catalog_retains_duplicate_and_invalid_entries(tmp_path: Path) -> None:
         record for record in catalog.records if record.key.relative_path == "duplicate"
     )
     assert alias_record.id != real_record.id
-    with pytest.raises(SkillResolutionError, match="ambiguous"):
-        catalog.select_name("duplicate")
+    assert catalog.select_name("duplicate") == catalog.get_active("duplicate")
+
+
+def test_a_name_selects_the_skill_listed_as_active(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    workspace.mkdir()
+    _write_skill(
+        home / ".agents" / "skills",
+        "skill-creator",
+        body="Use my own creator.",
+    )
+    runtime = SkillRuntime(workspace, home=home)
+    catalog = runtime.catalog()
+    mine = catalog.get_active("skill-creator")
+    bundled = next(
+        record
+        for record in catalog.records
+        if record.name == "skill-creator" and record.scope is SkillScope.SYSTEM
+    )
+    assert mine is not None and mine.scope is SkillScope.USER
+    assert bundled.status is SkillStatus.SHADOWED
+
+    context, token = runtime.begin_turn("$skill-creator draft a release checklist")
+    try:
+        assert [record.id for record in context.snapshot.records] == [mine.id]
+        assert context.snapshot.records[0].require_instructions() == (
+            "Use my own creator."
+        )
+    finally:
+        runtime.end_turn(token)
+    assert catalog.select_name("skill-creator").id == mine.id
+    assert catalog.select_id(bundled.id).id == bundled.id
 
 
 def test_agents_roots_are_layered_inside_the_workspace(tmp_path: Path) -> None:
@@ -807,6 +928,43 @@ def test_project_skill_root_cannot_move_the_workspace_trust_boundary(
     escaped = next(record for record in catalog.records if record.name == "escaped")
     assert escaped.status is SkillStatus.INVALID
     assert "not in the subpath" in (escaped.error or "")
+
+
+def test_skills_reached_through_symlinks_load_as_listed(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    home = tmp_path / "home"
+    workspace.mkdir()
+    # A dotfiles-managed root, a linked Skill directory, and a project root
+    # linked to a folder inside the workspace.
+    _write_skill(tmp_path / "dotfiles" / "skills", "linked-root")
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "skills").symlink_to(tmp_path / "dotfiles" / "skills")
+    linked_dir = _write_skill(tmp_path / "elsewhere", "linked-dir")
+    (home / ".agents" / "skills").mkdir(parents=True)
+    (home / ".agents" / "skills" / "linked-dir").symlink_to(linked_dir)
+    _write_skill(workspace / "shared-skills", "linked-project")
+    (workspace / ".agents").mkdir()
+    (workspace / ".agents" / "skills").symlink_to(workspace / "shared-skills")
+    (tmp_path / "outside.md").write_text("not part of the Skill", encoding="utf-8")
+    (linked_dir / "escape.md").symlink_to(tmp_path / "outside.md")
+    runtime = SkillRuntime(workspace, home=home, include_system=False)
+
+    context, token = runtime.begin_turn("$linked-root $linked-dir $linked-project")
+    try:
+        assert [record.name for record in context.snapshot.records] == [
+            "linked-root",
+            "linked-dir",
+            "linked-project",
+        ]
+        assert {
+            record.require_instructions() for record in context.snapshot.records
+        } == {"Follow the product workflow."}
+    finally:
+        runtime.end_turn(token)
+    linked = runtime.catalog().get_active("linked-dir")
+    assert linked is not None
+    with pytest.raises(SkillResolutionError, match="outside its package"):
+        runtime.read_resource(linked.id, "escape.md")
 
 
 def test_catalog_limit_is_explicit_and_deterministic(

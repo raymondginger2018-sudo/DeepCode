@@ -186,6 +186,30 @@ def test_transient_context_preserves_priority_and_latest_user_order() -> None:
     assert all(message["role"] != "developer" for message in composed)
 
 
+@pytest.mark.parametrize(
+    ("system", "login_shell", "described"),
+    [
+        ("Darwin", {"SHELL": "/bin/zsh"}, "bash"),
+        ("Linux", {"SHELL": "/usr/bin/fish"}, "bash"),
+        (
+            "Windows",
+            {"COMSPEC": "C:\\Windows\\system32\\cmd.exe"},
+            "bash (Git for Windows)",
+        ),
+    ],
+)
+def test_environment_context_names_the_shell_the_bash_tool_runs(
+    tmp_path: Path, monkeypatch, system, login_shell, described
+) -> None:
+    """The model writes for the shell it is told about; the bash tool runs
+    bash, not the user's login shell or cmd.exe."""
+
+    monkeypatch.setattr("platform.system", lambda: system)
+    for name, value in login_shell.items():
+        monkeypatch.setenv(name, value)
+    assert EnvironmentContext.for_workspace(tmp_path).shell == described
+
+
 def test_environment_context_is_resolved_and_xml_safe(tmp_path: Path) -> None:
     workspace = tmp_path / "project & sources"
     context = EnvironmentContext.for_workspace(workspace)
@@ -425,6 +449,33 @@ async def test_streaming_request_respects_explicit_safety_cap(
 
 
 @pytest.mark.asyncio
+async def test_finalization_retry_sends_transient_context_once():
+    provider = ScriptedProvider(
+        [
+            LLMResponse(content="", finish_reason="stop"),
+            LLMResponse(content="", finish_reason="stop"),
+            LLMResponse(content="recovered answer", finish_reason="stop"),
+        ]
+    )
+    context = (
+        {"role": "developer", "content": "skill catalog"},
+        {"role": "user", "content": "environment facts"},
+    )
+
+    result = await AgentRunner(provider).run(
+        _spec(provider, transient_context_messages=context)
+    )
+
+    assert result.final_content == "recovered answer"
+    assert provider.calls == 3
+    # The retry is the request the model just answered plus one instruction.
+    retry = provider.requests[-1]["messages"]
+    assert retry[:-1] == provider.requests[-2]["messages"]
+    assert [m["content"] for m in retry].count("environment facts") == 1
+    assert str(retry[0]["content"]).count("skill catalog") == 1
+
+
+@pytest.mark.asyncio
 async def test_should_stop_callback_stops_before_model_call():
     provider = ScriptedProvider([LLMResponse(content="never", finish_reason="stop")])
 
@@ -521,6 +572,68 @@ async def test_denied_tool_becomes_error_result_not_crash():
     assert len(tool_messages) == 1
     assert "permission denied" in tool_messages[0]["content"]
     assert "blocked by test policy" in tool_messages[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_misspelled_tool_under_a_filter_is_reported_as_unknown():
+    """A name no tool has is a typo, not a policy decision: the model is told
+    it does not exist and offered only the tools it may call."""
+    provider = ScriptedProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(id="c1", name="ecoh", arguments={"text": "hi"})
+                ],
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(content="done", finish_reason="stop"),
+        ]
+    )
+    registry = _tool_registry()
+    registry.register(StructuredFailureTool())
+
+    result = await AgentRunner(provider).run(
+        _spec(provider, tools=registry, tool_filter=lambda: ("echo",))
+    )
+
+    content = next(m["content"] for m in result.messages if m.get("role") == "tool")
+    assert "Skill policy" not in content
+    assert "Tool 'ecoh' not found. Did you mean one of: echo?" in content
+    # Hidden tools stay hidden: the hint never offers what this turn can't call.
+    assert "Available: echo\n" in content
+    assert "structured_failure" not in content
+
+
+@pytest.mark.asyncio
+async def test_a_hidden_tool_is_reported_as_unavailable_not_as_skill_policy():
+    """A Skill, a Goal or an agent definition may have narrowed the tools;
+    the filter doesn't say which, so the message must not guess."""
+    provider = ScriptedProvider(
+        [
+            LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(id="c1", name="structured_failure", arguments={})
+                ],
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(content="done", finish_reason="stop"),
+        ]
+    )
+    registry = _tool_registry()
+    registry.register(StructuredFailureTool())
+
+    result = await AgentRunner(provider).run(
+        _spec(provider, tools=registry, tool_filter=lambda: ("echo",))
+    )
+
+    content = next(m["content"] for m in result.messages if m.get("role") == "tool")
+    assert "Skill policy" not in content
+    assert content.startswith(
+        "Error: tool 'structured_failure' is not available in this turn; "
+    )
+    assert "Available: echo\n" in content
 
 
 @pytest.mark.asyncio

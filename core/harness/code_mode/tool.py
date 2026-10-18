@@ -18,19 +18,19 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from core.agent_runtime.processes import (
-    subprocess_group_kwargs,
+    start_process_group,
     terminate_process_tree,
 )
 from core.agent_runtime.tools.base import Tool, tool_parameters
 from core.harness.env_sanitize import child_env
 from core.harness.sandbox import build_exec_command
+from core.platform_compat import script_command
 
 _RUNNER = str(Path(__file__).with_name("_runner.py"))
 _DEFAULT_TIMEOUT_S = 300.0
@@ -152,7 +152,7 @@ class CodeModeTool(Tool):
         }
 
         wrapped = build_exec_command(
-            argv=[sys.executable, _RUNNER],
+            argv=script_command(_RUNNER),
             workspace=self._workspace,
             allow_network=False,
             enabled=self._sandbox_enabled,
@@ -164,25 +164,26 @@ class CodeModeTool(Tool):
 
     async def _run(self, argv: list[str], init: dict) -> str:
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await start_process_group(
                 *argv,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self._workspace,
-                # Full environment unless DEEPCODE_BASH_SCRUB_ENV=1 drops the
-                # credential-shaped variables (see env_sanitize.child_env).
+                # Never DeepCode's own model keys or PYTHONPATH; with
+                # DEEPCODE_BASH_SCRUB_ENV=1 no credential-shaped variable
+                # either (see env_sanitize.child_env).
                 env=child_env(),
                 limit=_STREAM_LIMIT,
-                **subprocess_group_kwargs(),
             )
         except OSError as exc:
             return f"Error: could not start code-mode runtime: {exc}"
 
-        proc.stdin.write((json.dumps(init) + "\n").encode())
-        await proc.stdin.drain()
-
         try:
+            # Inside the try: a cancel while handing over the init must also
+            # end the runtime.
+            proc.stdin.write((json.dumps(init) + "\n").encode())
+            await proc.stdin.drain()
             done = await asyncio.wait_for(self._rpc_loop(proc), timeout=self._timeout_s)
         except TimeoutError:
             await terminate_process_tree(proc)

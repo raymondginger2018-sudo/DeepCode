@@ -295,8 +295,9 @@ def test_thread_goal_continue_has_one_explicit_typed_rpc() -> None:
     )
 
     class Goals:
-        def read_outcome(self, thread_id: str):
+        def read_with_outcome(self, thread_id: str):
             assert thread_id == goal.thread_id
+            return goal, None
 
         def continue_goal(
             self,
@@ -515,12 +516,44 @@ def test_thread_goal_protocol_uses_the_canonical_session_ledger(
     assert (sessions.root / thread.id / "goal.jsonl").exists()
 
 
+class _HeldGoalSession:
+    """A Goal Turn that stays running until its test lets it go."""
+
+    def __init__(self, release: threading.Event) -> None:
+        self.release = release
+
+    def load_history(self, _messages) -> None:
+        return None
+
+    async def run_stream(self, _op):
+        yield Event("1", TurnStarted())
+        while not self.release.is_set():
+            await asyncio.sleep(0.005)
+        yield Event("2", TaskComplete(None, "interrupted"))
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _HeldGoalFactory:
+    def __init__(self) -> None:
+        self.release = threading.Event()
+
+    def create(self, *, workspace, model, approval_callback, goal_runtime=None):
+        return _HeldGoalSession(self.release)
+
+
 def test_thread_goal_protocol_edits_and_resumes_the_same_identity(
     tmp_path: Path,
 ) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    # Resuming starts the Goal's next Turn. Held, it can't settle (and, with
+    # no model configured here, block the Goal) before the replies are read.
+    factory = _HeldGoalFactory()
+    application = DeepCodeApplication.open(
+        tmp_path / "state.sqlite3", session_factory=factory
+    )
     try:
         project = application.projects.add(
             str(workspace),
@@ -588,6 +621,110 @@ def test_thread_goal_protocol_edits_and_resumes_the_same_identity(
         assert responses[4]["goal"] == responses[3]["goal"]
         assert responses[4]["outcome"] is None
     finally:
+        factory.release.set()
+        application.close()
+
+
+def test_thread_goal_get_reads_the_goal_and_its_outcome_together(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # A Turn settling while the response is built must not pair the Goal as
+    # it was with the outcome that Turn just recorded.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    try:
+        project = application.projects.add(
+            str(workspace), trust_state=TrustState.TRUSTED
+        )
+        thread = application.threads.start(project.id, title="Torn read")
+        goal = application.goals.create(thread.id, objective="Ship", start=False)
+        store = application.thread_goal_store
+        read_record = store.read_record
+
+        def read_then_settle(thread_id: str):
+            record = read_record(thread_id)
+            monkeypatch.setattr(store, "read_record", read_record)
+            store.update(
+                thread_id,
+                expected_goal_id=goal.id,
+                transform=lambda current: current.agent_transition(
+                    ThreadGoalStatus.COMPLETE
+                ),
+                reason="Shipped.",
+                source="agent",
+            )
+            return record
+
+        monkeypatch.setattr(store, "read_record", read_then_settle)
+        result = Dispatcher(application, SimpleNamespace())._thread_goal_get(
+            Params({"threadId": thread.id})
+        )
+
+        assert result["goal"]["status"] == ThreadGoalStatus.ACTIVE.value
+        assert result["outcome"] is None
+    finally:
+        application.close()
+
+
+def test_thread_goal_get_judges_settlement_by_the_outcome_it_reports(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # A Goal completed by a Turn still running is not settled, even if the
+    # Goal is reopened while the reply is built.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    factory = _HeldGoalFactory()
+    application = DeepCodeApplication.open(
+        tmp_path / "state.sqlite3", session_factory=factory
+    )
+    try:
+        project = application.projects.add(
+            str(workspace), trust_state=TrustState.TRUSTED
+        )
+        thread = application.threads.start(project.id, title="Settled read")
+        goal = application.goals.create(thread.id, objective="Ship", start=True)
+        deadline = time.monotonic() + 5
+        while (deciding := application.turns.active_for_thread(thread.id)) is None:
+            assert time.monotonic() < deadline, "the Goal's Turn never started"
+            time.sleep(0.01)
+        store = application.thread_goal_store
+        store.update(
+            thread.id,
+            expected_goal_id=goal.id,
+            transform=lambda current: current.agent_transition(
+                ThreadGoalStatus.COMPLETE
+            ),
+            reason="Shipped.",
+            source="agent",
+            turn_id=deciding.id,
+        )
+        read_record = store.read_record
+
+        def read_then_reopen(thread_id: str):
+            record = read_record(thread_id)
+            monkeypatch.setattr(store, "read_record", read_record)
+            store.update(
+                thread_id,
+                expected_goal_id=goal.id,
+                transform=lambda current: current.user_transition(
+                    ThreadGoalStatus.ACTIVE
+                ),
+                reason="resumed by user",
+                source="user",
+            )
+            return record
+
+        monkeypatch.setattr(store, "read_record", read_then_reopen)
+        result = Dispatcher(application, SimpleNamespace())._thread_goal_get(
+            Params({"threadId": thread.id})
+        )
+
+        assert result["goal"]["status"] == ThreadGoalStatus.COMPLETE.value
+        assert result["outcome"]["decidedByTurnId"] == deciding.id
+        assert result["executionSettled"] is False
+    finally:
+        factory.release.set()
         application.close()
 
 
@@ -995,7 +1132,7 @@ def test_management_methods_round_trip_real_project_state(
             {
                 "projectId": project.id,
                 "scope": "project",
-                "patch": {"security": {"sandbox": False}},
+                "patch": {"security": {"accessPreset": "read_only"}},
             },
         )
         + _request(
@@ -1076,7 +1213,7 @@ def test_management_methods_round_trip_real_project_state(
         )
         assert demo["args"][-1] == "••••••"
         assert responses[6]["diagnostics"]["projectPath"] == str(workspace)
-        assert responses[7]["settings"]["security"]["sandbox"] is False
+        assert responses[7]["settings"]["security"]["accessPreset"] == "read_only"
         assert {server["name"] for server in responses[8]["servers"]} == {
             "demo",
             "project-tools",

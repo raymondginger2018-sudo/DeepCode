@@ -106,6 +106,7 @@ const desktopSettings: SettingsSnapshot = {
   projectAccessPreset: null,
   resolvedDefaultSecurityProfile: askSecurityProfile,
   resolvedDefaultSecuritySource: "built_in",
+  ignoredProjectSecurity: [],
   providers: [
     {
       id: "openai",
@@ -240,7 +241,7 @@ class TestRuntime implements ClientRuntime {
   readonly openedPaths: string[] = [];
   updateInstallCount = 0;
   private readonly threadState: Thread[];
-  private settingsState: SettingsSnapshot = {
+  settingsState: SettingsSnapshot = {
     ...desktopSettings,
     agents: { ...desktopSettings.agents },
     security: { ...desktopSettings.security },
@@ -268,6 +269,8 @@ class TestRuntime implements ClientRuntime {
   }
 
   readonly presetState = new Map<string, string>();
+  /** Threads whose Session file the service reports it can't read. */
+  readonly unreadable = new Set<string>();
   /** What turn/read returns per Turn: the items as the service holds them. */
   readonly turnItems: Record<string, Item[]> = {};
 
@@ -706,6 +709,12 @@ class TestRuntime implements ClientRuntime {
       }
       case "thread/resume": {
         const sessionId = (params as MethodParams["thread/resume"]).sessionId;
+        if (this.unreadable.has(sessionId))
+          throw {
+            code: "THREAD_UNREADABLE",
+            message: "This Session's file is on disk but can't be read right now.",
+            retryable: true,
+          };
         const resumed = this.threadState.find(
           (candidate) => candidate.id === sessionId,
         );
@@ -1784,6 +1793,48 @@ describe("desktop command center", () => {
     );
   });
 
+  it("keeps what sits above the composer clear of it as the composer grows", async () => {
+    // The composer floats over the conversation and grows (Goal rail, the
+    // active Turn's controls). The Latest button, plan progress and the last
+    // lines are placed by its measured height, not a fixed offset.
+    const callbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          callbacks.push(callback);
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+    let firstRowTop = 800;
+    const rect = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        return this.tagName === "FOOTER"
+          ? DOMRect.fromRect({ x: 0, y: 760, width: 800, height: 240 })
+          : DOMRect.fromRect({ x: 0, y: firstRowTop, width: 800, height: 30 });
+      });
+    try {
+      render(<App runtime={new TestRuntime([project], [thread], [])} />);
+      await screen.findByRole("heading", { name: "Recovered task" });
+      const host = document
+        .getElementById("turn-prompt")!
+        .closest("footer")!.parentElement!;
+      await waitFor(() =>
+        expect(host.style.getPropertyValue("--composer-clearance")).toBe("200px"),
+      );
+
+      firstRowTop = 740;
+      act(() => callbacks.at(-1)!([], {} as ResizeObserver));
+      expect(host.style.getPropertyValue("--composer-clearance")).toBe("260px");
+    } finally {
+      rect.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("navigates to the shared Skill inventory for the selected project", async () => {
     const runtime = new TestRuntime([project], [thread], []);
     render(<App runtime={runtime} />);
@@ -1997,6 +2048,38 @@ describe("desktop command center", () => {
       threadId: thread.id,
       expectedGoalId: "goal-desktop",
     });
+  });
+
+  it("keeps the Goal editor open when setting the Goal fails", async () => {
+    const runtime = new TestRuntime([project], [thread], []);
+    const original = runtime.request.bind(runtime);
+    let failedSets = 0;
+    vi.spyOn(runtime, "request").mockImplementation(async (method, params) => {
+      if (method === "thread/goal/set") {
+        failedSets += 1;
+        throw new Error("Goal changed elsewhere");
+      }
+      return original(method, params);
+    });
+    render(<App runtime={runtime} />);
+
+    await screen.findByRole("heading", { name: "Recovered task" });
+    fireEvent.click(await screen.findByRole("button", { name: /Set a Goal/ }));
+    fireEvent.change(screen.getByLabelText("Outcome"), {
+      target: { value: "Ship the implementation and verify it." },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start Goal" }));
+
+    await waitFor(() => expect(failedSets).toBe(1));
+    await waitFor(() =>
+      expect(
+        (screen.getByRole("button", { name: "Start Goal" }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(false),
+    );
+    expect(
+      (screen.getByLabelText("Outcome") as HTMLTextAreaElement).value,
+    ).toBe("Ship the implementation and verify it.");
   });
 
   it("edits and resumes a complete Goal without changing its identity", async () => {
@@ -2274,7 +2357,7 @@ describe("desktop command center", () => {
     ).toBeTruthy();
     const nav = within(screen.getByRole("dialog", { name: "设置" })).getByRole(
       "navigation",
-      { name: "Settings sections" },
+      { name: "设置分区" },
     );
     expect(
       within(nav)
@@ -2315,6 +2398,55 @@ describe("desktop command center", () => {
       { target: { value: "en" } },
     );
     expect(await screen.findByRole("heading", { name: "Settings" })).toBeTruthy();
+  });
+
+  it("renders the main surfaces in Chinese", async () => {
+    __setLocaleForTests("zh-CN");
+    const runtime = new TestRuntime([project], [thread], []);
+    render(<App runtime={runtime} />);
+
+    await screen.findByRole("heading", { name: "Recovered task" });
+    const composer = screen.getByLabelText("任务指令");
+    fireEvent.change(composer, { target: { value: "/rename" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect(await screen.findByText("用法：/rename <会话标题>")).toBeTruthy();
+    fireEvent.change(composer, { target: { value: "" } });
+    expect(
+      await screen.findByRole("heading", { name: "从一个任务开始。" }),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "MCP" }));
+    expect(
+      await screen.findByRole("heading", { name: "MCP 服务器" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "添加自定义服务器" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "技能" }));
+    expect(await screen.findByRole("heading", { name: "技能" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "导入文件夹" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "插件" }));
+    expect(await screen.findByRole("heading", { name: "插件" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "自动化" }));
+    expect(await screen.findByRole("heading", { name: "自动化" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /新建自动化/ })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "设置" }));
+    const dialog = await screen.findByRole("dialog", { name: "设置" });
+    expect(
+      await within(dialog).findByRole("combobox", { name: "会话默认权限" }),
+    ).toBeTruthy();
+    expect(
+      within(dialog).getByRole("button", { name: "保存安全设置" }),
+    ).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "模型" }));
+    expect(
+      await within(dialog).findByRole("heading", { name: "AI 提供方" }),
+    ).toBeTruthy();
+    expect(
+      within(dialog).getByRole("heading", { name: "智能体模型" }),
+    ).toBeTruthy();
   });
 
   it("opens Settings as a sectioned dialog and closes it again", async () => {
@@ -2447,6 +2579,33 @@ describe("desktop command center", () => {
     expect(runtime.diagnosticsExports).toEqual([diagnostics]);
   });
 
+  it("lets diagnostics run again after the first read fails", async () => {
+    const runtime = new TestRuntime([project], [thread], []);
+    const original = runtime.request.bind(runtime);
+    let reads = 0;
+    vi.spyOn(runtime, "request").mockImplementation(async (method, params) => {
+      if (method === "diagnostics/read" && (reads += 1) === 1) {
+        throw new Error("Diagnostics are unavailable");
+      }
+      return original(method, params);
+    });
+    render(<App runtime={runtime} />);
+
+    await screen.findByRole("heading", { name: "Recovered task" });
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(await screen.findByText("Diagnostics are unavailable")).toBeTruthy();
+    const runChecks = screen.getByRole("button", {
+      name: "Run checks",
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(runChecks.disabled).toBe(false));
+
+    fireEvent.click(runChecks);
+    expect(
+      await screen.findByText("SQLite integrity check passed"),
+    ).toBeTruthy();
+    expect(screen.queryByText("Diagnostics are unavailable")).toBeNull();
+  });
+
   it("saves one coherent product access default without rewriting sandbox compatibility", async () => {
     const runtime = new TestRuntime([project], [thread], []);
     render(<App runtime={runtime} />);
@@ -2573,6 +2732,79 @@ describe("desktop command center", () => {
         scope: "project",
       });
     });
+  });
+
+  it("offers Full access only outside the project scope and says when a project asks for it", async () => {
+    const runtime = new TestRuntime([project], [thread], []);
+    runtime.settingsState = {
+      ...runtime.settingsState,
+      ignoredProjectSecurity: ["accessPreset"],
+    };
+    render(<App runtime={runtime} />);
+
+    await screen.findByRole("heading", { name: "Recovered task" });
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const scope = await screen.findByRole("combobox", { name: "Write to" });
+    expect(
+      screen.getByText(/project's deepcode_config\.json asks for Full access/),
+    ).toBeTruthy();
+    const fullAccess = () =>
+      within(
+        screen.getByRole("combobox", { name: "Default Session access" }),
+      ).getByRole("option", { name: /^Full access/ }) as HTMLOptionElement;
+    expect(fullAccess().disabled).toBe(false);
+
+    fireEvent.change(scope, { target: { value: "project" } });
+
+    expect(fullAccess().disabled).toBe(true);
+    expect(fullAccess().textContent).toContain("user settings or one Session");
+  });
+
+  it("keeps Settings edits when saving them fails", async () => {
+    const runtime = new TestRuntime([project], [thread], []);
+    const original = runtime.request.bind(runtime);
+    let failedUpdates = 0;
+    vi.spyOn(runtime, "request").mockImplementation(async (method, params) => {
+      if (method === "settings/update") {
+        failedUpdates += 1;
+        throw new Error("config is locked");
+      }
+      return original(method, params);
+    });
+    render(<App runtime={runtime} />);
+
+    await screen.findByRole("heading", { name: "Recovered task" });
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const access = (await within(dialog).findByRole("combobox", {
+      name: "Default Session access",
+    })) as HTMLSelectElement;
+    fireEvent.change(access, { target: { value: "read_only" } });
+    const saveAccess = within(dialog).getByRole("button", {
+      name: "Save safety settings",
+    }) as HTMLButtonElement;
+    fireEvent.click(saveAccess);
+    await waitFor(() => expect(failedUpdates).toBe(1));
+    await waitFor(() => expect(saveAccess.disabled).toBe(false));
+    expect(access.value).toBe("read_only");
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Models" }));
+    const effort = (await within(dialog).findByRole("combobox", {
+      name: "Reasoning effort",
+    })) as HTMLSelectElement;
+    await waitFor(() =>
+      expect(Array.from(effort.options, (option) => option.value)).toContain(
+        "high",
+      ),
+    );
+    fireEvent.change(effort, { target: { value: "high" } });
+    const saveDefaults = within(dialog).getByRole("button", {
+      name: "Save defaults",
+    }) as HTMLButtonElement;
+    fireEvent.click(saveDefaults);
+    await waitFor(() => expect(failedUpdates).toBe(2));
+    await waitFor(() => expect(saveDefaults.disabled).toBe(false));
+    expect(effort.value).toBe("high");
   });
 
   it("configures one shared credential-safe LLM connection from Settings", async () => {
@@ -3587,5 +3819,50 @@ describe("desktop command center", () => {
       ).toBeTruthy();
     });
     expect(view.container.querySelector("#turn-prompt")).toBeNull();
+  });
+});
+
+describe("a Session whose file can't be read", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    __resetComposerBehaviorForTests();
+    __resetEscapeLayersForTests();
+    __setLocaleForTests("en");
+  });
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("stays open, says why, and loads once the file can be read", async () => {
+    // Reopening it on launch used to abort before settings loaded, so the
+    // composer fell back to another connection, and the empty thread read
+    // "Start with a task."
+    const runtime = new TestRuntime([project], [thread], recoveryEvents);
+    runtime.unreadable.add(thread.id);
+    localStorage.setItem("deepcode.desktop.selectedThread", thread.id);
+    render(<App runtime={runtime} />);
+
+    await screen.findByRole("heading", {
+      name: "This Session can't be read right now.",
+    });
+    expect(screen.queryByText("Start with a task.")).toBeNull();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Session model" }).textContent,
+      ).toContain("gpt-5"),
+    );
+    expect(
+      screen.getByText("This Session's file can't be read right now."),
+    ).toBeTruthy();
+
+    runtime.unreadable.delete(thread.id);
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByLabelText("Thread conversation");
+    expect(
+      screen.queryByRole("heading", {
+        name: "This Session can't be read right now.",
+      }),
+    ).toBeNull();
   });
 });

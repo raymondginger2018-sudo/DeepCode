@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
+import { useTranslation } from "react-i18next";
 
 import type {
   ApprovalDecision,
@@ -96,12 +97,14 @@ export interface WorkspaceController {
   ): Promise<void>;
   setAccessPreset(preset: ExecutionAccessPreset | null): Promise<boolean>;
   refreshSettings(): Promise<void>;
+  /** False when the write failed (the error is already shown). */
   updateSettings(
     patch: JsonObject,
     scope?: ConfigScope,
     riskAcknowledged?: boolean,
-  ): Promise<void>;
-  setGoal(input: GoalDefinitionInput): Promise<void>;
+  ): Promise<boolean>;
+  /** False when the Goal was not set (the error is already shown). */
+  setGoal(input: GoalDefinitionInput): Promise<boolean>;
   pauseGoal(): Promise<void>;
   resumeGoal(): Promise<void>;
   continueGoal(): Promise<void>;
@@ -135,6 +138,7 @@ export interface WorkspaceController {
 }
 
 export function useWorkspaceController(runtime: ClientRuntime): WorkspaceController {
+  const { t } = useTranslation();
   const [state, dispatch] = useReducer(workspaceReducer, initialWorkspaceState);
   const selectedThreadRef = useRef<string | null>(null);
   const loadedRuntimeRef = useRef(false);
@@ -193,6 +197,26 @@ export function useWorkspaceController(runtime: ClientRuntime): WorkspaceControl
     [runtime],
   );
 
+  /** thread/resume; a Session whose file can't be read is shown as such. */
+  const resumeThread = useCallback(
+    async (threadId: string): Promise<Thread | null> => {
+      try {
+        const { thread } = await runtime.request("thread/resume", {
+          sessionId: threadId,
+        });
+        dispatch({ type: "thread-unreadable", threadId: null });
+        return thread;
+      } catch (error) {
+        if (normalizeError(error).code !== "THREAD_UNREADABLE") throw error;
+        eventStreamRef.current?.stop();
+        dispatch({ type: "trace-reset" });
+        dispatch({ type: "thread-unreadable", threadId });
+        return null;
+      }
+    },
+    [runtime],
+  );
+
   const loadThreads = useCallback(
     async (
       projectId: string,
@@ -221,17 +245,16 @@ export function useWorkspaceController(runtime: ClientRuntime): WorkspaceControl
       if (!selected) eventStreamRef.current?.stop();
       if (selected) {
         localStorage.setItem(THREAD_KEY, selected);
-        const resumed = await runtime.request("thread/resume", {
-          sessionId: selected,
-        });
-        dispatch({ type: "thread-upsert", thread: resumed.thread });
+        const resumed = await resumeThread(selected);
+        if (!resumed) return selectedThread;
+        dispatch({ type: "thread-upsert", thread: resumed });
         await replayThread(selected);
         await loadGoal(selected);
-        return resumed.thread;
+        return resumed;
       }
       return null;
     },
-    [loadGoal, replayThread, runtime],
+    [loadGoal, replayThread, resumeThread, runtime],
   );
 
   const loadProjects = useCallback(async () => {
@@ -470,18 +493,18 @@ export function useWorkspaceController(runtime: ClientRuntime): WorkspaceControl
         dispatch({ type: "select-project", projectId: target.projectId });
         localStorage.setItem(PROJECT_KEY, target.projectId);
       }
-      const resumed = await runtime.request("thread/resume", {
-        sessionId: target.id,
-      });
-      dispatch({ type: "thread-upsert", thread: resumed.thread });
+      const resumed = await resumeThread(target.id);
+      if (resumed) dispatch({ type: "thread-upsert", thread: resumed });
       dispatch({ type: "select-thread", threadId: target.id });
       selectedThreadRef.current = target.id;
       localStorage.setItem(THREAD_KEY, target.id);
-      await replayThread(target.id);
-      await loadGoal(target.id);
+      if (resumed) {
+        await replayThread(target.id);
+        await loadGoal(target.id);
+      }
       await loadSettings(target.projectId);
     },
-    [loadGoal, loadSettings, replayThread, runtime, state.selectedProjectId],
+    [loadGoal, loadSettings, replayThread, resumeThread, state.selectedProjectId],
   );
 
   const selectThread = useCallback(
@@ -618,14 +641,17 @@ export function useWorkspaceController(runtime: ClientRuntime): WorkspaceControl
       if (
         preset === "full_access" &&
         !(await confirmAction(
-          "Full access lets tools run without approval and outside the workspace " +
-            "sandbox for this Session. DeepCode may read, modify, or execute " +
-            "files anywhere your account can access.",
+          t(
+            "confirm.fullAccess.message",
+            "Full access lets tools run without approval and outside the workspace " +
+              "sandbox for this Session. DeepCode may read, modify, or execute " +
+              "files anywhere your account can access.",
+          ),
           {
-            title: "Enable Full access?",
+            title: t("confirm.fullAccess.title", "Enable Full access?"),
             kind: "warning",
-            confirmLabel: "Enable Full access",
-            cancelLabel: "Keep current access",
+            confirmLabel: t("confirm.fullAccess.confirm", "Enable Full access"),
+            cancelLabel: t("confirm.fullAccess.cancel", "Keep current access"),
           },
         ))
       ) {
@@ -642,7 +668,7 @@ export function useWorkspaceController(runtime: ClientRuntime): WorkspaceControl
       });
       return applied === true;
     },
-    [runtime, selectedThread, withBusy],
+    [runtime, selectedThread, t, withBusy],
   );
 
   const refreshSettings = useCallback(
@@ -651,18 +677,24 @@ export function useWorkspaceController(runtime: ClientRuntime): WorkspaceControl
   );
 
   const updateSettings = useCallback(
-    (
+    async (
       patch: JsonObject,
       scope: ConfigScope = "user",
       riskAcknowledged = false,
-    ) => withBusy(() => applySettings(patch, scope, riskAcknowledged)),
+    ) => {
+      const applied = await withBusy(async () => {
+        await applySettings(patch, scope, riskAcknowledged);
+        return true;
+      });
+      return applied === true;
+    },
     [applySettings, withBusy],
   );
 
   const setGoal = useCallback(
-    (input: GoalDefinitionInput) =>
-      withBusy(async () => {
-        if (!selectedThread) return;
+    async (input: GoalDefinitionInput) => {
+      const applied = await withBusy(async () => {
+        if (!selectedThread) return false;
         const current = state.goal;
         let result = await runtime.request("thread/goal/set", {
           threadId: selectedThread.id,
@@ -683,7 +715,10 @@ export function useWorkspaceController(runtime: ClientRuntime): WorkspaceControl
           goal: result.goal,
           outcome: result.outcome,
         });
-      }),
+        return true;
+      });
+      return applied === true;
+    },
     [runtime, selectedThread, state.goal, withBusy],
   );
 

@@ -16,11 +16,18 @@ optional — see :mod:`core.sessions.index`. Any index failure silently falls
 back to the JSONL scan.
 
 Concurrency model: :class:`threading.RLock` covers in-process
-serialisation; we additionally re-read metadata before every write so
-two processes editing the same session don't trample each other (the
-hot mutation surface — ``append_message`` / ``attach_task`` — is
-pure-append to JSONL files, which is atomic at the OS level for small
-writes and safe under typical desktop concurrency).
+serialisation and a per-session file lock covers other processes; before
+every write we re-read the session if its files changed since it was read
+(their signature: inode, mtime, size), so two processes editing the same
+session don't trample each other (the hot mutation surface —
+``append_message`` / ``attach_task`` — appends to JSONL files).
+
+Durability: a write to session.jsonl or tasks.jsonl is on disk when it
+returns. An append is fsynced (the JSONL is the record, so it must not be
+less durable than the SQLite index derived from it); a rewrite (the header,
+the task list) goes through a fsynced temporary file and an atomic replace.
+A crash can at worst cut the last line short: readers skip such a line, the
+next append starts a fresh one, and rewrites keep it.
 """
 
 from __future__ import annotations
@@ -32,6 +39,7 @@ import threading
 import uuid
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 
 from core.config import deepcode_home
@@ -55,6 +63,32 @@ from core.sessions.models import (
     _utcnow_iso,
 )
 
+# Taking a run lease and writing its holder's name are two steps, and the name
+# is rewritten in place. In this process both happen under this lock, as does
+# every check of who holds a lease, so a check never catches this process
+# half-way and takes it for another one. Module-wide because every store in
+# the process shares the same lock files.
+_run_lease_lock = threading.Lock()
+
+
+class _RunLease(FileLease):
+    """A run lease that takes its holder's name with it when released."""
+
+    holder_file: Path | None = None
+
+    def close(self) -> None:
+        # Remove the name while still holding the lock: no later holder can
+        # have written its own yet, and no check in this process sees the
+        # lease held without its name.
+        with _run_lease_lock:
+            holder_file, self.holder_file = self.holder_file, None
+            if holder_file is not None:
+                try:
+                    holder_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            super().close()
+
 
 class SessionStore:
     """Read/write JSONL sessions under a configurable root directory."""
@@ -70,14 +104,14 @@ class SessionStore:
         harden_private_tree(self.root)
         self._lock = threading.RLock()
         self._cache: dict[str, Session] = {}
-        self._cache_signatures: dict[str, tuple[int, int, int, int]] = {}
+        self._cache_signatures: dict[str, tuple[int, ...]] = {}
         # Derived SQLite index; disposable and self-healing. Disable with
         # use_index=False to force the pure-JSONL scan (used in tests to
         # exercise the fallback path).
         self._index: SessionIndex | None = (
             SessionIndex(self.root / "index.db") if use_index else None
         )
-        self._disk_signatures: dict[str, tuple[int, int, int, int]] | None = None
+        self._disk_signatures: dict[str, tuple[int, ...]] | None = None
         self._deletions = SessionDeletionJournal(self.root)
 
     def close(self) -> None:
@@ -157,14 +191,9 @@ class SessionStore:
         safe_id = self._validated_session_id(session_id)
         return self.root / ".running" / f"{safe_id}.lock"
 
-    def _run_holder_note(self, session_id: str) -> Path:
-        # Sidecar on purpose: never put the holder note inside the locked
-        # file.  Windows LockFileEx is a mandatory region lock — while the
-        # run lease is held, every read or write of the locked file through
-        # another handle (even this same process's) fails with a lock
-        # violation.  POSIX flock is advisory and hides that, so a same-file
-        # note only ever worked on Linux.  The note has no lock on it, so
-        # both sides reach it on every platform.
+    def _run_holder(self, session_id: str) -> Path:
+        # Beside the lock, not in it: on Windows a held lock keeps the locked
+        # file from being read or written through any other handle.
         safe_id = self._validated_session_id(session_id)
         return self.root / ".running" / f"{safe_id}.holder"
 
@@ -181,32 +210,61 @@ class SessionStore:
         cleaning up.
         """
         safe_id = self._validated_session_id(session_id)
-        lease = FileLease.acquire(self._run_lock(safe_id), shared=False, blocking=False)
-        if lease is None:
-            return None
-        try:
-            # Best-effort holder note for the other side's error message.
-            # It goes to the sidecar (see _run_holder_note), never to the
-            # locked file; readers only ever see it advisorily.
-            self._run_holder_note(safe_id).write_text(holder[:256], encoding="utf-8")
-        except OSError:
-            pass
+        with _run_lease_lock:
+            lease = _RunLease.acquire(
+                self._run_lock(safe_id), shared=False, blocking=False
+            )
+            if lease is None:
+                return None
+            # Best-effort holder note for the other side's error message. We
+            # hold the exclusive lock, so this write cannot race another
+            # holder, and it is replaced whole, so a reader in another process
+            # never sees it half written.
+            path = self._run_holder(safe_id)
+            temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                descriptor = open_private_file(
+                    temporary,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                )
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    handle.write(holder[:256])
+                os.replace(temporary, path)
+            except OSError:
+                pass
+            finally:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            # Also when the write failed: any note there is a stale one.
+            lease.holder_file = path
         return lease
 
-    def run_holder(self, session_id: str) -> str:
-        """Best-effort name of the process holding the run lease."""
-        # The sidecar is authoritative; the locked file is only a fallback
-        # for holders from versions that kept the note inside it.  On
-        # Windows that fallback read fails with a lock violation while the
-        # lease is held, which is exactly the case the sidecar exists for.
-        for note in (self._run_holder_note(session_id), self._run_lock(session_id)):
+    def run_holder(self, session_id: str) -> str | None:
+        """Name of the process running this Session; ``None`` when none is.
+
+        Another process may be caught before it has written its name, which
+        then reads empty or stale; this process's own lease always reads as
+        its own holder.
+        """
+        safe_id = self._validated_session_id(session_id)
+        with _run_lease_lock:
+            probe = FileLease.acquire(
+                self._run_lock(safe_id), shared=False, blocking=False
+            )
+            if probe is not None:
+                probe.close()
+                return None
             try:
-                text = note.read_text(encoding="utf-8", errors="replace").strip()
+                text = (
+                    self._run_holder(safe_id)
+                    .read_text(encoding="utf-8", errors="replace")
+                    .strip()
+                )
             except OSError:
-                continue
-            if text:
-                return text[:256]
-        return ""
+                return ""
+        return text[:256]
 
     def acquire_activity_lease(self, session_id: str) -> FileLease | None:
         """Keep a Session alive while a CLI or workspace resource owns it."""
@@ -233,6 +291,21 @@ class SessionStore:
 
     def is_deletion_pending(self, session_id: str) -> bool:
         return self._deletions.pending(self._validated_session_id(session_id))
+
+    def is_missing(self, session_id: str) -> bool:
+        """True only when the Session's transcript is known to be gone.
+
+        ``get_session`` also returns None for a transcript that is on disk but
+        could not be read or has no metadata line; that Session still exists.
+        """
+        path = self._session_jsonl(self._validated_session_id(session_id))
+        try:
+            path.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except OSError:
+            return False
+        return False
 
     def pending_deletions(self) -> tuple[SessionDeletionTicket, ...]:
         return self._deletions.list_pending()
@@ -373,12 +446,16 @@ class SessionStore:
                 # full bodies just to populate the listing card.
                 message_count = self._count_jsonl(jsonl) - 1  # minus metadata header
                 task_count = self._count_jsonl(self._tasks_jsonl(entry.name))
+                updated_at = max(
+                    str(metadata.get("updated_at", "")),
+                    self._last_message_time(jsonl),
+                )
                 summaries.append(
                     SessionSummary(
                         session_id=metadata["session_id"],
                         title=metadata.get("title", ""),
                         created_at=metadata.get("created_at", ""),
-                        updated_at=metadata.get("updated_at", ""),
+                        updated_at=updated_at,
                         message_count=max(0, message_count),
                         task_count=task_count,
                     )
@@ -407,11 +484,16 @@ class SessionStore:
         Returns ``None`` when the session does not exist.
         """
         with self._lock, exclusive_file_lock(self._session_lock(session_id)):
-            self._cache.pop(session_id, None)
-            self._cache_signatures.pop(session_id, None)
-            session = self.get_session(session_id)
-            if session is None:
+            # No writer can change the file while the lock is held, and a
+            # change made before it no longer matches the cached signature, so
+            # the cached Session is reread only when someone else wrote.
+            current = self.get_session(session_id)
+            if current is None:
                 return None
+            # Copied, not changed in place: a caller holding ``current`` keeps
+            # it as it was, and a failed write leaves the cache as it was.
+            session = replace(current, messages=list(current.messages))
+            title = session.title
             msg = session.add_message(
                 role,
                 content,
@@ -419,7 +501,11 @@ class SessionStore:
                 metadata=metadata,
             )
             self._append_jsonl(self._session_jsonl(session_id), msg.to_dict())
-            self._rewrite_metadata(session)
+            # Only a first prompt that names the session changes the header;
+            # its time is read back from the newest message.
+            if session.title != title:
+                self._rewrite_metadata(session)
+            self._cache[session_id] = session
             self._remember_signature(session_id)
             self._index_session(session)
             return msg
@@ -771,26 +857,34 @@ class SessionStore:
             and not self._deletions.pending(entry.name)
         ]
 
-    def _all_disk_signatures(self) -> dict[str, tuple[int, int, int, int]]:
+    def _all_disk_signatures(self) -> dict[str, tuple[int, ...]]:
         return {
             sid: signature
             for sid in self._disk_session_ids()
             if (signature := self._disk_signature(sid)) is not None
         }
 
-    def _disk_signature(self, session_id: str) -> tuple[int, int, int, int] | None:
+    def _disk_signature(self, session_id: str) -> tuple[int, ...] | None:
+        # The inode tells a replaced file (a rewritten header or task list)
+        # from the old one even where timestamps are too coarse to.
         try:
             session_stat = self._session_jsonl(session_id).stat()
         except OSError:
             return None
         try:
             task_stat = self._tasks_jsonl(session_id).stat()
-            task_mtime, task_size = task_stat.st_mtime_ns, task_stat.st_size
+            task_ino, task_mtime, task_size = (
+                task_stat.st_ino,
+                task_stat.st_mtime_ns,
+                task_stat.st_size,
+            )
         except OSError:
-            task_mtime = task_size = 0
+            task_ino = task_mtime = task_size = 0
         return (
+            session_stat.st_ino,
             session_stat.st_mtime_ns,
             session_stat.st_size,
+            task_ino,
             task_mtime,
             task_size,
         )
@@ -803,12 +897,25 @@ class SessionStore:
                 self._disk_signatures[session_id] = signature
 
     def _append_jsonl(self, path: Path, payload: dict) -> None:
+        line = json.dumps(payload, ensure_ascii=False, default=str) + "\n"
+        created = not path.exists()
         descriptor = open_private_file(
             path,
-            os.O_APPEND | os.O_CREAT | os.O_WRONLY,
+            os.O_APPEND | os.O_CREAT | os.O_RDWR,
         )
-        with os.fdopen(descriptor, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+        with os.fdopen(descriptor, "a+b") as fh:
+            # A crash mid-append can leave a last line without its newline.
+            # Start a new line, or this record is glued to it and lost too.
+            end = fh.seek(0, os.SEEK_END)
+            if end:
+                fh.seek(end - 1)
+                if fh.read(1) != b"\n":
+                    line = "\n" + line
+            fh.write(line.encode("utf-8"))
+            fh.flush()
+            os.fsync(fh.fileno())
+        if created:
+            self._fsync_directory(path.parent)
 
     @staticmethod
     def _fsync_directory(path: Path) -> None:
@@ -852,7 +959,9 @@ class SessionStore:
         ensure_private_directory(path.parent)
         message_lines: list[str] = []
         if path.exists():
-            with path.open("r", encoding="utf-8") as fh:
+            # Lines this store cannot read (one a crash cut short) are copied
+            # as they are, byte for byte: a rewrite must not be what loses them.
+            with path.open("r", encoding="utf-8", errors="surrogateescape") as fh:
                 for raw in fh:
                     line = raw.rstrip("\n")
                     if not line:
@@ -860,8 +969,8 @@ class SessionStore:
                     try:
                         parsed = json.loads(line)
                     except json.JSONDecodeError:
-                        continue
-                    if parsed.get("_type") == "metadata":
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.get("_type") == "metadata":
                         continue
                     message_lines.append(line)
         tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -869,34 +978,86 @@ class SessionStore:
             tmp,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
         )
-        with os.fdopen(descriptor, "w", encoding="utf-8") as fh:
+        with os.fdopen(
+            descriptor, "w", encoding="utf-8", errors="surrogateescape"
+        ) as fh:
             fh.write(session.metadata_line())
             fh.write("\n")
             for line in message_lines:
                 fh.write(line)
                 fh.write("\n")
+            # On disk before it replaces the original, as create_session does.
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
 
     def _rewrite_tasks(self, session_id: str, tasks: Iterable[SessionTask]) -> None:
         path = self._tasks_jsonl(session_id)
         ensure_private_directory(path.parent)
+        rows = iter(tasks)
+        lines: list[str] = []
+        if path.exists():
+            # ``tasks`` were read from this file, in this order: each task line
+            # takes its task's new row, and a line this store cannot read (one
+            # a crash cut short) is copied as it is, byte for byte.
+            with path.open("r", encoding="utf-8", errors="surrogateescape") as fh:
+                for raw in fh:
+                    line = raw.rstrip("\n")
+                    if not line.strip():
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.get("_type") == "task":
+                        task = next(rows, None)
+                        if task is not None:
+                            line = json.dumps(
+                                task.to_dict(), ensure_ascii=False, default=str
+                            )
+                    lines.append(line)
+        lines.extend(
+            json.dumps(task.to_dict(), ensure_ascii=False, default=str) for task in rows
+        )
         tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
         descriptor = open_private_file(
             tmp,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
         )
-        with os.fdopen(descriptor, "w", encoding="utf-8") as fh:
-            for task in tasks:
-                fh.write(json.dumps(task.to_dict(), ensure_ascii=False, default=str))
+        with os.fdopen(
+            descriptor, "w", encoding="utf-8", errors="surrogateescape"
+        ) as fh:
+            for line in lines:
+                fh.write(line)
                 fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
+
+    def _last_message_time(self, path: Path) -> str:
+        """The timestamp of the file's last message line, or ``""``."""
+        last = ""
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if line.strip():
+                        last = line
+        except OSError:
+            return ""
+        try:
+            parsed = json.loads(last)
+        except json.JSONDecodeError:
+            return ""
+        if not isinstance(parsed, dict) or parsed.get("_type") != "message":
+            return ""
+        return str(parsed.get("timestamp") or "")
 
     def _count_jsonl(self, path: Path) -> int:
         if not path.exists():
             return 0
         count = 0
         try:
-            with path.open("r", encoding="utf-8") as fh:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     if line.strip():
                         count += 1
@@ -911,7 +1072,9 @@ class SessionStore:
         metadata: dict | None = None
         messages: list[SessionMessage] = []
         try:
-            with sess_path.open("r", encoding="utf-8") as fh:
+            # A line a crash cut short may end inside a character; reading
+            # must not fail on it, it is skipped like any unreadable line.
+            with sess_path.open("r", encoding="utf-8", errors="replace") as fh:
                 for raw in fh:
                     line = raw.strip()
                     if not line:
@@ -919,6 +1082,8 @@ class SessionStore:
                     try:
                         parsed = json.loads(line)
                     except json.JSONDecodeError:
+                        continue
+                    if not isinstance(parsed, dict):
                         continue
                     if parsed.get("_type") == "metadata":
                         metadata = parsed
@@ -928,12 +1093,17 @@ class SessionStore:
             return None
         if metadata is None:
             return None
+        updated_at = str(metadata.get("updated_at") or _utcnow_iso())
+        if messages:
+            # Appending a message leaves the header alone, so the newest
+            # message can be later than the header's own time.
+            updated_at = max(updated_at, messages[-1].timestamp)
 
         tasks: list[SessionTask] = []
         tasks_path = self._tasks_jsonl(session_id)
         if tasks_path.exists():
             try:
-                with tasks_path.open("r", encoding="utf-8") as fh:
+                with tasks_path.open("r", encoding="utf-8", errors="replace") as fh:
                     for raw in fh:
                         line = raw.strip()
                         if not line:
@@ -942,7 +1112,7 @@ class SessionStore:
                             parsed = json.loads(line)
                         except json.JSONDecodeError:
                             continue
-                        if parsed.get("_type") == "task":
+                        if isinstance(parsed, dict) and parsed.get("_type") == "task":
                             tasks.append(SessionTask.from_dict(parsed))
             except OSError:
                 pass
@@ -951,7 +1121,7 @@ class SessionStore:
             session_id=str(metadata.get("session_id") or session_id),
             title=str(metadata.get("title", "")),
             created_at=str(metadata.get("created_at") or _utcnow_iso()),
-            updated_at=str(metadata.get("updated_at") or _utcnow_iso()),
+            updated_at=updated_at,
             messages=messages,
             tasks=tasks,
             metadata=dict(metadata.get("metadata") or {}),
