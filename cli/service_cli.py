@@ -171,7 +171,17 @@ def _start_detached(
         stderr=subprocess.DEVNULL,
         start_new_session=os.name != "nt",
         creationflags=(
-            subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+            # 2026-10-18: CREATE_NO_WINDOW 替代 DETACHED_PROCESS（不可叠加，
+            # MSDN 明言 DETACHED_PROCESS 在场时 CREATE_NO_WINDOW 被忽略）。
+            # DETACHED_PROCESS 让服务进程完全没有 console ⇒ 它 spawn 的任何
+            # console 子进程（venv python.exe 启动器拉真实解释器、automation
+            # 调度 exec_cli、redirector 测试拉服务）拿不到可继承的 console，
+            # Windows 只能分配**新 console** ⇒ Win11 默认终端（WT）弹窗；
+            # 本机 harness tests 腿实测一轮 59 次真实弹窗。
+            # CREATE_NO_WINDOW 给服务一个**隐藏 console**，所有后代继承它 ⇒
+            # 永不弹窗；且服务仍处于独立 console（不收启动方 Ctrl+C、
+            # 启动方退出不影响服务），detach 语义保持。
+            subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
         )
         if os.name == "nt"
         else 0,
