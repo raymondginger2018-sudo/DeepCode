@@ -61,6 +61,8 @@ def safe_git_options(cwd: str | os.PathLike[str]) -> list[str]:
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -99,6 +101,8 @@ def _require_own_work_tree(cwd: str | os.PathLike[str]) -> None:
             cwd=cwd,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=30,
         )
     except subprocess.TimeoutExpired as exc:

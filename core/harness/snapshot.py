@@ -86,6 +86,8 @@ class Snapshotter:
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=60,
             check=check,
         )
@@ -99,6 +101,8 @@ class Snapshotter:
                 ["git", "init", "--bare", str(self._shadow)],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
                 check=True,
             )
