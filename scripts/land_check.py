@@ -13,6 +13,7 @@ Exit code is 0 only when every enabled gate passes.  Gates:
   4. ruff lint            core/ cli/ app_server/ (skipped with WARN if missing)
   5. pytest smoke / full  (offline subset by default; --full for everything)
   6. ledger landings      scripts/check_ledger_landings.py
+  7. repair sediment      scripts/check_repair_sediment.py (deepcode-repair 三件套)
 
 Gate 3 runs skill_audit WITHOUT --strict: pre-existing mirror asymmetry and unpinned
 MCP packages are reported, not enforced (see that script's STAGING note).  What does
@@ -23,6 +24,10 @@ Gate 6 verifies the sync ledger's "已应用" rows against the code.  The ledger
 OUTSIDE this repo, so it cannot be hard-coded here: give its path in
 DEEPCODE_SYNC_LEDGER.  Without it the gate prints [SKIP] and passes -- it must not go
 red on a fresh clone or in CI, where the ledger simply does not exist.
+
+Gate 7 enforces deepcode-repair's sediment discipline (reference.md case row +
+version +0.1 with a history-note entry + no split mirrors) when that skill changed;
+deepcode-repair untouched → [skip], same fresh-clone rule as Gate 6.
 
 [SKIP] is never hidden: a gate that verified nothing is reported as [SKIP] in the
 summary and in the closing line, not as [PASS].  Passing while printing PASS is the
@@ -44,6 +49,7 @@ DEFAULT_SMOKE_TESTS = [
     "tests/test_config_layering.py",
     "tests/test_platform_compat.py",
     "tests/test_private_storage.py",
+    "tests/test_harness_tools.py",
 ]
 ALWAYS_LINTED = [
     "scripts/scan_secrets.py",
@@ -53,6 +59,13 @@ ALWAYS_LINTED = [
     "scripts/skill_audit.py",
     "scripts/eval_golden.py",
     "scripts/check_ledger_landings.py",
+    "scripts/safe_edit.py",
+    "scripts/import_failopen_check.py",
+    "scripts/copy_reconcile.py",
+    "scripts/build_freshness.py",
+    "scripts/session_lint.py",
+    "scripts/check_repair_sediment.py",
+    "scripts/self_harness_loop.py",
 ]
 
 
@@ -136,17 +149,17 @@ def main() -> int:
     # dressed as a check is the defect this file's Gate 6 docstring names.
     skipped: set[str] = set()
 
-    ok, _ = _run([sys.executable, "scripts/scan_secrets.py"], "Gate 1/6  secret scan")
+    ok, _ = _run([sys.executable, "scripts/scan_secrets.py"], "Gate 1/7  secret scan")
     results.append(("secret-scan", ok))
 
     ok, _ = _run(
-        [sys.executable, "scripts/check_file_sizes.py"], "Gate 2/6  file-size guard"
+        [sys.executable, "scripts/check_file_sizes.py"], "Gate 2/7  file-size guard"
     )
     results.append(("file-size", ok))
 
     ok, _ = _run(
         [sys.executable, "scripts/skill_audit.py"],
-        "Gate 3/6  skill audit (hygiene; mirrors/pins warn only)",
+        "Gate 3/7  skill audit (hygiene; mirrors/pins warn only)",
     )
     results.append(("skill-audit", ok))
 
@@ -176,27 +189,27 @@ def main() -> int:
         ]
         ruff_targets = _changed_python_files()
         if not ruff_targets:
-            print("\n==> Gate 4/6  ruff lint")
+            print("\n==> Gate 4/7  ruff lint")
             print("    [PASS] no changed Python files to lint")
             results.append(("ruff", True))
         else:
-            ok, _ = _run([*ruff_cmd, *ruff_targets], "Gate 4/6  ruff lint")
+            ok, _ = _run([*ruff_cmd, *ruff_targets], "Gate 4/7  ruff lint")
             results.append(("ruff", ok))
     else:
-        print("\n==> Gate 4/6  ruff lint")
+        print("\n==> Gate 4/7  ruff lint")
         print("    [SKIP] ruff not installed (pip install ruff to enable)")
         results.append(("ruff", True))
         skipped.add("ruff")
 
     if pytest_target:
         targets = [pytest_target]
-        label = f"Gate 5/6  pytest {pytest_target}"
+        label = f"Gate 5/7  pytest {pytest_target}"
     elif full:
         targets = ["tests"]
-        label = "Gate 5/6  pytest (full suite)"
+        label = "Gate 5/7  pytest (full suite)"
     else:
         targets = DEFAULT_SMOKE_TESTS
-        label = "Gate 5/6  pytest (smoke)"
+        label = "Gate 5/7  pytest (smoke)"
     ok, _ = _run([sys.executable, "-m", "pytest", "-q", *targets], label)
     results.append(("pytest", ok))
 
@@ -207,7 +220,7 @@ def main() -> int:
     ledger_cmd = [sys.executable, "scripts/check_ledger_landings.py"]
     if ledger:
         ledger_cmd += ["--ledger", ledger]
-    ok, out = _run(ledger_cmd, "Gate 6/6  ledger landings")
+    ok, out = _run(ledger_cmd, "Gate 6/7  ledger landings")
     if ok and "[skip]" in out:
         # ``_run`` already printed [PASS]; say out loud that nothing was
         # verified rather than let a no-op pose as a check.
@@ -217,6 +230,18 @@ def main() -> int:
         )
         skipped.add("ledger-landings")
     results.append(("ledger-landings", ok))
+
+    # Gate 7 -- deepcode-repair sedimentation three-piece (P1-3): case row,
+    # version +0.1 with history-note entry, no split mirrors.  Same [skip]
+    # discipline as Gate 6 -- an untouched skill verifies nothing.
+    ok, out = _run(
+        [sys.executable, "scripts/check_repair_sediment.py"],
+        "Gate 7/7  repair sediment (deepcode-repair 三件套)",
+    )
+    if ok and "[skip]" in out:
+        print("    [SKIP] deepcode-repair 未改动 -- nothing verified")
+        skipped.add("repair-sediment")
+    results.append(("repair-sediment", ok))
 
     print("\n==== LAND CHECK SUMMARY ====")
     passed = True

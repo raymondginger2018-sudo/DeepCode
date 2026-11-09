@@ -1,55 +1,13 @@
 ---
 
 name: deepcode-repair
-description: >
-  DeepCode 基础设施修复总纲 —— bash/SDK/MCP server/CLI 核心模块/引擎等
-  DEEPCODE 自身基础设施的修复方法论 + 强制沉淀更新机制。
-  Use when 修复 DeepCode 自身（bash 工具、SDK、MCP server、CLI、引擎）
-  报错/崩溃/卡死/死锁，
-  or when user says "修一下"/"又挂了"/"报错"/"卡死"/"崩溃"/"死锁"/"假死"/"修复",
-  or when a repair needs logging into this skill.
-  另含小脑/记忆链路（模式 19~27）：组件自动记忆**静默全丢**（钩子退出码 0 却什么都没写、
-  非阻塞钩子把异常吞掉 ⇒ 故障 100% 不可见）、生命周期钩子超时（**先分清"同步阻塞"还是
-  "工作太慢"**，后者必须做增量）、配置写死绝对路径在仓库重构后失效导致**整棵 plugin tree
-  崩、服务根本起不来**、同一组件多副本分裂（**先分清"刻意隔离"与"漂移残留"**再收敛）、
-  守护进程重启留下**子进程孤儿**（名字不含主进程名 ⇒ 杀不到；内存对不上先查 Windows
-  Memory Compression）、ollama 驻留/上下文两笔账（全局 `OLLAMA_KEEP_ALIVE` 静默架空调用方
-  声明；`num_ctx` 直换 KV cache 显存，**别顺手调大**）、新增数据源塞进共享表导致既有工具被
-  **污染**（套件全绿也测不出）、给结果加"预算/裁剪层"（默认值必须逐字节回退旧行为）、
-  门禁报红**先定性**（判据 = 检查器的输入集合）、**门禁"在磁盘上"却"不在仓库里"**
-  （钩子/落点从未被 git 跟踪 ⇒ 新克隆上等于没有门，本机也可能从未真正执行过）、
-  `text=True` 按 locale 解码（cp936）⇒ 含中文的 `git diff` 管道即崩、
-  **报错路径的编码崩溃**（`errors="replace"` 产出的 `\ufffd` 再被 GBK 控制台打印 ⇒
-  崩在"报告门失败"那行，**失败本身不可见**）。
-  Use when 用户说 "记忆没沉淀"/"小脑失忆"/"没有记忆"/"钩子没生效"/"钩子不报错但没效果"/
-  "会话开始很慢"/"钩子超时"/"DSH 起不来"/"plugin tree failed"/"启动失败"/
-  "内存占用高"/"找不到占内存的程序"/"内存没释放"/"不是说常驻吗"/"常驻显存"/
-  "改了配置没生效"/"重启了还是老行为"、**检索结果被污染**、**新增字段后旧行为变了**、
-  **门禁红不知是不是自己搞的**、**钩子报错/门禁从没跑过**、**skill apply 被门控拦下/回滚了**，or when 同一组件搜出多份副本、多个 DB 时，
-  或 **canonical 改完别的宿主还是旧行为**。另含**独立评审执行坑**（reasoning 模型把 max_tokens
-  全烧在思考上 ⇒ 报告为空；加大预算又撞 MCP 60s 超时，要直连 + flash）。
-  另含 **Windows ACL 加固把自己锁在门外**（模式 40：`icacls <目录> /inheritance:r` 会**传播到子项** ⇒
-  只由继承 ACE 组成的子文件被剥成 **0 个 ACE**、连属主都打不开，Node 在 Windows 把它报成
-  `EPERM: operation not permitted, open`，于是 `/MODEL` 选模型即整进程崩）：
-  当用户说 "EPERM"/"operation not permitted"/"选模型就崩"/"文件打不开"/"ACL 坏了" 时使用。
-  另含 **CLI 上下文/用量泄漏**（模式 36：压缩修好了一类累积消息、却修不到被 `continue` 保护的
-  **第二类** —— 技能目录 `meta.skillCatalog` 由纯并集驱动、只增不减，实测某会话每次请求有半数
-  上下文是重复目录）：当用户说 "token 消耗异常"/"用量突然翻倍"/"上下文压不下去"/
-  "会话越跑越贵"/"是不是被盗用了"/"为啥这么费 token" 时使用。
-  另含**构建产物过期**（模式 41：CRC/RECORD/哈希自检全绿 ≠ 内容现行 —— 判据是产物↔源树逐文件
-  sha256 对账；wheel/镜像/部署副本可以是很久以前的构建，线上走源码执行时**无症状**）：当用户说
-  "产物是不是有问题"/"wheel 过期"/"装出来是旧版"/"少了好多模块"/"构建产物没坏吧" 时使用。另含**前缀缓存
-  churn**（模式 42）：易变块（日期/模型/pwd/env、技能目录）坐在请求前缀头部，一次重写烧掉整段缓存
-  （实测 churned≈50K token/次、单请求成本当量 2.08× 于无缓存）——当用户说 "缓存不生效"/"prompt cache
-  一直 miss"/"切个模型就变贵"/"请求成本突然翻倍"/"前缀抖动" 时使用。
-  另含 **bsk 交还面板/「按住确认」门禁**（模式 43：事件撤销队列计数不平衡 + 粘性抑制 ⇒ UI 100% 隐藏零报错；
-  settle 只认 keyup ⇒ 误击必过；`[elapsed]` 证据标签 + usage 层可疑线）：当用户说 "交还面板不见了"/"弹窗不显示"/
-  "误击就交还"/"按住没反应"/"request-help"/"handoff 面板"/"控制权交还" 时使用。
-  另含 **run-lease holder 便条/锁文件状态**（模式 45：Windows `LockFileEx` 强制区域锁吞掉锁文件
-  读写 ⇒ holder 便条从没落盘、`run_holder()` 恒空、同进程排队回合报 "session is being run by another
-  process"，POSIX 建议锁下 Linux CI 全绿）：当用户说 "being run by another process"/"run_holder
-  为空"/"锁文件写不进去"/"Windows 红 Linux 绿"/"holder 便条" 时使用。
-version: 2.9.36
+description: >-
+  DeepCode 基础设施修复总纲 —— bash/SDK/MCP server/CLI 核心模块/引擎等 DEEPCODE 自身基础设施的修复方法论 + 强制沉淀更新机制。Use when
+  修复 DeepCode 自身（bash 工具、SDK、MCP server、CLI、引擎）报错/崩溃/卡死/死锁，或用户说 "修一下"/"又挂了"/"报错"/"卡死"/"崩溃"/"假死"/"修复"。
+  另含小脑/记忆链路故障：静默全丢、钩子超时、配置写死绝对路径、同一组件多副本分裂、子进程孤儿、ollama 驻留/上下文、共享表污染、预算裁剪层、门禁失真（在磁盘上却不在仓库里）、编码崩溃。触发词：记忆没沉淀、
+  小脑失忆、钩子没生效、会话开始很慢、DSH 起不来、plugin tree failed、内存占用高、常驻显存、改了配置没生效、检索结果被污染、门禁红不知是不是自己搞的、skill apply
+  被门控拦下/回滚、同一组件多份副本、canonical 改完别的宿主还是旧行为。resume 报 400、换模型报错、模型名不支持、切换模型后会话停了、长会话压缩失败（Compaction did not reduce）、压缩后无法继续发消息。
+version: 2.9.52
 version_history_note: |-
   2.9.0 = 门禁"存在≠在仓库里"（模式 28：跟踪态 + 棘轮）+ 模式 1 locale 变体（text=True 按 cp936 解码中文 diff 即崩）+ 落点断言必须机械可执行；2.9.1 = 台账门接进 land_check 第 6 道（无台账时 [PASS]+[SKIP]，不许空转装绿）+ 模式 1 变体 2（报错路径的编码崩溃，failure report 必须先活）；2.9.2 = 模式 28 补第四问（钩子框架自己也从没跑起来：migration-mode 的 .legacy + 离线 SKIP）+ 假绿第二型（门看 index 不看工作区；pin 的工具版本 ≠ 本地版本）；2.9.3 = 模式 29（Skill 门控 rollback 的诊断：先读 skill_gate_runs 证据表再下结论；「未跑的门」不许记成「通过」；force⇒trust 永不为 trusted）；2.9.4 = **更正 2.9.3 里的错误因果**（propose 跑的是 qwen3:14b 不是 qwen2.5:3b；兜底话术真因是格式契约脆弱：全角冒号 IndexError 抛穿、加粗/编号落兜底）+ 新增「别拿代码注释当运行时事实」四层判据阶梯（该模块 9 处陈旧注释全在注释里，无一处可执行）；2.9.5 = 模式 30（CRLF 行尾让 bash 脚本「跑到最后一行才死」，`bash -n` 检不出；且 CRLF 只可能活在 gitignore 覆盖的技能目录里——`.gitattributes` 的 `*.sh eol=lf` 够不到那里）+ 模式 1 变体 3（**观察者自己瞎了却报绿**：`text=True` 无 `encoding` ⇒ 读取线程 `_readerthread` 按 gbk 解码崩、异常不回主流程、`check=True` 只看 returncode ⇒ 已实测复现「UnicodeDecodeError 紧接着 verify_rc=0」）+ 常见坑三条（管道吞退出码 / 未引号展开撞同名残留文件 ENOEXEC rc=2 伪装成测试红 / 作业脚本依赖调用方 cwd）；2.9.6 = **模式 31**（构建/部署描述文件是「布局的过期快照」：仓库展平后源码树变了它没变，且活在 gitignore 里 ⇒ 门禁输入集合里没有它，可以坏很久而无任何红灯；上下文白名单落点选 `<dir>/Dockerfile.dockerignore` 以完全不碰上游；**只有 `--no-cache` 才算绿**——缓存命中会把上一版上下文里的宿主 `.pyc` 留在层里、重建照样报绿；`transferring context` 只报**增量**、不能当体积证据，反证要用"COPY 全重跑 + `pip install -e .` 成功"）+ 常见坑一条（Docker 的「**父目录命中即不再深入**」：`!tools` 会把 16GB 全带回来，必须三段式回填）；2.9.7 = **模式 32**（编排层的三种「静默绿」：① detached 的 **stdio** 服务 + 重启策略 `unless-stopped` = **静默重启循环**——退出码是 **0**、日志全空、`status=running` 骗人，判据只能是 `RestartCount`/`lastExit`，修法是打开 `stdin_open`（附反向对照：无则 25s 内重启 8 次，有则 0 次且 healthy）；② 容器化 headless agent 有**两道必须显式开的门**：工作区信任 + 工具权限（`ask` 模式在无人环境等于拒绝）⇒ 调用式必须是 `exec --trust --access full-access`；③ 状态目录 `~/.deepcode` **不挂卷** ⇒ 每个容器都是新机器、CLI 明示的「记住该路径」静默失效，挂 named volume 后"删卷三连"实测通过）+ 容器/宿主依赖版本漂移（`requirements.txt` 无上界 pin ⇒ 容器 `httpx2` 2.13.0 比宿主 2.12.0 新，排查活体故障时必须写进环境）；2.9.8 = **模式 33**（把间歇故障判成「偶发」就收工 —— 真正的判据是**共变量**：本例 400 与「本轮是否吐 thinking 轨迹」100% 同向，而该信号本就在同一份日志里；「同码」要按同路径逐文件 sha256 **证**、不能靠「刚构建过」的直觉证无，**n=1 的跨环境对比不是对照**；契约要**直连 API 正负对照**测（缺字段 400 / 空串 200 / 非空 200 / 缺字段+disabled 200）而不是读代码猜；修复分两层验 —— 单测证「决定」、拔 wire 抓 `Client.send` 证「送达」，且抓到的样本必须命中旧的必挂形态；新测试的判别力靠「把条件翻回旧语义必须变红」）+ 常见坑一条（`httpx2` 是**别名包**：装上后进程级 `import httpx` 解析到它 ⇒ 容器 httpx 2.13.0 vs 宿主 0.28.1 —— 与故障无关但必须写进环境）+ 2.9.10 = 补全 **desktop-ci replay**（quality 11 步 + bundle 4 步，此前是明示 NOT RUN 的缺口）：CI 的绿有两条本机不继承的前提 —— **job 级 `if:` 范围门**（不匹配即整个 job 跳过、workflow 仍报 success = 空转绿 ⇒ replay 默认按 workflow_dispatch 强制放行并打印跳过路径）+ **matrix 平台门**（4 条腿只剩 Windows/nsis，其余显式 SKIPPED）；`tauri build` 的 `os error 5 / never executed` 是**杀软锁新落盘 build-script exe** 的瞬时故障（判据 = 同命令立刻重跑是否稳定复现，实测后两次全绿且产出 27.9MB setup.exe）⇒ 给一次重试、两次 rc 都打印；**CI 里无害的副作用到工作树就是污染** —— `tauri build` 把 tracked 的 `desktop/src-tauri/Cargo.toml` 以 LF 重写（内容逐字节相同）⇒ `core.autocrlf=true` 下 status=M 而 git diff 空，故作业前后快照 `git status --porcelain` 做 diff、**只报告不自动还原**；2.9.11 = 新增 **preflight 一键**（= all + 范围门 + bundle，末尾一行 `PASS` / `KNOWN-RED` / `FAIL`，FAIL 与未放行的 KNOWN-RED 退非 0）+ **已知红基线** `known-reds.txt`（每行 glob 匹配 `<日志名去.log>:<rc键>`；只把 FAIL 降级成 KNOWN-RED、**默认仍退 1**，须 `PREFLIGHT_ALLOW_KNOWN_RED=1` 才退 0 ⇒ 基线是为看清"有没有**新**红"，不是把红洗绿）+ 秒级沙盒自测（6 场景 7 断言全 OK）+ 真机整轮 9 作业 1535s 落证（`rc0=23`，5 条红经同 harness 历史日志定性为**既有红**）；两条实测教训 —— ① **喂错分隔符只给「更绿的答案」**：`scripts/desktop_ci_scope.py` 的契约是 **NUL 分隔**，喂换行分隔的路径名它**静默**返回 `desktop_changed=false`（我据此误判"CI 会整个跳过 desktop 作业"，同一份 diff 换 `-z` 立刻翻 true）⇒ 复现 CI 必须**同协议**、输出异常要**显式告警**不许静默兜底；② **`$(...)`/管道 = 子 shell**，`PREFLIGHT_STATUS` 传不出来（自测 C 假 NG 的真因）⇒ 取退出码只能 `> log; echo $?`；另：跑前日志先 `.stale` 改名（否则"本次没跑出来"被上次的绿顶替）、**脚本运行中别改它**；2.9.12 = **模式 34**（重放 harness 对上游的忠实度会**静默过期**：上游 2026-09-09 把 `scripts/desktop_ci_scope.py` 改名 `scripts/ci_scope.py`、输出从 1 行变 2 行（多 `runtime_changed`），而 harness 硬编码旧名 + 拿**整段输出**做等值匹配 ⇒ 每次都静默落到「输出不合预期 ⇒ 保守 true」，白跑 desktop+bundle 约 40 分钟而**一个红字都没有**；修法 = 按存在性自动选名 + 逐行取 key=value + 失败时把**可读原因**（脚本崩 / 输出怪 / 未给基线 三分）打进日志）+ **模式 35**（Windows 计划任务的「假绿 + 假故障」两副面孔：`/TR` 路径含空格未加内层引号 ⇒ 任务 XML 变成 `<Command>C:\Users\Raymond</Command>` + `<Arguments>Ginger\...` 被空格切成两段、`LastTaskResult=2147942593`（0x80070001）而**日志文件根本没生成**——「成功创建」「成功：尝试运行」都是假绿，判据必须交叉验证「结果码 **和** 产物在不在」；`.cmd` 必须 CRLF 且要 `.gitattributes` 的 `*.cmd text eol=crlf` 钉住，否则 git 把它转 LF 入库、新克隆上失效；取证 = `git ls-files --eol`）+ 新增 `doctor` 体检（**恒退 0：体检不是门**，接进判定链只会制造新的假绿；查工具链 / TREE 干净度与 TREE↔REPO 同步 / editable 指向哪棵树 / CI↔本机作业覆盖度 / 范围门实跑 / banner 内嵌步骤名↔CI 步骤名的词面漂移）+ `TREE=`/`LOGS=` 可覆盖（默认值逐字节回退；**日志独占正是 `.stale`/`.rc` 判定的前提**，并发共用 ⇒ 判定失真）+ `upstream-health.sh` 周检（作业清单基线 `upstream-jobs.txt` + 每周一 09:30 计划任务，实测 `LastTaskResult=0`）+ 两条**实测更正**（①「子进程跑错树（混血树）」假设**被否证**：`SERVICE_WORKING_DIRECTORY = Path(__file__).resolve().parents[1]` ⇒ cwd 由**导入它的那棵树**派生，`PYTHONPATH` 对这类用例是 no-op（A/B 5.37s vs 8.11s），只有 `service_environment()` 整体替换 env 的注册路径才依赖 editable 指对 ⇒ **不发任何 PYTHONPATH 改动**；② `--log-file` **不是**上游 bug：`service_command()` 传的是**裸** `--log-file`、argparse 是 `store_true`，那个路径是我自己多传的）+ 常见坑三条（**跨 revision 比失败集没有信息量**：89 vs 108 的真因是两次跑的不是同一个 commit ⇒ 有效 A/B 必须先建同 revision 对照树；`git worktree add` 只写 `.git/worktrees/` 元数据、被检仓库 `git status --porcelain` 计数不变（313→313 实测）⇒ 零污染约束下也能开对照树，但**落在另一个仓库内部**的 worktree 目录必须进那个仓库的 `.gitignore`；**「更保守的兜底」也是一种静默失效**：fail-open 到 true / 跳过 / 重试，方向上"更安全"所以没人会去查，但它让正确性**永久降级**而只留一行 INFO）；2.9.13 = 同轮追加两条常见坑（**PR 价值要按内容取证**：逐路径 sha256 + `base..tip` 提交数 + 实质新增行在上游的缺失数 —— 别用标题/作者/日期/ahead-behind 判断；**未声明的测试插件 = 环境相关假绿**：`tests/test_tui.py` 的 `@pytest.mark.asyncio` 测试在只装声明依赖的环境里函数体**一行都没跑**，套件照样绿）+ 一条**自查更正**（**skill frontmatter 是 YAML 裸标量**：我把 CLI 回显原文抄进笔记时带了半角冒号加空格 ⇒ 整块 frontmatter 解析失败，肉眼完全看不出；判据 = 每次改完必须真的跑一次 `yaml.safe_load`，而不是"看起来没问题"）；2.9.14 = **更正 2.9.13 的「未声明的测试插件 = 假绿」结论**（两分句皆被实测否证 —— 包元数据在 setup.py，extras_require 的 test 项自 2026-08-02 起就声明 pytest-asyncio，requirements.lock 钉 1.4.0、CI 装的正是它；且 lock 钉的 pytest 9.1.1 上缺插件实测是 **2 failed / rc=1** 而不是绿。真教训 = 「查声明文件别只查 requirements.txt」；同模式 18 的同一陷阱本台账第 32 行踩过一次、且只在 reference.md 更正过 ⇒ 本 skill 里必然复活）+ **PR 价值按内容取证第二课**（把「未声明插件」当理由的那 83 行改法里，实测真正有价值的是**另外两个 hunk** —— resume 用例改比 short_path 折叠 ~、ctrl_c 用例 stub 掉 patch_stdout 避开 Windows 的 NoConsoleScreenBufferError；上游 CI 的 Windows 腿是**手挑文件清单**、不含 tests/test_tui.py ⇒ 这两个红在 CI 里完全不可见）⇒ 同一 base 干净对照树 + 完整文件 A/B 逐个 hunk 定性，只提交有实测依据的 hunk 并删掉错误注释（实测 上游 2 failed/57 passed → 分支 59 passed/rc=0）+ 一条实测教训（**历史结论会随后续环境变化过期** —— reference.md 2026-09-14 记的「本机没装 pytest-asyncio」当时为真、后来本机装上了 1.4.0，沿用旧结论会得出相反判断；A/B 必须当轮实测并把版本写进证据）；2.9.15 = 同轮追加四条常见坑（**证据槽位是单槽** —— harness 的 `.stale` 用 mv 覆盖，连跑两轮就把上一轮的 job-test 日志顶掉，要长期留证的日志别放默认 LOGS 槽，否则「有历史日志可比」这个前提**静默消失且现场无任何报错**；**FAILED/ERROR 判据要精确到形态** —— 被捕获的日志行也以 ERROR 开头，`^ERROR ` 会把日志行算成测试错误，须用 `^(FAILED|ERROR) tests/.*::`，同族宽判据 `grep test_tui` 会命中 `test_tui_thread_client.py`；**同 revision 的多腿互为对照**是最省力的有效 A/B；**「无新红」只保证没有新增的 job 级红**，job 内部失败集仍会抖动，须另行差集定性）; 2.9.16 = 本轮（上游 #151 拖拽分隔条）五条实测教训 —— ① **Node 25 起 `--experimental-webstorage` 默认开**，自带 `localStorage` 抢在 jsdom 之前装进 globalThis ⇒ 本机前端套件整片红（实测报错 `localStorage.clear is not a function`）而 CI（Node 22）全绿，本机跑 `desktop/` 测试要 `NODE_OPTIONS="--no-experimental-webstorage"`；② **仅大小写不同的文件名**在大小写不敏感 FS 上让 tsc 报 TS1261/TS1149/TS2305（形态是**模块解析失败**、不是「文件重复」），Linux CI 撞不到 ⇒ 命名必须唯一到大小写；③ `deepcode-agent-sdk` 对**单次畸形输入**（lone surrogate U+DC92 写 SQLite 事件表）抛穿主循环 ⇒ **整个 MCP server 消失、工具面 100% 不可用**（模式 1 写入方向变体；本轮未修源码、只绕过）；④ **测试全绿 ≠ 契约没破**：283 个前端测试 + 三门前端门全绿，独立两轴评审仍报出「组件里的**第二条 appearance 写入路径**（拖拽预览每 pointermove 全量重刷主题）」与「拖拽的尺 ≠ 显示的尺」，且评审 4 条里**2 条经回代码核验不成立/越界** ⇒ 评审是必做步骤、但结论必须先核验判据（模式 27）；⑤ **哨兵值陷阱**：持久化值 `100` 是「跟随容器」（`min(820px, 100%)`）不是「更宽」，在 >820px 窗口上 100 比 99 **更窄** ⇒ 像素→值必须用实测渲染尺寸做**增量映射** + 把哨兵排除出可拖域（[40, 99]），且无位移的释放**不许提交投影值**（居中布局另需确认百分比基准 —— 句柄锚 `.workspace`、列居中于 `.conversationScroller` 的内容盒，经典滚动条 8px 造成最多 4px 常量偏移）; 2.9.17 = 本轮（#151 推送 / 开 PR 到上游）三条实测 —— ① `git push` 直连**卡满 300s** 超时 ≠ 凭据问题（`github.com`=000、`api.github.com`=200、`codeload.github.com`=301 的**域名级分流**；本地 `127.0.0.1:7890` 代理用 `-c http.proxy` **按命令注入**即成功，不动全局配置）② **fork PR 的 CI 判据选错就必得假结论** —— `actions/runs?head_sha=<sha>` 对 fork PR 恒返回 0（看着像「CI 根本没跑」），真相在 `commits/<sha>/check-runs`（同一时刻 11 个 run 在跑）③ 无 `gh` 时的 REST 开 PR 手法（token 从 `git credential fill` 取、日志只留 len/prefix；先读 `default_branch` 别硬编码；开前按 `head=<fork-owner>:<branch>` 查重）+ contents API 列出的文件名带 `\r`（CRLF 仓库）⇒ 拼 URL 会静默 404/空响应; 2.9.18 = **更正 2.9.17 与 2.9.16 的一次静默数据丢失**：本字段原是**单行裸标量**，而文本里的「空格 + #」（`上游 #151`）在 YAML 里**起注释** ⇒ 解析器在「上游」处静默截断，2.9.16 整段与 2.9.17 的全部**从未进入 metadata 值**，而 `safe_load` 照常成功、文件肉眼完好。已改为 **|- 字面块标量**（块内 # 是字面量，免疫此类截断）；判据升级为**内容断言**（`endswith` 本轮刚写的那段 + 关键 token 存在性；实测 value len 8164 / endswith True）—— 「safe_load 没抛」**不足以**证明值完整；2.9.19 = 本轮（上游 #155 字体可用性探测，desktop 前端）四条实测 —— ① **`document.fonts.check()` 回答的是「能不能渲染」而不是「装没装」**：缺失族照样走 fallback，真引擎（Edge/WebView2 153.0.4234）实测从 Windows 注册表扫出的 39 个族**全为 true**（含哨兵 `__Absent Font 12345__`，一致率 **0/39**）⇒ 用它做「已装字体」判据等于常真；可用替代是 `new FontFace(n, \`local("…")\`).load()`（装了就 resolve、没装就 `NetworkError`，实测 17 候选恰好报出本机真实存在的 6 个；对照：canvas 宽度法 36/39 且假阳性 Roboto/Helvetica、`queryLocalFonts()` 需用户手势+权限因此无法支撑挂载时填充）；② **测试替身把「假设」写死 = 缺陷的隐身衣**：旧测试用假 `document.fonts.check` 编码了「它会报告缺失」这个**假设**，于是「下拉列出全机所有族（装没装都列）」这一缺陷**长期全绿**（本轮最强教训，判据 = 替身必须复刻**实测**行为、且要有断言把**不许回退的旧路径**钉死）；③ **Windows 字体注册表是「字体文件」注册表**（键是厂商标签）⇒ 不能当「族名」oracle：`Cascadia Code Regular` 是 `CascadiaCode.ttf` 的 *full name*（族名 id1 是 `Cascadia Code`）、`SegUIVar.ttf` 的 id1 是 `Segoe UI Variable` 却**不可解析**（系统只暴露光学尺寸 `… Text`/`… Display`）⇒ 初版对账 15/17 的 2 行「不一致」**是 oracle 的命名问题、不是探测器错**（拿它当判据会把正确实现判死，须先用 TTF `name` 表对齐「标签/全名/族名」三套命名）；④ **走代理 `git push` 中途断流 ≠ 体积大**：实测待传仅 1196 对象 / 1.47MB 仍报 `unexpected disconnect while reading sideband packet`，加 `-c http.version=HTTP/1.1 -c http.postBuffer=524288000` 后一次成功（`lowSpeedLimit` 治「低速」不治「协议层断流」；先量对象数排除体积再换协议版本）；另补常见坑三条（README 明示的「提 PR 前完整验证序列」跑不全时必须逐项明示 NOT RUN，不许用「四门全绿」笼统概括；`audit:licenses` 这类门会**被缺失环境挡住**并给出脚本原话（属被阻塞、非失败），要按原话记录；两轴评审的结论是**假设** —— 本轮 Spec 轴的「scope creep」「无 FontFace 时下拉消失」两条经回代码核验**不成立/属既有行为**，采纳前必须核验判据（模式 27 同款））
   2.9.20 = 本轮（上游 #155 条目 4，desktop 独立等宽字体设置）四条实测 —— ① **用户可见文案是一种断言**：我把描述写成「terminal output 会跟随该设置」，而 xterm 的字体是 `TerminalPanel.tsx` 里的**构造字面量**（自绘 canvas，CSS 变量到不了）⇒ Standards 与 Spec **两轴各自独立**命中同一硬伤（HARD；判据 = 文案里每句「会/支持/覆盖」都要能指出产出它的那行代码，指不出就改文案或**显式声明边界**，不许留沉默缺口）；② **「可选」条目可以显式不做，但必须披露**：改 xterm 族名会改变字形步进 ⇒ 触发 refit ⇒ 向 PTY 重发 cols/rows（该文件正刻意冻结 `fontSize: 11`）⇒ 按最小改动原则不接线，改为在文案、实现注释、交付说明**三处**声明（评审据此把「未覆盖终端」判为已披露的可接受范围）；③ **评审新报也必须实测**：复审报「新注释与 tokens.css 矛盾（界面列表也进了 mono 栈）」，`grep` 实测 `--font-ui-preferred` 只出现在 `:root font-family` **一条**声明、两变量从不共存 ⇒ **证伪**（同类误报 2.9.16 已有先例）；④ **reasoning 模型的 `max_tokens` 是推理预算不是报告预算**：`router_query`/直连 Pro 给 1600 时 `reasoning_tokens=1600` ⇒ 输出只剩思考过程、**报告为空**（看着像「模型不会写报告」），给 8000 又撞 **MCP 60s 超时**（`Timed out after 60000ms`）；可用配置 = `router_provider_chat` 直连 + `deepseek-v4-flash` + `max_tokens 2500`（实测 ~9s 出完整报告，两轴分两次调用才谈得上独立）。另补常见坑五条（用户可见文案是断言；评审结论必须核验；reasoning 预算账；**测试接缝与写法敏感点** —— 别在别的文件重新发明已有契约测试落点、vitest 下 `import.meta.url` 是 `http://` 故 `readFileSync(new URL(...))` 抛 `The URL must be of scheme file`（本仓库用 `resolve()` 相对 Vite root）、契约解析器要求 `--x: ;` 的**空格**不可省（正则要 `:` 与 `;` 之间 ≥1 字符，省略即等于「没声明」）、空自定义属性**要声明不要省略**（无 fallback 的 `var()` 让整条 `font-family` 在 computed-value 时失效）；**同一环境故障别重复发现** —— Node 25 残缺 `localStorage` 这条 2.9.16 已记，本轮却又花一轮 A/B 重新推出来）；⑤ **两套单测都看不见的接缝只有真引擎能测** —— 写侧（JS 设置 `--font-mono-preferred`）与读侧（CSS 里**没有逗号**的 `var(--font-mono-preferred) "SFMono-Regular", …`）之间的合法性完全取决于写侧是否补**尾逗号**：`JetBrains Mono,` 是两个族名、`JetBrains Mono` 会被解析成**一个**假族名。单测断言的是「值」（`toBe("Cascadia Code,")`）、契约测试断言的是「CSS 文本里有 `var(...)`」，**两者都绿也不覆盖「拼起来是否合法」**。真引擎三态实测（Edge 153.0.4234.32 = Tauri 在 Windows 用的 WebView2 同源引擎；把**构建产物** CSS 内联进探针页读 `getComputedStyle().fontFamily`）：无偏好 = 内置栈不变；`Cascadia Code,` = 偏好在前且栈完整；**反例（去掉尾逗号）= 整条 `font-family` 被丢弃、等宽文本回落到界面字体**（无报错、只是字体错））。
@@ -69,8 +27,25 @@ version_history_note: |-
   2.9.34 = 本轮（用户报「昨晚 deepcode --resume 7d607490 陷入死循环，请修复」）—— **模式 44（模型退化 noop 循环：文本说停、tool_calls 照发）**：mimo-v2.6-pro 会话在 P1a 收尾任务里陷入「assistant 文本=『停止空转，现在用 Read 工具』+ 实际 tool_calls=两条 `bash echo *`（description=noop、sideEffects=[]）」的退化循环，12 分钟 242 条（echo x×88 / echo y×87）；两次自动压缩 + 三次用户质问（「又循环了是吧」「发生什么故障了」「继续，但是不要再循环了」）均不自愈，`reasoning_content` 里模型自述 "I've been stuck in an infinite loop" 而发出的 tool_calls 照旧 ⇒ **计划文本与工具调用脱钩是生成层退化，不是理解层**；历史 echo 模式 + 摘要「下一步用 Read」句式自我喂养 ⇒ resume 重放必然续命；harness 无 noop-loop 断路器（「说 A 发 B」零门拦）。修 = `scripts/repair_noop_loop_sessions.py`（确定性手术：全 tool_calls 均为 echo+noop 的 assistant 轮**连同其 echo 结果**打 `compacted=true`，请求构造 `filter(!m.compacted)` 即不再重放；幂等 + 备份 + 临时文件回读校验后原子替换 + **holder 检查拒绝编辑活会话**）：385 条中 294 条退化 → live=8（4 系统 + P1a 真摘要 + 3 用户消息），悬空 tool_call=0；行为验证 = **cd 到会话自己的 workspace** 后 `deepcode -x --resume <id> -p "Reply with exactly OK"`，46s 干净回「OK」、新增 2 条零 tool_calls（从别的 cwd 跑会报 `No saved session found` —— resume 按 cwd 映射的 project 目录查，**不是会话丢了**）。判据三条：① 「停止循环」的文字不是停止循环的证据，判循环只能看 **tool_calls 序列**；② **用户「继续」是毒循环的续命燃料**（每条都把退化模式重新喂进上下文）⇒ 先 Ctrl-C 再跑脚本，别在循环会话里继续对话；③ holder 探针会把观察者自己算进去（DSH runner 的 node.exe 携带整条 pwsh 命令文本、含我写下的 session id 字面量，两次误报 holder 且查询时进程已退）—— 把字面量藏进 .ps1 再探实测真 holder=0，进程探针一律排除自身调用链。已知缺口（未落地）：harness 侧 noop-loop 断路器（候选：请求构造前检测连续 noop 轮 → 注入系统告诫 / 中止会话），属上游向改动，落地前靠本脚本兜底。
   2.9.35 = 本轮（P 系列安全收口，2026-10-14）——① `scan_secrets.py --path` 扫仓库外路径即崩（`Path.relative_to(ROOT)` 对界外输入抛 ValueError 而非容错），修 = 相对化 try/except 容错 + `--path` 回归；同轮给规则做高置信分级 + `--fail-on` + canonical URL-凭据规则，验收 `test_the_repo_canonical_file_has_no_inline_credentials`（tests/test_scan_secrets.py:91）；② `safe_http.is_public_ip` 被 IPv6 隧道形绕过（只解包 `ipv4_mapped`：NAT64 `64:ff9b::/96` RFC 6052、local-use `64:ff9b:1::/48` RFC 8215、IPv4-compatible `::/96` RFC 4291 的内嵌 IPv4 不判内网 ⇒ CVE-2026-85740 类 SSRF 绕过类），修 = 三类隧道前缀取内嵌 IPv4 再判 + 32 行回归（36/36 绿）；③ 权限三模式扩六模式（default/plan/accept_edits/auto/full_auto/bypass），bypass 于 `_apply_approval_policy` 单点 ask→allow、deny 永不降级、敏感路径黑名单保留（ADR-0001 + CONTEXT.md 术语表）；④ P2b/P2c 核查收口：`tools/harmony-next/` 整目录在 `.git/info/exclude:45`（仓外个人层，无需动作）、`tools/*mcp*.py` 四文件扫描零命中。教训四条：SSRF IP 分类必须覆盖 IPv6 隧道形（映射形修了隧道形没修 = 修一类漏一族，每种前缀各立一条回归）；`relative_to()` 对界外输入抛异常不返回 None，`--path`/`--dir` 类入口先想「输入在仓库外」；动仓外资产前先 `git check-ignore`/`.git/info/exclude` 定界（刻意排除 ≠ 卫生问题）；并行工作流的红先定性再收口（49 hooks/external 失败集合与 HEAD worktree 逐条一致、app_server 4 红在 HEAD 全数存在且更多、loop_cli 挂死 HEAD 复现、symlink 5 红 WinError 1314 环境），不捆绑提交。本 skill 为 canonical 单副本（.dsh/~/.dsh/.claude 三镜像均未部署 deepcode-repair），无镜像同步、无宿主需重启。
   2.9.36 = 本轮（run-lease holder 便条跨平台修复，2026-10-16）—— **模式 45**：Windows `LockFileEx` 是**强制区域锁**，run 租约持有期间锁文件经任何句柄（含同进程）读写均以锁冲突失败 ⇒ 原写在锁文件内部的 holder 便条**从没落盘**（写被拒、`except OSError: pass` 静默吞掉），`run_holder()` 恒空 ⇒ 同进程排队回合报 "session is being run by another process"；POSIX `flock` 是**建议锁** ⇒ Linux CI 全绿、4 个 turn-queue/steering 测试只在 Windows 红（平台差分盲区）。修（`3b31a5b9`，`core/sessions/store.py` +38/−12）= 便条移**无锁 sidecar** `.running/<id>.holder`（`_run_holder_note()`），`run_holder()` 先读 sidecar 再回退锁文件正文（兼容修复前写在锁内的旧 holder），回归 `tests/test_session_run_lease.py` +16；沉淀 = 模式 45 + 常见坑「锁文件状态便条」条 + reference.md 台账行；canonical 单副本、无镜像同步、无宿主需重启。
+  2.9.37 = 本轮（CI harness 跑测全程 Windows Terminal 弹窗，2026-10-18）—— **模式 46**：`cli/service_cli.py` `_start_detached` 与 `tests/app_server/test_service.py` 的 detached spawn 用 `DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP` ⇒ 服务进程**完全没有 console**，其任何 console 子进程（venv `python.exe` 启动器拉真实解释器、automation spawn exec_cli、redirector 测试拉服务）拿不到可继承 console ⇒ Windows 分配**新可见 console** ⇒ Win11 默认终端（WT）每 spawn 一弹，harness tests 腿一轮实测 **59 次**；机制用受控 A/B 钉死（detach 父=1 弹 / CREATE_NO_WINDOW 父=0 弹）。修 = 两处 flag 改 `CREATE_NO_WINDOW|CREATE_NEW_PROCESS_GROUP`（**替换不可叠加**，MSDN：DETACHED_PROCESS 在场时 CREATE_NO_WINDOW 被忽略）；隐藏 console 被全部后代继承 ⇒ 永不弹窗，`CREATE_NEW_PROCESS_GROUP` 保留 ⇒ 服务仍独立 console（不收启动方 Ctrl+C、启动方退出不影响服务），detach 语义不变。提交 `46509aa2`。验证：同 5 测试弹窗 delta 3→0、全量 `test_service.py` 30 passed delta=0、harness tests 腿 22 分钟三 Python 全程 delta **0**；同轮 116 红经父提交同树 A/B（12/13 同红）定性为 74 提交合并既有红、与本修复无关。待办：desktop/audit 期 2 次 cmd.exe 闪现（ppid=11044）未定位；`.deepcode/hooks/cerebellum_{dispatch,failure_signal}.py` 同型 DETACHED_PROCESS（用途=脱离宿主管道，改动需另行定性）。
+  2.9.38 = 本轮（DSH 启动器 `start-harness-safe.cmd` 双击开错 UI，2026-10-21）—— 3081「有 HTTP 响应」被当 DSH 存活证明，而 DeepCode `app_server.service --database … --port 3081`（PID 20936，显式 --port）同端口共存 ⇒ 打开的是 DeepCode web 客户端；同日挖出身份探针 fail-open 缺陷（身份正则 `apps[/\\]cli[/\\]…` 的 `[/\\]` 字符类穿不过 cmd→PowerShell 引号层，`-match` 抛错后 foreach 落到 `exit 0` ⇒ 正则坏 = 任何监听者都判 DSH 活）与 Desktop/仓库双副本一字漂移（`holder name : ` vs `holder name: `）。修 = 三态**身份**探针（0=DSH cmdline `-like '*apps*cli*lib*bin.js*'`/`'*apps*cli*src*bin.ts*'` / 3=核实空闲 / 2=外来占用或查不清），`-like` 通配去正则 + `try/catch { exit 2 }` fail-closed（错误一律 2 绝不 0），批处理非 0 非 3 一律 :occupied（打印 holder pid/name/cmd + 拒开浏览器 + exit 1）；退出码弃 1 改 3（1 与 PowerShell 通用失败码撞车，失败不会被误当"空闲"去开双实例）；双副本写一复制一、md5 `e0eaa7dc…` 对账一致，snap-* 日期归档刻意不动。验证 = cmd.exe 实测 7 项全绿（探针行由 grep -aF 从成品文件逐字节取、不经 bash 转义层：T_LIVE=2+holder 打印 / T_FREE=3 / T_DSH_FWD=0 / T_DSH_BWD=0 / T_FOREIGN=2 / T_BROKEN=2 = fail-closed 实证 / 测后清场 0 监听）。教训：端口探活探**身份**非**连通**；判定器失败方向必须「拒绝」且真喂坏输入验证方向；验证走生产同款交付路径（bash/JSON 转义层测试可与生产结论相反）；多副本收尾 hash 对账、CRLF 判据用 `file`/`od`（`grep -c $'\r'` 假阴性）；「已迁走/不再共用端口」类时效断言被活体证伪要改回「随时可能回来」。沉淀 = dsh-harness-repair 1.20.0（历史修复记录）+ reference.md 台账行；canonical 单副本（三镜像均未部署 deepcode-repair，无镜像同步）、无宿主需重启。
+  2.9.39 = 本轮（同日续：迁端口共存 + service start 30s 收尸 bug）—— 1.20.0 加固的 DSH 启动器 `:occupied` 首次实战即拒绝对的占用（app_server PID 20936），用户裁定迁端口：`service_state.py DEFAULT_PORT 3081→3090`（3081 永久划归 DSH）。迁后 `service start` 反复"did not become ready"——**根因不是挂死是慢**：`harden_private_tree(force=True)` 冷启动全量重跑 sessions 树（181 文件 × ≤3 次 icacls/文件 = 25-90s）撞硬编码 30s 等待 ⇒ `_stop_startup_child` **杀掉健康启动中的子进程**（销毁证据+误报失败）；faulthandler.dump_traceback_later 打栈证"栈在推进"（12s 处深栈于 private_storage/subprocess 通讯）。修 = `_START_READY_TIMEOUT=240.0` 五处 30 硬编码统一（start_service/restart_service/_start_detached/CLI handler；240 ≥ 观测最坏 90s×2 余量）。feishu_approver（用户未入库 WIP）依赖注入重构（RemoteController request/send）漏写 `_rpc_request`/`_send_message` 两收尾方法（`__init__` 即 AttributeError），按 `RequestFn/SendFn` 类型签名机械补齐——签名完全由 remote.py 类型锚定，不改重构方向（AskUserQuestion 用户批准）；重启验证 identity→200 + rpc→200。**教训**：① "did not become ready" 先分挂死 vs 慢（前台跑 EXIT=124 零输出=真挂 / faulthandler 栈在推进=慢）；② **超时常量是容量假设不是配置**——随数据线性增长的成本配固定 30s 超时，树一长大就注定误杀；③ 超时收尸销毁证据，诊断期先摘收尸；④ detached 启动空格路径必须内嵌引号（否则 argparse 秒退+DEVNULL 死因不可见）；⑤ 注入重构漏写收尾方法 = 活到 `__init__` 才崩，判据 = 方法名只有调用点无定义点；⑥ 动用户未入库 WIP 前必须 AskUserQuestion；⑦ 迁端口整链收口（服务默认值+下游订阅方+启动器端到端），只改常量=半迁移。验证 = py_compile 全过 + land_check 五门全绿 + 3090 ready（pid 11712）+ 3081 DSH UI 开窗 + feishu 34184 连 3090。沉淀 = 本台账行 + dsh-harness-repair 1.20.1；canonical 单副本、无宿主需重启。
+  2.9.40 = 本轮（用户报「deepcode --resume e293fffe 的数学学习会话停了，报错请修复」，2026-10-22）—— **模式 47（会话落盘态中毒：一条缺 name 的 tool_call 把该会话每次请求都拒死）**：`e293fffe` 的 jsonl 里有一条 assistant `tool_calls[i].function.name=null`，已持久化 ⇒ 请求构造逐字回放 ⇒ provider 反序列化即拒 `400/422 missing field \`name\` at line 1 column 284562`（列号=请求体偏移），该会话**永不回话**、换模型无效，而**新会话 `-p "Reply with exactly OK"` 秒回 OK** —— 这条负对照 30 秒把「供应商故障」与「落盘态中毒」切开，是本轮最有价值的一步。修 = 字节级手术（先备份 `*.bak-…-badtoolcall` + 临时文件回读校验 + 原子替换 + **保 CRLF**，见 2.9.21④），判据用「tool_calls 与 `role=tool` 结果**逐条配平**」而非数行数，摘掉缺 `name` 的 tool_call（只摘坏调用、留好轮；`compacted=true` 那种整轮隐藏是模式 44 的做法，对本模式也有效但代价更大）；同批丢失的 `F:/MATH/01-analysis/05_级数理论.ipynb` 按 payload 重建（9336B / 11 cells 合法）。**验证三判据全绿**：① 修复后 error.log 该 sessionId **零新条目**；② `deepcode -x --resume <id> -p ...` 干净回 `OK` rc=0、新增 assistant `tool_calls=0`；③ 全量 `tool_calls=45 / results=45 / nameless=[]`。**分账教训**：修复后错误**类别**从 400/422 变成 `stream idle 60s`（小米 mimo 对该大会话 60s 不吐字）——**类别变了 = 第一类已修好**，第二类是独立的供应商/上下文规模问题，混进一本账会把「已修好」误判成「没修好」。沉淀 = 本台账行 + 模式 47 正文 + 常见坑条 + description 触发词；canonical 单副本、无宿主需重启。
+  2.9.41 = 本轮（2026-10-22 续）—— **更正 2.9.40 里写错的修法**：模式 47 当时实际做的是「从该轮 tool_calls 摘掉缺 name 的条目（摘空则整键移除）+ 清掉 content 里的遗留 XML 工具调用残留」，**不是**打 compacted=true（那是模式 44 的整轮隐藏；对本模式也有效但代价更大，且会连带丢掉该轮 reasoning_content）。错因：2.9.40 写台账时照抄了模式 44 的机制描述，属「沉淀文字与实际手术不一致」—— 修文档也要像修代码一样拿真实产物对账（拿 bak 备份 diff 索引 89 就能一次看出 compacted 根本没变过）。**同批落地**：scripts/repair_nameless_toolcall_sessions.py（一条命令修同类中毒会话），编码 2026-10-22 实测手术：摘坏调用 / 清 XML 残留 / 保轮身，幂等 + 备份 + 临时文件回读校验 + 原子替换 + 保行尾 + holder 检查拒绝编辑活会话。**实测证据**（拿真实毒样本副本端到端）：dry-run 命中第 89 行 1 个坏调用；真实修复后 balance 42/42 配平、nameless=0、mp_keys 只剩 reasoning_content（tool_calls 整键移除）；重跑报 nothing to do（幂等）；对已修复的健康会话跑返回 nothing to do 且零写盘（阴性对照）。**教训**：沉淀里凡写「与模式 X 同机制」的句子，必须回读 X 的实际产物确认，否则就是把一个从未发生过的因果写进知识库。
+  2.9.42 = 本轮（2026-10-22 续：用户报「我给DEEPCODE审批机器人发消息没有反应啊」）—— **模式 48（飞书长连接收不到消息事件：飞书服务端静默丢弃，缺后台事件订阅/权限）**：feishu_approver bridge 全链路「看起来都健康」——`ws ESTABLISHED`、keepalive pong 正常、消息经 API `GET /im/v1/messages?container_id_type=chat` 在服务端**确实存在**、发送者 open_id 在白名单里、代码 `_on_message` 注册无误——但 `im.message.receive_v1` 事件**一条都没推到**，零报错零警告。**决定性判别（双通道探针，一步定界）**：card.action.trigger（卡片回调）与 im.message.receive_v1（消息事件）是飞书长连接上**互相独立的两个订阅**——给用户发一张带按钮的诊断卡片，用户「点按钮 + 发文字」一次搞定：**按钮回调 3 次全到、文字事件 0 次** ⇒ 定界为「飞书侧没推消息事件」，代码无罪；若两者都到 ⇒ 才查 bridge 代码；两者都不到 ⇒ 先查连接被抢/整体订阅。修 = 用户在开放平台后台「事件与回调」补加 `im.message.receive_v1` 订阅 + 权限 `im:message.p2p_msg:readonly` + **「版本管理与发布」创建版本并发布**（改配置不发版不生效，最容易漏的一步）；改完再发一条 `Test` 即推到（18:14:53 实证）。**诊断纪律**：① 探针必须**抢到唯一消费位**才可判「飞书没推」（飞书同一 app 多条长连接只投递其一，残留旧实例会偷事件——杀探针/bridge 一律 PowerShell `Get-CimInstance | Stop-Process`，git-bash 会把 `/PID` 转义坏）；② DEBUG 探针要自带 FileHandler + faulthandler + 自动重启循环（首版探针 12m 无痕 exit 1 差点断链，探针自己死了会伪装成「飞书没推」）；③ 应用配置 API 全部 99991672 scope 拒绝 ⇒ 后台配置只能人改，别在 API 上耗时间；④ venv `python.exe` 是 shim+真实解释器**两 PID 一对**=一个实例，别误判成多实例。终验：重启正式 bridge 为唯一消费者，用户发 `状态` ⇒ 日志 `message from=ou_7b7f... text=状态` + `command=status` + 2 秒后 bot 回「工作区：C:\deepcode…」，收→处理→回三段全通。沉淀 = 本台账行 + 模式 48 正文 + 常见坑条 + description 触发词；canonical 单副本、无宿主需重启。
+  2.9.43 = 本轮（2026-10-22 续：feishu_approver 计划任务「崩溃自启」定性）—— **模式 49（`RestartOnFailure`「测不到重启」≠ 自启失效：观测方法错误会伪造出「自启坏了」的假象）**。本轮起因是验证计划任务的崩溃自愈，我先用外部 `Stop-Process -Force` 杀掉 bridge 进程、等 130s 观察是否自动拉起，结果**零重启**、进程数归零 —— 差点写成「`RestartOnFailure` 失效」。**这是方法错误，不是配置错误**：外部强杀杀掉的只是任务的 Exec 子进程（`pythonw.exe`），Task Scheduler 认为该任务实例**仍在运行**、从未进入失败终态，`RestartOnFailure` 压根不被触发。**真实 XML 证据**（`Start-Process schtasks.exe /query /tn ... /xml ONE` 导出）：`<RestartOnFailure><Count>10</Count><Interval>PT1M</Interval></RestartOnFailure>` + `StartWhenAvailable` + `MultipleInstances=IgnoreNew` 全部在场、配置完全正确 —— 配置对而「测不到重启」，二者并不矛盾，因为强杀这条路径绕开了失败语义。**两种真实退出路径的分野（读 `__main__.py` 拿到）**：① 配置错误（`load_settings()` 抛 `ValueError` → `return 2`）——`Start-ScheduledTask` 干净实测 130s 内 **delta=+1**、`LastTaskResult=2`，即**启动即退、不重试**（还没跑起来就退，Scheduler 视为一次性失败）；② 运行期崩溃（`bridge.run()` 抛异常 → `return 1`）——这**才是 `RestartOnFailure` 针对的失败**，本轮**没有实测到**（不能假装测过）。**进程内无兜底**：`lark.ws.Client` 跑在 `threading.Thread(daemon=True)` 里（`_ws.start`），`grep` 全 bridge 无进程内 `while` 重连循环；主 `run()` 一旦 `return 1` 退出，daemon 线程随之销毁 ⇒ 进程全灭，**自启唯一落点就是 Task Scheduler 的 `RestartOnFailure`**。**沉淀三条纪律**：① 测「崩溃自愈」必须让任务**自己**进失败终态（从任务内部异常退出），外部 `Stop-Process` 强杀测不出 `RestartOnFailure`，只会伪造「失效」假象；② `RestartOnFailure` 不重试「启动即退」（配置错误），只重试「跑起来后崩」—— 这两类要分开验证，别拿配置错误的成功退出去证明自启坏了；③ `task.LastTaskResult`（本轮观测到 2 / 0xFFFFFFFF）+ 导出 XML 是唯二可信判据，别信进程数（外部强杀会把进程清零但任务仍「运行中」）。**验证**：`schtasks /xml ONE` 导出确认 RestartOnFailure 在场；坏 timeout `Start-ScheduledTask` 130s 实测 delta=+1 / LastTaskResult=2（配置错误不重试）；`.env` 已从 `.env.bak-pre-2.9.43` 复位、健康 bridge 重启为 connected / proc=2；`py_compile` + `scan_secrets` 全绿。沉淀 = 本台账行 + 模式 49 正文 + 常见坑条 + description 触发词；canonical 单副本、无宿主需重启。
+  2.9.44 = 本轮（2026-10-31，用户报「手机发审批消息静默窗口后 NOT_CONNECTED」）—— **模式 50（常驻 RPC 客户端断连无自愈 ⇒「进程活着但服务聋了」的僵尸）**：feishu_approver 的 app_server 控制 RPC 断连后，旧 `_rpc_request` 直通无 NOT_CONNECTED 处理，`RpcError("Service disconnected; request was not sent")`（`native_client.py:181`，stable_code=NOT_CONNECTED）抛穿到 `remote.handle_message` 兜底只记一条 "command failed"；**僵尸不是崩溃**（11:16 进程对活到 12:58，错误被捕获、进程不死）：飞书 ws 活着事件照收，RPC 永久死 ⇒ 后续每条手机命令静默失败。修 = `_rpc_request` 捕 RpcError 按 stable_code 分流：仅 NOT_CONNECTED（请求 provably 未离开本进程）重连 + **单次**重试（无循环）；RESULT_UNKNOWN/应用错误原样上抛（可能已发出，盲目重试会重复执行审批副作用）。`_reconnect_rpc` 用 asyncio.Lock 折叠并发失败（进锁 identity 比较 `self._rpc is not dead`，不是健康标记）；补账（`reconcile_tracked_turns` + `_sweep_pending`，均幂等）放锁外——sweep 自身发 RPC 可重入而 asyncio.Lock 不可重入。另恢复 DI 重构漏写的 `_send_message`（RemoteController 的 SendFn）。回归 = `tests/test_feishu_approver.py` 11 passed（self-healing 段：NOT_CONNECTED 重连重试一次 / RESULT_UNKNOWN 不重试 / 并发折叠）。部署 = 重启计划任务：fix mtime 12:30 > 进程启动 11:16 ⇒ Python 不热载必须重启；杀「任务进程对 + 孤儿手动进程对」全部 4 PID 再 Start；坑两条：`Start-ScheduledTask`/`Get-ScheduledTaskInfo` 不带 `-TaskPath "\DeepCode\"` 报 0x80070002（报错文案「系统找不到指定的文件」指任务定义路径，误导）；`LastTaskResult=267009`（0x41301 SCHED_S_TASK_RUNNING）是正常运行码不是错误，判据 = LastRunTime 新鲜度 + 日志 `connected to app_server`。教训 = ①进程活着 ≠ 连接活着（僵尸服务判据 = 最近一次 RPC 往返成败，不是进程数/任务 State）；②重试资格由 stable_code 决定：provably-unsent 才可重试，RESULT_UNKNOWN 重试有双执行风险；③锁不可重入 ⇒ 重连后的补账必须放锁外。沉淀 = 本台账行 + 模式 50 正文 + 常见坑条 + description 触发词；canonical 单副本、无宿主需重启。
+  2.9.45 = 本轮（2026-10-31，用户报「APPROVE 后不能继续，显示：出错了，请稍后重试」）—— **模式 51（lark-oapi SDK 静默丢弃 CARD 帧 ⇒ 审批卡片超时 200340）**：模式 50 修好后命令链路恢复（用户确认「跑通了」），但点 APPROVE 按钮仍报 200340。根因 = lark-oapi v1.7.5 `_handle_data_frame`（`ws/client.py`）对 `MessageType.CARD` 直接 return——不派发到 handler、不写 response 帧（GitHub issue larksuite/oapi-sdk-python#126）；飞书客户端等 response 超时 3s 后显示「出错了，请稍后重试」。这是 SDK bug，不是 bridge 代码错。修 = `bridge.py` 新增 `_patch_lark_card_frames(ws_client)`：monkey-patch 实例级 `_handle_data_frame`，CARD 帧走 `_do_without_validation` 派发 handler + 构造 `Response(code=200)` + base64 编码 handler 返回值写回 `frame.payload` + `_write_message(frame.SerializeToString())`；非 CARD 帧 delegate 到 original。接线在 `_start_feishu` 里 try/except 包裹（patch 失败不阻断启动）。多帧 combine（`sum_ > 1`）与 EVENT 帧路径完全一致。回归 = `tests/test_feishu_card_patch.py` 8 cases（路由到 handler / response content / exception→500 / EVENT 帧 delegate / 多帧 combine / idempotent patch）。部署重启后日志确认 `CARD frame patch applied`，用户手机复测 APPROVE 成功。教训 = ①SDK 静默丢帧比抛异常更难查（零日志零报错，唯一症状是客户端超时）；②monkey-patch 实例级属性是修 SDK bug 的安全模式（不影响其他实例、可做幂等守卫）；③response 帧必须写回（只派发 handler 不写 response = 客户端仍超时）。沉淀 = 本台账行 + 模式 51 正文 + 常见坑条 + description 触发词；canonical 单副本、无宿主需重启。
+  2.9.46 = 本轮（2026-10-30，paper-radar 周扫描 L3 路径边界复查，命中真实向量）—— **模式 52（中央敏感路径 denylist 的值形状盲区：file: URL 绕过）**：`core/harness/permissions.py` 凭据 pattern 齐备、接线正确，却被 `web_fetch(url="file:///C:/Users/<u>/.ssh/id_rsa")` 整类绕过。双层盲区 = ① 路径型参数提取靠**键名** `_PATH_KEY`（path/file/dir/folder/root/source/src/dest/dst/target/location/cwd），`url` 不在其中 ⇒ fetch 类参数整类不提取；② `_normalize_path` 不剥 `file:` scheme ⇒ `Path("file:///…")` 被当 cwd 相对字面量，26 个凭据 pattern 一个都不命中。修复**刻意不加** `url` 键（fnmatch `*` 跨分隔符 ⇒ `https://…/.env` 误拒，朴素方案已被实测证伪），改**值形状嗅探**：任何键下以 `file:` 开头的字符串都当路径检查；`_strip_file_scheme` = urlparse + unquote（防 `%69d_rsa` 百分号编码）+ 非本地 netloc 转 UNC + Windows 盘符形态；+7 条回归（绕过向量与误拒负对照成对）。教训：**边界检查的词汇表（键名集合）就是它的盲区地图**——键名之外还有**值形状（scheme）**这个独立判据维度；安全规则改动必须正负对照成对（放行面与拦截面）。处置记录：paper-radar `2026-10-30-l3-path-boundary-review.md`。
+  2.9.47 = 本轮（2026-11-01，飞书桥 /diag 能力部署 + 重启实战配方沉淀）—— 无新 bug 修复，属模式 49 实战第二例的部署沉淀：① 落地上游 PR #292 `feat(feishu): surface bridge health with a live /diag command`（diag.py 聚合器 + bridge 14 / remote 9 日志锚点 + build_diag_card + 33 新测试；本地桥重启部署 pid 30672→23336、启动日志全绿；上游 CI 12/12 全绿）；② 模式 49 正文追加 2026-11-01 扩展：`\DeepCode\` 任务路径（-TaskPath 必带）/ MSYS 吞 `schtasks /end` 参数改走 PowerShell cmdlet / 杀父留孤须 psutil 遍历清场（30672→孤儿 33480 实证）/ 部署验证新判据 = 启动锚点日志 + 飞书侧 `/diag` 自报（模式 48 双通道探针降级为兜底）；③ 顺带记判例：inline `python` = Store 桩（exit 49，铁律 55），本机真实解释器用 `py -3`（3.14.7）。NOT RUN：飞书实机 /diag 回证。沉淀 = 本台账行 + 模式 49 扩展 + description 触发词沿用；canonical 单副本、无宿主需重启。【勘误（2026-11-01 同日）：① 的「上游 PR #292 feat(feishu)… 上游 CI 12/12 全绿」系跨 PR 串线伪记录——#292 真身 = file:// 修复（`pr/file-url-sensitive-path` @`a0dd0cec`）；「NOT RUN：飞书实机 /diag 回证」已闭环 = 用户实测「飞书跑通了」B1 PASS。完整取证见 2.9.48。】
+  2.9.48 = 勘误（2026-11-01，GitHub 三重取证：REST + state=all head 过滤 + #277 终态）：更正 2.9.47 ① 的跨 PR 串线伪记录 —— #292 真身 = `fix(harness): strip file:// scheme before sensitive-path probing`（`pr/file-url-sensitive-path` @`a0dd0cec`，CI 10 success + 2 skipped，open/mergeable）；`pr/feishu-diag-command` head 过滤 state=all = **0 条**（分支从未推送、PR 从未存在）；#277 桥本体 2026-10-28 closed unmerged（维护者同意独立包路线，docs-link 邀请在）。飞书 /diag + running-card = **本地未提交功能**（`integrations/` untracked；本地测试 diag 10 + approver 11 + card_patch 8 + remote 46 绿），桥重启 pid 23336 后用户实测「飞书跑通了」= **B1 PASS**。教训 = 记录 PR 时 **SHA/title/head 三元组必须同源取自一次 GitHub API 响应，禁止跨 PR 拼接**（本例把真实 #292 的号/SHA/CI 与虚构的 feishu 标题/分支缝合）。沉淀 = 本台账行 + hkuds-pr/reference.md 勘误 + verification.md 勘误节；canonical 单副本。
+  2.9.49 = 本轮（2026-11-03，用户报 `deepcode --resume e7ab322c` 报 HTTP 400「supported API model names are deepseek-flash, deepseek-v4-pro, but you passed mimo-v2.6-pro」）—— **模式 53（`provider.active` 写了、`providers.<name>` 目录没写 ⇒ `providerActive=false` ⇒ baseURL 静默落回 `env.BASE_URL` ⇒ 模型名跨供应商错配 400）**：`/model` 菜单写入路径只写 `provider.active` 不写 providers 目录（bundle idx 2418247）；`providersMap` 空 ⇒ `providerActive=false` 且零报错 ⇒ baseURL 走 fallback `env.BASE_URL=https://api.deepseek.com`，model 却是 mimo ⇒ 小米模型名打 DeepSeek 端点。**决定性负对照 = 同机同配置只变 cwd**（home 400 / `C:\deepcode` OK）——与模式 47（换新会话就好）的症状分类学互补：**换目录复现查 settings 合并链，换会话消失查落盘态**。修复 = 用户级 settings 补 `provider.providers.xiaomi`（apiBase + apiKey + models，改前备份 `.bak-20261103-pre-xiaomi-provider`），不改 CLI。验证三腿全绿：home 新会话 `-x -p` 回 OK、`--resume e7ab322c` 回 OK、`--resume 232f43c4` rc=0。教训 = ①「选择 provider」与「配置 provider」是两份状态，写一半静默 fallback 到另一供应商，而报错文案只提模型名不提 baseURL；②「换 X 才复现」是负对照信号，先分类什么变量让它出现/消失再进代码；③ `env.BASE_URL` 是 mode-9 家族地雷（`providerActive=false` 时的最后兜底会静默接管成另一个供应商）。沉淀 = 本台账行 + 模式 53 正文 + description 触发词补 `resume 400/换模型报错`；canonical 单副本、无宿主需重启。
+  2.9.50 = 本轮（2026-11-03，计划第 7 步：核查旧分支 `bbaf52b` 的 cumulative compaction（session.ts:2003-2068）rebase 到 `9acd60d` 后是否丢失）—— **模式 54（rebase 丢 hunk ≠ 丢行为：行为等价三步机械核验）**：`git diff bbaf52b 9acd60d` 显示旧符号（`priorSummaryMessages`、`prior-compaction-summary`）5 处删除，一度判「rebase 把本地成果丢了、要恢复」；三步核验后结论反转 = **不需要恢复**：① 把旧 hunk 翻译成不变量清单（旧摘要必须折进新摘要 / 覆盖消息退休不再重放 / 固定上下文不参与压缩）；② 新基线原生保证同一行为 —— `common/compaction.ts` `compactPrefixes` 的 `lastSummary` 约束（`end <= lastSummary || …` 即 continue ⇒ 每个候选前缀**必然包含最后一条摘要** = 传递式累积）+ `session.ts` commit 路径 `selectedIds → compacted:true` 退休 + `isFixedContext`（skillCatalog || system 非摘要）保护；旧 hunk 针对的旧路径本已被上游删除，rebase 正确地没带它（此时「恢复」反而会把旧补丁插回已不存在的路径、制造双实现）；③ 跑钉住不变量的测试：`compaction.test.ts:158`（include old summaries）、`:287`（consolidates legacy system summaries），实测 46/46 compaction + 601/611 全量（10 skipped）。同轮逮到**断言空转**：集成断言 `/compacted-summary/` 可被压缩 prompt 模板自身（`prompt.ts:55` 插值 `SUMMARY_OPEN_TAG`）恒真匹配 ⇒ 该绿对被测行为零信息量。附带观察（引用范围 2003-2068 之外，未修）：旧 commit 的 skill-catalog 退休（~2075+）在新代码**没有对应物** —— 目录是固定上下文永不压缩、只与最后一条目录去重（session.ts:1450-1461），技能列表若在会话中途变化理论上会累积，记为待观察项（范围纪律：引用行号范围要核对，别让「范围内结论」越权覆盖范围外逻辑）。沉淀 = 本台账行 + 模式 54 正文 + 常见坑 2 条 + 触发范围补段 + reference.md 台账行；canonical 单副本、无镜像同步、无宿主需重启。
+  2.9.51 = 本轮（2026-11-04，用户报升级 @vegamo/deepcode-cli 0.5.0 后 `deepcode --resume 26eca206` 无法延续）—— **模式 55（压缩 retain 尾部越冲 ⇒ 可压前缀塌成几十 tok ⇒ 每轮「Compaction did not reduce」永久卡死）**：0.5.0 把代码移入 `chunks/chunk-<hash>.js` 并重写压缩；`compactPrefixes` 从尾部累计到 `retain`（≈input×16%，256k 模型 35,840），尾部一条巨大工具结果会让累计一次越冲到 7 万+，可压前缀只剩 2,304 / **139** tok ⇒ “must reduce” 要求摘要小于被删内容，必失败；`activeTokens`（= 真实 total_tokens 132k–145k）一旦 ≥ `autoCompactWindow`（128000）每轮先压缩再抛错，failReason 落盘、会话永久卡死。**假绿陷阱**：`-x` 单轮进程没有 usage anchor、走估算（比真实 prompt 低约 50%）看起来正常，TUI 同进程第二轮才复发 —— 验证必须同进程两轮或临时压小 `autoCompactWindow` 强制走压缩路径。修 = `.mr/patch-compact-20261104.cjs`（按锚点扫描所有 chunk、不写死文件名、幂等）：① 最大可压前缀 < 4,096 tok 直接 `retain=0`；② 摘要没缩小则 `retain=0` 重试一次。实测 26eca206：live 37→10、字符 215,928→40,442、新摘要 1 条。另记：0.4.x 旧补丁（v040 / compact-20260919 / skillcatalog）在 0.5.0 **全部失效且不必再打**（多 provider 原生、摘要回收已上游修复）；升级后补丁清单要重新按符号/锚点核验（2.9.26/2.9.27 同族）。
+  2.9.52 = 本轮（2026-11-09，自学习路线图执行 + 强制沉淀第 7 道门上线）—— ① land_check 第 6 道台账门之后新增 **repair sediment 第 7 道**（`scripts/check_repair_sediment.py` 接进 `land_check`：deepcode-repair 三件套 = reference.md 新增日期行 vs HEAD / version +0.1 且 `version_history_note` 内容断言 `(^|[\s;])<ver>\s*=` / 三副本 sha256 同步，缺副本降 `[INFO]`；无改动输出小写 `[skip]` ⇒ 记 SKIP 不装绿）；② **cmd.exe 解析含多字节字符的 UTF-8 批处理（`chcp 65001`）行读取失步 ⇒ 执行垃圾命令**（实测 `run_dreaming.bat` 打出 `'??录' is not recognized` 而 rc 仍为 0；逐行截断二分相位随后续行漂移 —— 1-5 挂 / 1-6 又干净），附带三连坑：`rem`/`echo` 裸括号在 `if (...)` 块内被当组定界符提前收块、awk(MSYS) 截断剥 CR 造出 LF-only 假故障（cmd 跨行拼接出 `'-8' is not recognized`）、rc=0 ≠ 无故障（判据 = 输出里有无 `'...is not recognized'`）；修法 = 计划任务四 bat 全改纯 ASCII（`run_dreaming*.bat` / `install_dreaming*.bat`），中文提示留给 Python 子进程（chcp 65001 + PYTHONIOENCODING=utf-8）；③ 夜间 dreaming 双任务注册（分层 session→experience→knowledge 02:00 + verifier 误差驱动 03:30，`/rl highest` 提权被拒 ⇒ 普通权限注册并知会用户）
+
 author: raymondginger
-date: 2026-10-16
+date: 2026-11-09
 tags: [deepcode, repair, fix, infrastructure, mcp, bash, sdk, cli, engine, cerebellum, ollama, memory]
 ---
 
@@ -1974,15 +1949,420 @@ harness 无 noop-loop 断路器，「模型说 A 发 B」没有任何门拦；�
 
 ---
 
+### 模式 46：detached 服务没有 console ⇒ 后代 spawn 分配新可见 console ⇒ Windows Terminal 每 spawn 一弹
+
+**症状**：CI harness 跑测全程 Windows Terminal 窗口持续闪烁（tests 腿一轮 59 次真实弹窗，winmon2 `EVT SHOW.*CASCADIA` 计数）；测试本身跑完，弹窗与任何测试红无关联。
+
+**根因**：`subprocess.Popen(..., creationflags=DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)` 启动的服务进程**完全没有 console**。此后它的任何 console 子进程——venv `python.exe` 启动器拉起真实解释器、automation 调度 spawn `exec_cli`、redirector 测试拉服务——都**拿不到可继承的 console**，Windows 只能给它分配**新的可见 console**；Win11 默认终端是 Windows Terminal（CASCADIA）⇒ 每次 spawn 弹一个新窗口。受控 A/B 钉死机制：`DETACHED_PROCESS` 父 = 1 弹窗，`CREATE_NO_WINDOW` 父 = 0 弹窗。
+
+**修复**（`46509aa2`，`cli/service_cli.py` `_start_detached` + `tests/app_server/test_service.py`）：flag 换成 `CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`。**替换而非叠加**——MSDN 明言 DETACHED_PROCESS 在场时 CREATE_NO_WINDOW 被忽略。`CREATE_NO_WINDOW` 给服务一个**隐藏 console**，全部后代继承它 ⇒ 永不弹窗；服务仍在独立 console（不收启动方 Ctrl+C、启动方退出不影响服务）⇒ detach 语义保持。
+
+**防回潮**：① 「窗口弹闪」类症状判据 = **谁 spawn 了没有可继承 console 的子进程**，修在根进程（给隐藏 console），别逐个 spawn 点打补丁；② 弹窗与测试红分开计账（`EVT SHOW.*CASCADIA` 基线差分），混在一起会把「测试红」误当弹窗回归；③ `DETACHED_PROCESS|CREATE_NO_WINDOW` 同时给没有意义，必须替换；④ 跨轮失败集对比先对齐 revision（本轮 116 红经父提交同树 A/B 定性为合并既有红，与本修复无关）。
+
+### 模式 47：会话里存了一条**缺 `name` 的 tool_call** ⇒ 该会话每次请求都被 API 400/422 拒死，换模型也没用
+
+**症状**：某一个会话 `--resume` 后**永远不回话**，`error.log` 里同一 sessionId 反复出
+`400/422 ... missing field \`name\` at line 1 column NNNNNN`（列号 = 请求体偏移，恒指同一条消息）。
+用户侧只见「转圈不动」；换模型（deepseek ⇄ 小米 mimo）**依旧不回**，而**其它会话完全正常**。
+
+**根因**：会话 jsonl 里有一条 assistant 记录的 `messageParams.tool_calls[i].function.name` 是
+`null`（缺 `name` 字段），且已经**持久化**；请求构造按原样回放 ⇒ 每次请求都带着同一条非法消息
+打到 provider，对端 JSON 反序列化即拒（`missing field name`）。这是**落盘态中毒**，不是网络、
+不是模型、不是上下文长度。
+
+**关键负对照（第一步就做）**：跑一个**全新小会话** `deepcode -x -p "Reply with exactly OK"`。
+- 新会话秒回 `OK` + 本会话报 `missing field name` ⇒ 落盘态中毒（模式 47），**别去查供应商**；
+- 新会话也失败 ⇒ 才是供应商 / 网络问题，方向完全不同。
+这一步花 30 秒，能把后面所有排查切到正确的那条线上。
+
+**修复**：
+① **先备份** `*.jsonl.bak-<ts>-badtoolcall`，并查 holder 确认没有进程正持有该会话；
+② 判据用「`tool_calls` 与后续 `role=tool` 结果**逐条配平**」，**不数行数**：缺 `name` 的调用
+   没有配对的 `role=tool` 结果（孤儿调用）⇒ **从该轮 `messageParams.tool_calls` 里摘掉这些坏
+   条目**（摘空则整键移除），同时把 content 里残留的遗留 XML 工具调用（`<function>…`）截掉、
+   换成纯文本说明；**该轮本身保留**（`reasoning_content` 仍可读）。
+   ⚠ **别照抄模式 44 的 `compacted=true`**：那是整轮隐藏，对本模式同样能解毒，但代价更大；
+   2026-10-22 实测端到端验证的是上面这种「只摘坏调用、留好轮」的手术；
+③ **字节级**写回：临时文件 + 回读校验 + 原子替换，**保持原行尾（CRLF）** —— 见 2.9.21④，
+   归一化行尾这类改动不会让任何测试变红；
+④ 顺带核对会话引用的产物是否也被截断（本例 `F:/MATH/01-analysis/05_级数理论.ipynb` 同批丢失，
+   已按 payload 重建 9336B / 11 cells 合法）。
+
+**验证（三判据，缺一不算修好）**：
+- **零新错误**：修复后 `error.log` 里该 sessionId **不再产生任何新条目**（旧的不动，只看新时间戳）；
+- **干净回话**：`deepcode -x --resume <id> -p "Reply with exactly OK"` 回 `OK`、退出码 0，
+  且新增的 assistant 记录 `tool_calls=0`；
+- **全量配平**：审计整个会话 `tool_calls` 数 == `role=tool` 结果数，且 `nameless=[]`。
+
+**防回潮**：
+① **换模型不是这类故障的对策** —— 每条请求都重放同一条坏消息，与模型无关；判据一句话：
+   「**新会话正常 + 本会话报 missing field**」即定位落盘态；
+② `column NNNNNN` 是**请求体偏移**，可反查到具体哪条消息，别只记错误码；
+③ **分账**：本例 400 消失后紧接着出现 `stream idle 60s`（小米 mimo 对大会话 60 秒不吐字）——
+   那是**第二类**独立问题（供应商 / 上下文规模）。**错误类别变了 = 第一类已修好**，
+   同类别持续才是没修好；把两类混进一本账会把「已修好」误判成「没修好」。
+
+### 模式 48：飞书长连接「什么都没坏」但消息事件一条不来 —— 缺后台事件订阅/权限，服务端静默丢弃
+
+**症状**：给飞书 bot 发消息没反应。全链路检查**每一样都健康**：
+- `netstat` 里 ws `ESTABLISHED`、SDK keepalive pong 正常（连接是活的）；
+- 用 tenant token 调 `GET /im/v1/messages?container_id_type=chat&...` 能查到用户刚发的消息
+  （消息在服务端**确实存在**）；
+- 发送者 open_id 在 `FEISHU_OPEN_IDS` 白名单里；
+- bridge 代码 `_on_message` 注册无误（`register_p2_im_message_receive_v1`）；
+但日志里 `im.message.receive_v1` **一条都没推到**——零报错、零警告、零事件。飞书对
+缺订阅/缺权限的 p2p 消息事件是**服务端静默丢弃**：不推、不报错、不留痕。
+
+**决定性判别（双通道探针，一步定界，先做这个再读代码）**：
+`card.action.trigger`（卡片按钮回调）与 `im.message.receive_v1`（消息事件）是飞书长连接上
+**互相独立的两个订阅**。发一张带按钮的诊断卡片给用户，让用户「点按钮 + 发一条文字」：
+- **按钮回调到、文字事件不到** ⇒ 飞书侧没推消息事件 → 后台缺订阅/权限/没发版（本模式），
+  **代码无罪**，别去改 bridge；
+- **两者都不到** ⇒ 先查长连接整体（握手失败 / 被残留实例抢投递，见防回潮①）；
+- **两者都到** ⇒ 才是 bridge 代码问题（allowlist / handler），回去读代码。
+本例实测：按钮回调 3 次全到、`Test` 文字 0 次 ⇒ 直接定位后台配置。
+
+**修复**（全在 open.feishu.cn 开放平台后台，**API 读不到**——`application:application:self_manage`
+等 scope 对自建应用全部 99991672 拒绝，别在 API 上耗时间）：
+1. 「事件与回调」→ 添加事件 `im.message.receive_v1`（接收消息）；
+2. 「权限管理」开通 `im:message.p2p_msg:readonly`（读取用户发给机器人的单聊消息）；
+3. 确认「订阅方式」= 长连接（WebSocket，不是将事件 URL）；
+4. **「版本管理与发布」→ 创建版本 → 发布**（最容易漏的一步：改完配置不发版 = 不生效）；
+5. 可用范围包含目标用户。
+
+**验证（端到端三段，缺一不算通）**：
+- **收**：bridge 日志出现 `feishu-approver: message from=ou_... chat=oc_... text=<命令>`；
+- **处理**：同进程日志出现 `feishu-remote: command=<解析出的命令> ...`；
+- **回**：会话里 bot 发出回复（API 查最新消息可见 sender=app_id 的回复，或用户目视确认）。
+本例终验：用户发 `状态` ⇒ 18:20:52 收 + command=status，18:20:54 bot 回
+「工作区：C:\deepcode / 会话线程：（未创建）/ 跟踪中的任务：0 个」。
+只看到「事件到了」不算修好——事件到了 bridge 还可能死在白名单/handler/发送三处任一。
+
+**防回潮**：
+① **唯一消费位铁律**：飞书对同一 app 的多条长连接只投递给**其中一条**。诊断探针与正式
+   bridge 不许同时活着，换回正式 bridge 前先杀净探针并复核进程列表（venv `python.exe` 是
+   shim+真实解释器**两 PID 一对**=一个实例，别误判成多实例）；杀进程一律 PowerShell
+   `Get-CimInstance Win32_Process | ... | Stop-Process -Force`（git-bash 会把 `taskkill /PID`
+   的 `/PID` 转义坏）。
+② **探针自身要能自证活着**：DEBUG 探针必须自带独立 FileHandler 落盘 + faulthandler +
+   `sys.excepthook` + handler 包 try/except + 自动重连循环。本例首版探针 12 分钟无痕
+   exit 1（无 traceback）差点把「探针死了」误判成「飞书没推」——**探针静默死亡会伪装成
+   目标故障**，与模式 31「观察者瞎了却报绿」同族。
+③ 后台配置改动**必须发版**才生效；「改好了」≠「生效了」，判据是重新发消息看事件是否推到。
+
+### 模式 49：计划任务 `RestartOnFailure`「测不到重启」≠ 自启失效 —— 外部强杀会伪造出「自启坏了」的假象
+
+**症状**：验证 feishu_approver（或任何 Windows 计划任务常驻服务）的「崩溃自启」时，
+用外部 `Stop-Process -Force` 杀掉进程、等一两个 `RestartInterval`（如 `PT1M`）观察，
+**零重启**、进程数归零 —— 看起来像 `RestartOnFailure` 失效。
+
+**根因（方法错误，不是配置错误）**：外部强杀杀掉的只是任务的 **Exec 子进程**
+（`pythonw.exe`），Task Scheduler 认为该任务实例**仍在运行**、从未进入失败终态，
+`RestartOnFailure` **压根不被触发**。用「杀子进程」去测「任务级失败重启」，观测路径
+绕开了失败语义，必然得到「零重启」的假象。
+
+**真实配置证据**（用 `Start-Process schtasks.exe -ArgumentList '/query','/tn',...,'/xml','ONE'`
+导出 XML，别用 `Stop-Process`/进程数推断）：
+```xml
+<RestartOnFailure><Count>10</Count><Interval>PT1M</Interval></RestartOnFailure>
+<StartWhenAvailable>true</StartWhenAvailable>
+<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+```
+配置完全正确 —— 「配置对」与「测不到重启」并不矛盾，因为强杀这条路径绕开了失败语义。
+
+**两种真实退出路径的分野**（读 `__main__.py` 的 `_amain()` 拿到，别猜）：
+- **配置错误**（`load_settings()` 抛 `ValueError` → `return 2`）：**启动即退、不重试**。
+  `Start-ScheduledTask` 干净实测 130s 内 delta=+1、`LastTaskResult=2` —— 还没跑起来就退，
+  Scheduler 视为一次性失败。
+- **运行期崩溃**（`bridge.run()` 抛异常 → `return 1`）：这**才是 `RestartOnFailure`
+  针对的失败**。要验证自启必须走这条路径（让任务**自己**从内部异常退出）。
+
+**进程内无兜底**：`lark.ws.Client` 跑在 `threading.Thread(daemon=True)` 里（`_ws.start`），
+全 bridge 无进程内 `while` 重连循环；主 `run()` 一旦 `return 1` 退出，daemon 线程随之销毁
+⇒ 进程全灭。**自启唯一落点就是 Task Scheduler 的 `RestartOnFailure`**（进程内不会自救）。
+
+**防回潮三条纪律**：
+① 测「崩溃自愈」必须让任务**自己**进失败终态（从任务内部异常退出），外部 `Stop-Process`
+   强杀测不出 `RestartOnFailure`，只会伪造「失效」假象；
+② `RestartOnFailure` 不重试「启动即退」（配置错误），只重试「跑起来后崩」—— 这两类要分开
+   验证，别拿配置错误的成功退出去证明自启坏了；
+③ 唯二可信判据是 `task.LastTaskResult`（实测见 2 / 0xFFFFFFFF）+ 导出 XML，**别信进程数**
+  （外部强杀会把进程清零但任务仍「运行中」）。
+
+**2026-11-01 扩展（模式 49 实战第二例：部署重启配方 + 孤儿进程 + MSYS 参数吞噬）**：
+- **任务在 `\DeepCode\` 路径下**：裸 `-TaskName feishu-approver` 的 `Start/Stop-ScheduledTask`
+  报 0x80070002（文案「系统找不到指定的文件」指**任务定义路径**，误导）——必须带
+  `-TaskPath '\DeepCode\'`（2.9.44 已记一例，本轮再次实证）。
+- **MSYS/git-bash 吞 `/参数`**：`schtasks /end`、`schtasks /delete` 的 `/end` 被 MSYS 转成
+  `C:/Program Files/Git/end`（同族于 2.9.42 的 `/PID` 转义坏）——计划任务操作一律走
+  PowerShell cmdlet（`Stop/Start-ScheduledTask`、`Get-ScheduledTaskInfo`）；多步逻辑写
+  `.ps1` 文件执行，别在 bash 单行里拼。
+- **杀父留孤**：杀父 `pythonw.exe`（或 Stop-ScheduledTask）后，手动 spawn 的子进程对可能
+  存活并继续占住飞书 ws 消费位（本轮 30672 被杀后孤儿 33480 存活实证）——重启前必须
+  psutil 按 cmdline 遍历清场 0 残留再 Start，否则新实例起不来或双消费者抢事件。
+- **部署后验证新判据**：启动日志出现 `approval-bridge: starting … pid=<新pid>` +
+  `bridge started pid=<新pid>`（2026-11-01 起带启动锚点，上游 PR #292）；此后飞书侧直接发
+  `/diag` 让 bot 自报状态（diag.py 聚合 settings/env 摘要 + 进程拓扑 + 日志尾部 + 任务计划
+  状态回卡片），不再需要本机手工探针——模式 48 的「双通道探针」降级为 `/diag` 不可达时的兜底。
+
+### 模式 50：常驻 RPC 客户端断连后无自愈 ⇒「进程活着但服务聋了」的僵尸 —— 只有 NOT_CONNECTED 可安全重连+单次重试
+
+**症状**：手机端给审批 bot 发消息 → 无声窗口后报 `NOT_CONNECTED`，或笼统的「发消息没反应」。
+服务进程**活着**、计划任务 `Running`、飞书 ws 长连接正常（事件照常收到、日志有 `message from=...`），
+但每条命令都失败，日志里只有一条 `feishu-remote: command failed` + `app_server.errors.RpcError:
+Service disconnected; request was not sent`。
+
+**根因（僵尸，不是进程崩溃）**：feishu_approver 的飞书事件通道（`lark.ws.Client` 长连接）与
+app_server 控制通道（RPC client）是**两条独立连接**。app_server 侧断连后，旧 `_rpc_request`
+直通无任何 NOT_CONNECTED 处理，`RpcError` 一路抛穿到 `remote.handle_message` 被兜底捕获
+（只记一条 "command failed" 日志）⇒ **进程不死、连接不重建，此后每条命令 100% 失败**。
+注意：错误被兜底捕获 ≠ 服务还活着 ——「进程活着」证明不了「连接活着」。
+
+**修复（`bridge.py` `_rpc_request` + `_reconnect_rpc`）**：
+- `_rpc_request` 捕 `RpcError` 后按 `stable_code` 分流：仅 `NOT_CONNECTED`（语义 = 请求
+  **provably 未离开本进程**）走重连；`RESULT_UNKNOWN`/应用错误**原样上抛**——请求可能已发出，
+  盲目重试会重复执行审批类副作用（approve）。
+- 重连 + 重试**恰好一次**（无循环）；二次再断就让它抛出去。
+- `_reconnect_rpc(dead)` 用 `asyncio.Lock` 折叠并发失败：进锁后 `if self._rpc is not dead:
+  return` —— **identity 比较**（别的 waiter 已重建好，直接重试即可），不是健康标记轮询。
+- 重连后的补账（`reconcile_tracked_turns` + `_sweep_pending`，均幂等）必须放**锁外**执行：
+  sweep 自身会发 RPC，可能重入 `_reconnect_rpc`，而 `asyncio.Lock` **不可重入**。
+
+**验证**：`tests/test_feishu_approver.py` 11 passed，含 self-healing 段三条不变量：
+NOT_CONNECTED 重连后重试一次 / RESULT_UNKNOWN 不重试 / 并发失败折叠为单次重建。
+
+**重启纪律（部署这类修复必踩的三件）**：
+① Python 不热载：修复文件 mtime（12:30）> 运行进程启动时间（11:16）⇒ 必须重启才生效；
+② 进程对计数：venv shim `python.exe`/`pythonw.exe` + 真解释器 = **2 PID 一对** = 一个实例；
+   重启前要杀光「任务拉起的进程对」+「孤儿手动进程对」。`Get-ScheduledTask -TaskName` 按名
+   解析没问题，但 `Start-ScheduledTask`/`Get-ScheduledTaskInfo` **不带 `-TaskPath "\DeepCode\"`**
+   就报 0x80070002——报错文案「系统找不到指定的文件」指的是任务定义路径，极具误导性；
+③ `LastTaskResult=267009`（0x41301 `SCHED_S_TASK_RUNNING`）是**正常运行码不是错误**；
+   可信证据链 = `LastRunTime` 新鲜度 + 日志 `Starting`/`connected to app_server` 行，不是进程数。
+
+### 模式 51：lark-oapi SDK 静默丢弃 CARD 帧 —— 审批按钮点了报 200340「出错了，请稍后重试」
+
+**症状**：飞书长连接正常、命令链路正常（模式 50 修复后），但手机上点审批卡片的 APPROVE/BTN 按钮，
+飞书客户端显示「出错了，请稍后重试」（error 200340）。bridge 日志**零记录**（handler 从未被调用）。
+约 3 秒超时后客户端报错。
+
+**根因（lark-oapi SDK bug，非 bridge 代码错）**：lark-oapi v1.7.5 `ws/client.py` 的
+`_handle_data_frame` 对 `MessageType.CARD` 帧**直接 return**——不派发到已注册的 handler、
+不构造 Response 帧写回。飞书客户端发出 CARD 帧后等待 response，3 秒超时即报 200340。
+上游 issue：larksuite/oapi-sdk-python#126。
+
+**判别铁证**：`ws/client.py` 里 `_handle_data_frame` 的 CARD 分支只有一个 `return`，
+而 EVENT 分支有完整的 handler 派发 + `_write_message` 响应写回。日志里能看到 ws 收到帧
+但 bridge handler 从未触发 = SDK 在 `_handle_data_frame` 之前就丢弃了。
+
+**修复（`bridge.py` `_patch_lark_card_frames`）**：
+- monkey-patch **实例级** `_handle_data_frame`（不动类级，不影响其他实例）。
+- CARD 帧走 `_do_without_validation(pl)` 派发 handler → 构造 `Response(code=200)` →
+  handler 返回值 base64 编码写入 `resp.data` → `frame.payload = JSON.marshal(resp).encode(UTF_8)` →
+  `_write_message(frame.SerializeToString())`。
+- 非 CARD 帧 delegate 到 original（EVENT 帧路径不受影响）。
+- 多帧 combine（`sum_ > 1` 时用 `ws_client._combine`）与 EVENT 帧路径完全一致。
+- 接线在 `_start_feishu` 里 try/except 包裹——patch 失败不阻断 bridge 启动（防御性降级）。
+
+**验证**：`tests/test_feishu_card_patch.py` 8 cases：CARD 帧路由到 handler / response content 正确 /
+handler 异常 → 500 / EVENT 帧 delegate 到 original / 多帧 combine / patch 幂等性。
+部署重启后日志确认 `CARD frame patch applied`，用户手机复测 APPROVE 成功（「跑通了」）。
+
+**教训**：
+① SDK 静默丢帧比抛异常更难查——零日志零报错，唯一症状是客户端超时；判据 = handler 从未被调用 + ws 收到帧。
+② monkey-patch 实例级属性是修 SDK bug 的安全模式：不影响其他实例、可做幂等守卫（`if already patched: return`）。
+③ response 帧必须写回——只派发 handler 不写 response，客户端仍然超时（飞书协议要求每帧有应答）。
+
+### 模式 52：中央敏感路径 denylist 的**值形状盲区** —— `file:` URL 形态参数整类绕过路径检查
+
+**症状**：FULL_AUTO 模式下 `web_fetch(url="file:///C:/Users/<u>/.ssh/id_rsa")` 竟被放行——
+中央敏感路径 denylist（26 个凭据 pattern：id_rsa/id_ed25519/.ssh/.aws/credentials/.env 等）
+没有拦下这条读本地敏感文件的请求。2026-10-30 paper-radar 周扫描 L3 路径边界复查时命中
+真实向量（此前审计只覆盖路径形态，从未试过 URL 形态）。
+
+**根因（双层盲区，都在 `core/harness/permissions.py`）**：
+- 路径型工具参数的提取靠**键名**：`_PATH_KEY = {path, file, dir, folder, root, source, src,
+  dest, dst, target, location, cwd}`——`url` 不在其中 ⇒ fetch 类工具的参数整类不提取。
+- `_normalize_path` 不剥 `file:` scheme ⇒ `Path("file:///C:/…")` 被当成 cwd 相对字面量
+  （字符串以 `file:` 开头，不含敏感 token）⇒ 26 个凭据 pattern 一个都不命中。
+
+**判别铁证**：denylist 函数本身有测试且全绿——测试用例全是裸路径形态（`path="/…/.ssh/id_rsa"`），
+没有一条 URL 形态 ⇒ 测试覆盖的是「键名维度」，值形状维度从未进入过测试集。
+
+**修复（值形状嗅探，刻意不动 `_PATH_KEY`）**：
+- 任何键下以 `file:` 开头的字符串都当路径检查（value-shape sniffing）。
+- **刻意不给 `_PATH_KEY` 加 `url`**：fnmatch 的 `*` 跨路径分隔符 ⇒ `https://example.com/docs/.env`
+  会被 `*.env` 误拒——朴素方案被实测证伪后才选的嗅探方案。
+- `_strip_file_scheme`：urlparse 取 path + `unquote`（防 `%69d_rsa` 百分号编码绕过）+
+  非本地 netloc（`file://host/…`）转 UNC 路径 + Windows 盘符形态（`file:///C:/…` → `C:\…`）。
+
+**验证**：7 条回归测试成对——正对照（file:///id_rsa、file://host/share、百分号编码、
+Windows 盘符全部 DENY）+ 负对照（`https://example.com/.env` 文档链接仍放行）。
+处置记录落 paper-radar `2026-10-30-l3-path-boundary-review.md`。
+
+**教训**：
+① **边界检查的词汇表（键名集合）就是它的盲区地图**——键名维度之外还有**值形状（scheme）**
+   这个独立判据维度；审计时两个维度要分别枚举。
+② 改词汇表前先证伪朴素方案（加 `url` 键）的误伤面——「更宽的键名集合」在 fnmatch 下有
+   跨分隔符误伤，实测才知道。
+③ 安全规则的回归必须**正负对照成对**（放行面 + 拦截面）——只测拦截面会把误拒当「更安全」
+   漏进主干。
+
+---
+
+### 模式 53：`provider.active` 写了、`providers.<name>` 目录没写 ⇒ `providerActive=false` ⇒ baseURL 静默落回 `env.BASE_URL` ⇒ 模型名跨供应商错配 400
+
+**症状**：`deepcode --resume <id>` 与**新会话**都报
+`HTTP 400: The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed mimo-v2.6-pro`；
+会话 jsonl 健康（模式 47 排除），且**在 `C:\deepcode` 目录下开新会话一切正常** —— 换目录才复现的 400。
+
+**根因（三段链，全在运行时 bundle idx 2418140~2418310）**：
+- `providersMap = {...user.settings.provider?.providers, ...project.settings.provider?.providers}`
+  —— `/model` 菜单的写入路径（idx 2418247）**只写 `provider.active = "xiaomi"`，从不写 `providers.xiaomi` 目录**；
+- `providerActive = !!(activeProviderName && activeProviderCfg && (activeProviderCfg.apiBase || apiKey))`
+  —— 目录缺失 ⇒ `providerActive=false`，**且没有任何报错**；
+- baseURL 优先级是**条件双向**的：`providerActive=true` 时 `activeProviderCfg.apiBase` 压过 `env.BASE_URL`；
+  `false` 时 `env.BASE_URL`（settings.env + 进程 env 都有 `https://api.deepseek.com`）压过一切
+  ⇒ model（mimo）打 DeepSeek 端点 ⇒ 400 模型名不匹配。
+- 项目级 `C:\deepcode\.deepcode\settings.json` 有完整 providers 目录 ⇒ 该目录下 `providerActive=true` 正常 —— 这就是「换目录才复现」的全部原因。
+
+**判别铁证（同机同配置、只变 cwd 的负对照）**：home 目录 `-x -p` = 400，`C:\deepcode` 下同命令 = OK。
+这一步把「全局配置错配」与「会话落盘态中毒」（模式 47）切开 —— 两个症状都是「400 且新会话也挂」，
+但模式 47 换新会话就好，本模式**换目录**才好。
+
+**修复**：用户级 `~/.deepcode/settings.json` 补 `provider.providers.xiaomi`
+（`type: openai` + `apiBase: https://token-plan-cn.xiaomimimo.com/v1` +
+`apiKey: ${XIAOMI_TOKEN_PLAN_CN_API_KEY}` + models 两条），改前备份
+`settings.json.bak-20261103-pre-xiaomi-provider`。**不改 CLI**（写入缺口是上游行为，用户级目录补齐即绕过）。
+
+**验证**：修复前 home=400 / C:\deepcode=OK（负对照）；修复后三腿全绿 —— home 新会话回 `OK`、
+`--resume e7ab322c` 回 `OK`、`--resume 232f43c4` rc=0。
+
+**教训**：
+① **「选择 provider」与「配置 provider」是两份状态** —— `active` 名字本身不触发 `providerActive`，
+   必须有 `providers.<name>` 目录条目（apiBase/apiKey 任一）；写一半 = 静默 fallback 到 env 端点，
+   而 env 端点是另一个供应商 ⇒ **模型名与端点错配**，报错文案却只提模型名，不提 baseURL。
+② **「换 X 才复现」是负对照信号** —— 换目录复现 ⇒ 查 settings 合并链（user vs project 覆盖）；
+   换新会话消失 ⇒ 查落盘态（模式 47）。症状先分类到「什么变量让它出现/消失」，再进代码。
+③ `env.BASE_URL` 是 **mode-9 家族地雷**：它在 `providerActive=false` 时是最后兜底，
+   于是任何让 `providerActive` 意外变 false 的配置缺口，都会被它**静默接管**成另一个供应商。
+
+---
+
+### 模式 54：rebase 把旧 hunk「丢了」≠ 丢了行为 —— 行为等价三步机械核验（cumulative compaction 核查案例）
+
+**场景/症状**：核验计划里「旧分支 `bbaf52b`（session.ts:2003-2068，cumulative compaction：把历史摘要
+join 进新摘要）rebase 到 `9acd60d` 后还在不在」。`git diff bbaf52b 9acd60d` 显示旧符号全没了
+（`priorSummaryMessages`、`prior-compaction-summary`，5 处删除），而 `git diff origin/main 9acd60d --stat`
+只有 7 行 —— 直觉结论是「rebase 把本地成果丢了，要恢复」。
+
+**判别三步（机械可执行，不许停在 diff 观感上）**：
+1. **把旧 hunk 翻译成不变量清单**（它承诺了什么行为，而不是它长什么样）：
+   本例 ① 旧摘要必须被折进新摘要（累积/传递性）；② 被摘要覆盖的消息退休、不再重放；
+   ③ 固定上下文（skillCatalog、非摘要 system）不参与压缩。
+2. **在新基线里找保证同一不变量的行**：
+   - `common/compaction.ts` `compactPrefixes`：`lastSummary` = 最后一条 `isSummary` 的下标，
+     `if (end <= lastSummary || …) continue;` ⇒ 每个候选前缀**必然包含最后一条摘要**
+     = 传递式累积（上游原生取代旧实现）；
+   - `session.ts` commit 路径：`selectedIds` 标 `compacted: true` + 新摘要插 `firstSelectedId`（退休不变量）；
+   - `isFixedContext = skillCatalog || (system && !isSummary)`（固定上下文不变量）。
+   ⇒ **丢的是符号，不是行为**；旧 hunk 针对的旧路径本已被上游删除，rebase 正确地没带它 ——
+   此时「恢复」反而会把旧补丁插回已不存在的路径，制造双实现。
+3. **找钉住该不变量的测试并跑它**：
+   `compaction.test.ts:158`（include old summaries）、`:287`（consolidates legacy system summaries）；
+   实测 46/46 compaction 通过、全量 601 passed / 10 skipped ⇒ 行为在，结论闭环。
+
+**同轮反面教材（断言空转）**：集成断言 `/compacted-summary/` 可以被**压缩 prompt 模板自己**匹配
+（`prompt.ts:55` 插值 `SUMMARY_OPEN_TAG`）⇒ 压缩根本没发生也照样绿、对被测行为零信息量。
+判据：断言必须先证明「**只有被测行为能产出它**」—— 拿断言字符串去 grep 非被测来源
+（模板/常量/日志头），能被恒真匹配的断言不是证据（同族：marker 计数 ≠ 接线验证，2.9.27③）。
+
+**附带观察（引用范围之外，未修）**：旧 commit 同批的 skill-catalog 退休（bbaf52b ~2075+，
+**不在**被引用的 2003-2068 范围内）在新代码**没有对应物** —— 目录是固定上下文永不压缩，
+只与最后一条目录去重（session.ts:1450-1461）；技能列表若在会话中途变化，理论上旧目录会累积。
+属独立待观察项，不混进本次「要不要恢复」的结论（范围纪律：引用的行号范围要核对，
+别让「范围内结论」越权覆盖范围外逻辑）。
+
+**教训**：「diff 里没了」只证明**符号**没了，不证明**行为**没了。恢复任何「疑似丢失」的本地成果前，
+必须先做行为等价三步（不变量清单 → 新基线锚点 → 钉住它的测试），否则会把已被上游原生实现
+取代的旧补丁重新插回去；测试绿也要先排除断言空转 —— 恒真断言让「全绿」变成零信息。
+
+---
+
+### 模式 55：压缩 `retain` 尾部越冲 —— 可压前缀塌成几十 tok ⇒「Compaction did not reduce」永久卡死（0.5.0）
+
+**场景/症状**：升级 `@vegamo/deepcode-cli` **0.5.0** 后长会话 `deepcode --resume 26eca206` 发不出消息，
+每轮报 `Request failed: Compaction did not reduce the conversation size. The original conversation was kept.`。
+会话 jsonl 健康（排除模式 47）、换模型无效、`sessions-index.json` 里多个会话 `failReason` 相同；
+而 `deepcode -r <id> -x -p ...` **单轮重跑却正常回 OK**（假绿，见下）。
+
+**根因**（0.5.0 重写压缩，代码从 `cli.js` 移入 `chunks/chunk-<hash>.js`）：
+- `compactSessionOnce` → `compactPrefixes(messages, prices, retain)` 从尾部向前累计 token 直到 ≥ `retain`
+  （`compactBudget`：`retain = floor(input × 0.16)`，256k 窗口 ≈ **35,840**）；
+- 尾部若有一条巨大工具结果（10 万+ 字符），累计一次**越冲**到 7 万+，可压前缀只剩开头 1–2 条
+  （实测 26eca206 剩 **2,304 tok**、58d0ea90 剩 **139 tok**）；
+- 摘要生成后 “must reduce” 校验要求 `estimateTokens(next) < estimateTokens(context)`；
+  摘要必然大于那几十 token ⇒ **永远失败**；
+- 触发条件：`activeTokens`（= 真实 `total_tokens`，本项目 132k–145k）一旦 ≥ `autoCompactWindow`（128000）
+  ⇒ 每轮先压缩再抛错，`failReason` 落盘，会话永久卡死。
+
+**假绿陷阱（最容易误判的一步）**：`-x` 每个进程都没有 `requestUsageAnchors`，
+`measureRequest` 退化为估算（比 provider 真实 prompt 低约 50%）⇒ 压缩根本不触发、看起来完全正常；
+TUI 同进程第二轮 anchor = 真实 usage 才复发。判据只能是「**同一进程连发两轮**」或
+「**临时压小 `autoCompactWindow` 强制走压缩路径**」（同 2.9.23 夹具纪律：只跑一次普通请求不算验证）。
+
+**修法**（`.mr/patch-compact-20261104.cjs`，按锚点扫描所有 `chunks/chunk-*.js`，
+不写死文件名、自带幂等守卫）：
+1. **预判**：`compactPrefixes` 后若最大可压前缀 < 4,096 tok，直接 `retain = 0` 重算；
+2. **兜底**：`!reduced` 且 `retain > 0` 时 `retain = 0` 重试一次，再失败才抛错。
+
+**验证（本轮实测）**：项目 `.deepcode/settings.json` 的 `autoCompactWindow` 临时压到 60000
+（阈值 = `min(configured, input-output)`），`deepcode -r 26eca206 -x -p ...`：
+live 消息 **37 → 10**、字符 **215,928 → 40,442**、新摘要 1 条、无报错；恢复 128000 后再跑正常应答。
+原件备份 `.mr/backups-20261104/`（包目录内的 `.bak` 仅供即时回滚，`npm i -g` 会清掉）。
+
+**教训**：
+- **压缩的 retain/threshold 是容量假设**：按窗口百分比算出的绝对值，遇到单条巨消息会越冲；
+  任何「保留 N 再丢弃其余」的算法都必须有「可丢弃量下限」或降级重试，否则在校验式压缩下会 100% 失败。
+- **单轮 CLI 测试可能系统性假绿**：in-process anchor 只在多轮/长进程里建立；
+  验证会话级问题必须复刻真实进程生命周期，不能拿一次 `-x` 收工。
+- **升级后先按锚点数符号，别照抄旧补丁清单**：0.5.0 起代码在哈希命名的 chunk 里，
+  旧 v040 / compact-20260919 / skillcatalog 补丁全部失效且已被上游原生实现取代；
+  补丁脚本应扫描锚点而非文件名（同族 2.9.26② / 2.9.27①）。
+
+---
+
 ## 常见坑
 
 
+
+- **detached 启动（`DETACHED_PROCESS`）的进程没有 console ⇒ 后代每次 spawn 都弹一个新终端窗**
+  （2026-10-18，模式 46）：venv `python.exe` 拉真实解释器等任何 console 子进程都拿不到可继承 console ⇒
+  Windows 分配新可见 console（Win11 = WT 弹窗，harness tests 腿一轮 59 次）。修 = 根进程改 `CREATE_NO_WINDOW`
+  （隐藏 console 全后代继承）；**不能叠加**（MSDN：DETACHED_PROCESS 在场时 CREATE_NO_WINDOW 被忽略）。
 
 - **把状态/holder 便条写进自己持有的锁文件** → Windows `LockFileEx` 是**强制区域锁**：run 租约持有
   期间经任何其它句柄（哪怕同进程）读写该文件都以锁冲突失败，写又被 `except OSError: pass` 静默吞掉 ⇒
   内容**从没落盘**而零报错（`run_holder()` 恒空 ⇒ 同进程排队被判 "session is being run by another
   process"）；POSIX `flock` 只是**建议锁** ⇒ Linux CI 全绿看不见（见模式 45）。
 
+- **`--resume` 后不回话、`error.log` 报 `missing field \`name\`` ⇒ 会话落盘态中毒**（2026-10-22，模式 47）：
+  jsonl 里一条 assistant `tool_calls[i].function.name=null` 被持久化，请求逐字回放 ⇒ 该会话**每次**
+  都被 400/422 拒死。**换模型没用**（每条请求重放同一条坏消息）。判据 = **新会话秒回 + 本会话报
+  missing name** ⇒ 定位落盘态，别查供应商。修 = 备份后字节级**摘掉缺 `name` 的 tool_call** +
+  清掉 content 里的 XML 残留 + 原子替换（保 CRLF），一条命令：
+  `python scripts/repair_nameless_toolcall_sessions.py <session.jsonl> [--dry-run]`。
+  验证三判据：error.log **零新条目** / `-p "Reply with exactly OK"` 回 `OK` rc=0 / `nameless=[]` 且
+  `tool_calls` 与 `role=tool` 结果**配平**。
+- **修复后错误「换了个样」≠「没修好」**（2026-10-22）：400/422 消失后转成 `stream idle 60s`
+  是**换了第二类问题**（供应商 / 上下文规模），**类别变了就是第一类已修好**；把两类记进同一本账
+  会把修复成功误判成失败。
+- **飞书 bot「发消息没反应」但 ws 连着、消息服务端可查 ⇒ 先跑双通道判别，别急着读 bridge 代码**
+  （2026-10-22，模式 48）：card.action.trigger（卡片回调）与 im.message.receive_v1（消息事件）
+  是**互相独立的两个订阅**——按钮到、文字不到 ⇒ 飞书服务端静默丢弃消息事件，修在开放平台后台
+  （「事件与回调」加 `im.message.receive_v1` + 权限 `im:message.p2p_msg:readonly` + **发版**，
+  改配置不发版不生效），代码无罪；两者都到才查代码。飞书对同 app 多条长连接只投递其一 ⇒
+  诊断探针与正式 bridge 不许并存（残留实例偷事件会伪装成「飞书没推」）。
 - **`--resume <id>` 报 `No saved session found` 先查 cwd，不是查会话**：resume 按**当前工作目录**映射的
   project 目录（`~/.deepcode/projects/<cwd-slug>/`）找会话；从别的 workspace 跑就找不到（实测：DSH WORKSPACE
   下找不到，`cd C:\deepcode` 后立即恢复）。会话文件没丢。
@@ -2403,6 +2783,52 @@ harness 无 noop-loop 断路器，「模型说 A 发 B」没有任何门拦；�
   （`.venv/Scripts/pre-commit.exe` 也在）⇒ 门**真的跑了**（10 道全绿），我却先写下「提交时这些门不会跑」。
   **判据 = 读钩子 shim 的 `INSTALL_PYTHON`，或直接看 `git commit` 打印了什么**。通则：凡得出
   「某能力不存在」的结论，先问一句「**我用的是不是它实际用的那个运行时 / 那份配置**」。
+- **用外部 `Stop-Process` 强杀去测计划任务「崩溃自启」⇒ 得到「零重启」的假象**（2026-10-22，
+  模式 49）→ 外部强杀杀的只是任务的 **Exec 子进程**（`pythonw.exe`），Task Scheduler 认为该任务
+  实例**仍在运行**、从未进失败终态，`RestartOnFailure` **根本不触发**（配置明明是对的）。判据 =
+  导出任务 XML 看 `<RestartOnFailure>`（用 `Start-Process schtasks.exe /query /tn ... /xml ONE`，
+  进程数会骗人），别拿进程数/强杀后不重启去断定「自启坏了」。通则：测「崩溃自愈」必须让任务
+  **自己**从内部异常退出进失败终态；`RestartOnFailure` 不重试「启动即退」（配置错误 `return 2`），
+  只重试「跑起来后崩」（`bridge.run()` 抛异常 `return 1`）—— 两类要分开验证。
+- **飞书 bot「进程活着但每条命令都 command failed（NOT_CONNECTED）」**（2026-10-31，模式 50）：
+  app_server 控制 RPC 断连后旧 `_rpc_request` 无自愈、异常被 `handle_message` 兜底吞掉 ⇒ 飞书 ws
+  活着事件照收，但每条命令 100% 失败（僵尸，不是崩溃）。修在 `_rpc_request` 边界：仅
+  `stable_code=NOT_CONNECTED`（provably 未发出）重连 + **单次**重试；RESULT_UNKNOWN 绝不重试
+  （可能已发出，审批类副作用会重复执行）。重连去重用 **identity 比较**（`self._rpc is not dead`）
+  折叠并发 waiter；补账（reconcile + sweep，均幂等）放**锁外**——sweep 自身发 RPC 可重入而
+  `asyncio.Lock` 不可重入。部署三件套：fix mtime > 进程启动时间 ⇒ 必须重启；venv shim + 真解释器
+  = 2 PID 一对，任务进程对 + 孤儿手动进程对全杀再 Start；`Start-ScheduledTask` 不带 `-TaskPath`
+  报 0x80070002（文案指任务定义路径，误导），`LastTaskResult=267009` 是 SCHED_S_TASK_RUNNING
+  正常码不是错误。
+- **飞书审批卡片按钮点了报「出错了，请稍后重试」（200340）但 bridge 日志零记录**（2026-10-31，
+  模式 51）：lark-oapi v1.7.5 `_handle_data_frame` 对 `MessageType.CARD` 帧直接 return——不派发
+  handler、不写 response 帧（上游 issue #126）；飞书客户端等 response 超时 3s 即报 200340。
+  判据 = ws 收到帧但 handler 从未被调用 + bridge 日志零记录。修 = monkey-patch 实例级
+  `_handle_data_frame`，CARD 帧走 `_do_without_validation` 派发 + 构造 Response 写回；
+  非 CARD 帧 delegate 到 original。三条纪律：① SDK 静默丢帧零日志比抛异常更难查；
+  ② monkey-patch 实例级属性是修 SDK bug 的安全模式；③ response 帧必须写回（只派发不写回
+  = 客户端仍超时）。
+- **看到 `git diff` 里旧 hunk/符号消失就断定「rebase 把功能弄丢了、要恢复」**（2026-11-03，
+  模式 54）→ diff 只证明**符号**没了，不证明**行为**没了。恢复前必做行为等价三步：
+  ① 旧 hunk 翻译成不变量清单；② 新基线找保证同一不变量的行（本例 `compactPrefixes` 的
+  `lastSummary` 约束原生提供传递式累积、`selectedIds → compacted:true` 提供退休）；
+  ③ 跑钉住该不变量的测试。跳过核验直接「恢复」= 把旧补丁插回已被上游删除的路径，制造双实现
+  （上游已原生实现同一行为时，恢复是负收益）。
+- **断言能被被测路径之外的来源恒真匹配 ⇒ 断言空转、测试绿零信息**（2026-11-03，模式 54）：
+  `/compacted-summary/` 可被压缩 prompt 模板自身（`prompt.ts` 插值 `SUMMARY_OPEN_TAG`）匹配
+  ⇒ 压缩根本没发生也照样绿。判据 = 先证明「**只有被测行为能产出该字符串**」（拿它 grep 模板、
+  常量、日志头等非被测来源），恒真断言不算证据（同族：marker 计数 ≠ 接线验证，2.9.27③；
+  两套单测都看不见的接缝，2.9.20⑤）。
+- **看到 `deepcode -x` 一次性 resume 正常就断定「会话没坏」**（2026-11-04，模式 55）→
+  `-x` 每个进程都没有 `requestUsageAnchors`，测量走估算（比 provider 真实 prompt 低约 50%），
+  压缩触发条件根本没到，于是**症状在单轮里系统性不可见**；TUI 同一进程第二轮 anchor 建立后才复发。
+  判据 = 同进程连发两轮，或临时把 `autoCompactWindow` 压到当前估算以下强制走压缩路径；
+  「一次性跑通」不是「会话健康」的证据（同族：阈值没到 = 压缩路径一行没执行，2.9.23）。
+- **升级后照抄旧补丁清单 / 按固定文件名打补丁**（2026-11-04，模式 55）→ `@vegamo/deepcode-cli` 0.5.0
+  把代码从 `cli.js` 搬进 `chunks/chunk-<hash>.js`，哈希文件名每次升级都变；旧 v040 / compact-20260919 /
+  skillcatalog 补丁**全部失效**且已被上游原生实现取代（多 provider、摘要回收）。
+  正确姿势 = **按锚点扫描所有 chunk**（脚本内遍历 `chunk-*.js`、命中数 ≠ 1 即 abort），
+  并先在 vanilla 里数「被补的符号还在不在」，而不是无脑重跑历史清单（2.9.26② / 2.9.27① 同族）。
 ---
 
 ## 相关技能
@@ -2417,3 +2843,71 @@ harness 无 noop-loop 断路器，「模型说 A 发 B」没有任何门拦；�
 | `deepcode-cerebellum` | 小脑记忆引擎（沉淀机制依赖其记忆库） |
 
 历史案例明细 → 见 [reference.md](reference.md)。
+
+## 触发范围（完整触发词与场景）
+
+> 以下为原 `description` 全文（2026-11-03 因超出 Agent Skills 1024 字符上限移入正文，内容未删改，仍作为触发判据的补充材料）。
+
+DeepCode 基础设施修复总纲 —— bash/SDK/MCP server/CLI 核心模块/引擎等
+DEEPCODE 自身基础设施的修复方法论 + 强制沉淀更新机制。
+Use when 修复 DeepCode 自身（bash 工具、SDK、MCP server、CLI、引擎）
+报错/崩溃/卡死/死锁，
+or when user says "修一下"/"又挂了"/"报错"/"卡死"/"崩溃"/"死锁"/"假死"/"修复",
+or when a repair needs logging into this skill.
+另含小脑/记忆链路（模式 19~27）：组件自动记忆**静默全丢**（钩子退出码 0 却什么都没写、
+非阻塞钩子把异常吞掉 ⇒ 故障 100% 不可见）、生命周期钩子超时（**先分清"同步阻塞"还是
+"工作太慢"**，后者必须做增量）、配置写死绝对路径在仓库重构后失效导致**整棵 plugin tree
+崩、服务根本起不来**、同一组件多副本分裂（**先分清"刻意隔离"与"漂移残留"**再收敛）、
+守护进程重启留下**子进程孤儿**（名字不含主进程名 ⇒ 杀不到；内存对不上先查 Windows
+Memory Compression）、ollama 驻留/上下文两笔账（全局 `OLLAMA_KEEP_ALIVE` 静默架空调用方
+声明；`num_ctx` 直换 KV cache 显存，**别顺手调大**）、新增数据源塞进共享表导致既有工具被
+**污染**（套件全绿也测不出）、给结果加"预算/裁剪层"（默认值必须逐字节回退旧行为）、
+门禁报红**先定性**（判据 = 检查器的输入集合）、**门禁"在磁盘上"却"不在仓库里"**
+（钩子/落点从未被 git 跟踪 ⇒ 新克隆上等于没有门，本机也可能从未真正执行过）、
+`text=True` 按 locale 解码（cp936）⇒ 含中文的 `git diff` 管道即崩、
+**报错路径的编码崩溃**（`errors="replace"` 产出的 `\ufffd` 再被 GBK 控制台打印 ⇒
+崩在"报告门失败"那行，**失败本身不可见**）。
+Use when 用户说 "记忆没沉淀"/"小脑失忆"/"没有记忆"/"钩子没生效"/"钩子不报错但没效果"/
+"会话开始很慢"/"钩子超时"/"DSH 起不来"/"plugin tree failed"/"启动失败"/
+"内存占用高"/"找不到占内存的程序"/"内存没释放"/"不是说常驻吗"/"常驻显存"/
+"改了配置没生效"/"重启了还是老行为"、**检索结果被污染**、**新增字段后旧行为变了**、
+**门禁红不知是不是自己搞的**、**钩子报错/门禁从没跑过**、**skill apply 被门控拦下/回滚了**，or when 同一组件搜出多份副本、多个 DB 时，
+或 **canonical 改完别的宿主还是旧行为**。另含**独立评审执行坑**（reasoning 模型把 max_tokens
+全烧在思考上 ⇒ 报告为空；加大预算又撞 MCP 60s 超时，要直连 + flash）。
+另含 **Windows ACL 加固把自己锁在门外**（模式 40：`icacls <目录> /inheritance:r` 会**传播到子项** ⇒
+只由继承 ACE 组成的子文件被剥成 **0 个 ACE**、连属主都打不开，Node 在 Windows 把它报成
+`EPERM: operation not permitted, open`，于是 `/MODEL` 选模型即整进程崩）：
+当用户说 "EPERM"/"operation not permitted"/"选模型就崩"/"文件打不开"/"ACL 坏了" 时使用。
+另含 **CLI 上下文/用量泄漏**（模式 36：压缩修好了一类累积消息、却修不到被 `continue` 保护的
+**第二类** —— 技能目录 `meta.skillCatalog` 由纯并集驱动、只增不减，实测某会话每次请求有半数
+上下文是重复目录）：当用户说 "token 消耗异常"/"用量突然翻倍"/"上下文压不下去"/
+"会话越跑越贵"/"是不是被盗用了"/"为啥这么费 token" 时使用。
+另含**构建产物过期**（模式 41：CRC/RECORD/哈希自检全绿 ≠ 内容现行 —— 判据是产物↔源树逐文件
+sha256 对账；wheel/镜像/部署副本可以是很久以前的构建，线上走源码执行时**无症状**）：当用户说
+"产物是不是有问题"/"wheel 过期"/"装出来是旧版"/"少了好多模块"/"构建产物没坏吧" 时使用。另含**前缀缓存
+churn**（模式 42）：易变块（日期/模型/pwd/env、技能目录）坐在请求前缀头部，一次重写烧掉整段缓存
+（实测 churned≈50K token/次、单请求成本当量 2.08× 于无缓存）——当用户说 "缓存不生效"/"prompt cache
+一直 miss"/"切个模型就变贵"/"请求成本突然翻倍"/"前缀抖动" 时使用。
+另含 **bsk 交还面板/「按住确认」门禁**（模式 43：事件撤销队列计数不平衡 + 粘性抑制 ⇒ UI 100% 隐藏零报错；
+settle 只认 keyup ⇒ 误击必过；`[elapsed]` 证据标签 + usage 层可疑线）：当用户说 "交还面板不见了"/"弹窗不显示"/
+"误击就交还"/"按住没反应"/"request-help"/"handoff 面板"/"控制权交还" 时使用。
+另含 **run-lease holder 便条/锁文件状态**（模式 45：Windows `LockFileEx` 强制区域锁吞掉锁文件
+读写 ⇒ holder 便条从没落盘、`run_holder()` 恒空、同进程排队回合报 "session is being run by another
+process"，POSIX 建议锁下 Linux CI 全绿）：当用户说 "being run by another process"/"run_holder
+为空"/"锁文件写不进去"/"Windows 红 Linux 绿"/"holder 便条" 时使用。
+另含 **服务 detached 启动弹出 Windows Terminal 窗口**（模式 46：`DETACHED_PROCESS` 服务无 console
+⇒ 后代 spawn 分配新可见 console ⇒ 每 spawn 一弹；`CREATE_NO_WINDOW` 隐藏 console 全后代继承 = 0 弹；
+两 flag 不可叠加）：当用户说 "WT 弹窗"/"终端窗口闪"/"窗口闪烁"/"Windows Terminal 弹出"/
+"跑测试一直弹窗"/"控制台窗口闪现" 时使用。
+另含 **一条缺 `name` 的 tool_call 毒死整个会话**（模式 47：会话 jsonl 里持久化的 assistant `tool_calls[i].function.name=null`，请求逐字回放 ⇒ 每次都被 API 拒 `400/422 missing field name`，该会话永不回话、换模型无效、新会话却正常）：当用户说 "resume 后不回话"/"会话卡住转圈"/"missing name"/"missing field name"/"换个模型也不行"/"这个会话停了" 时使用。
+另含 **飞书 bot 收不到消息/发消息没反应**（模式 48：长连接 ws ESTABLISHED + keepalive pong 正常 + 消息服务端 API 可查 + 白名单命中，但 `im.message.receive_v1` 事件**零投递**且零报错零警告——飞书服务端静默丢弃；判别铁证 = card.action.trigger 能到而消息事件不到 ⇒ 缺后台「事件与回调」`im.message.receive_v1` 订阅 + `im:message.p2p_msg:readonly` 权限 + **改配置必须「版本管理与发布」发版才生效**）：当用户说 "发消息没有反应"/"bot 没反应"/"飞书机器人不回话"/"收到消息但没处理"/"审批机器人没反应"/"事件收不到" 时使用。
+另含 **计划任务 `RestartOnFailure`「测不到重启」≠ 自启失效**（模式 49：用外部 `Stop-Process -Force` 杀 bridge 去测自启是**方法错误**——Task Scheduler 视任务实例仍在运行、从未进失败终态，`RestartOnFailure` 根本不触发；真实只有两种退出——配置错误 `return 2` 启动即退**不重试**、运行期崩溃 `return 1` 才是该机制针对的失败，且 `lark.ws.Client` 在 daemon 线程无进程内重连、主 `run()` 崩即全灭）：当用户说 "bridge 挂了"/"审批机器人没起来"/"自启没生效"/"重启没生效"/"服务死了不会自己拉起"/"杀掉后不重启"/"崩溃自愈" 时使用。
+另含 **飞书 bot「进程活着但每条命令都失败」：app_server RPC 断连无自愈的僵尸 bridge**（模式 50：ws 长连接活着、事件照收，但控制 RPC 已断，`RpcError NOT_CONNECTED` 被 `handle_message` 兜底吞掉只记一条 "command failed"，此后每条命令全灭；修 = `_rpc_request` 只对 `stable_code=NOT_CONNECTED`（provably 未发出）重连+**单次**重试，RESULT_UNKNOWN 原样上抛防审批重复执行；重连去重用 identity 比较折叠并发 waiter，补账放锁外因 `asyncio.Lock` 不可重入）：当用户说 "NOT_CONNECTED"/"Service disconnected"/"command failed"/"审批没反应"/"机器人不回话但进程还在"/"发消息没反应但进程还活着" 时使用。
+另含 **lark-oapi SDK 静默丢弃 CARD 帧导致审批按钮 200340**（模式 51：`_handle_data_frame` 对 `MessageType.CARD` 直接 return 不派发 handler 不写 response 帧，飞书客户端超时 3s 后显示"出错了，请稍后重试"（error 200340）；修 = monkey-patch `_handle_data_frame`，CARD 帧走 `_do_without_validation` 派发 handler + 构造 Response 帧写回）：当用户说 "200340"/"出错了请稍后重试"/"点 APPROVE 没反应"/"卡片按钮点了没反应"/"审批卡片超时"/"CARD frame" 时使用。
+另含 **中央敏感路径 denylist 被 `file:` URL 形态参数整类绕过**（模式 52：路径型参数提取靠**键名** `_PATH_KEY`（path/file/…/cwd）没有 `url`，且 `_normalize_path` 不剥 `file:` scheme ⇒ `Path("file:///…")` 被当 cwd 相对字面量、26 个凭据 pattern 一个都不命中；修 = **值形状嗅探**——任何键下以 `file:` 开头的字符串都当路径检查（**刻意不加 `url` 键**：fnmatch `*` 跨分隔符 ⇒ `https://…/.env` 会被误拒，朴素方案已被实测证伪）+ `_strip_file_scheme`（urlparse + unquote 防 `%69d_rsa` 百分号编码 + 非本地 netloc 转 UNC + Windows 盘符形态）+ 正负对照成对回归）：当用户说 "file://" 读本地文件/敏感路径被读走/.ssh id_rsa/.env 被 fetch/路径 denylist 绕过/权限放行了不该放的路径 时使用。
+另含 **rebase/升级后怀疑「本地成果丢了」的核验与恢复决策**（模式 54：`git diff` 显示旧 hunk/符号消失
+≠ 行为丢失——先把旧 hunk 翻译成不变量清单、在新基线找保证同一不变量的行、跑钉住它的测试，三步核验
+再决定要不要恢复；同轮排除**断言空转**——断言字符串可能被被测路径之外的来源恒真匹配）：当用户说
+"rebase 后功能没了"/"升级后补丁没了"/"核对旧分支改动还在不在"/"cumulative compaction 丢了没"/
+"帮我恢复被 rebase 丢掉的代码"/"diff 里符号没了" 时使用。
+另含 **长会话升级后压缩失败、resume 再也发不出消息**（模式 55：0.5.0 压缩 `retain`尾部越冲 ⇒ 可压前缀塌成几十 tok ⇒ “must reduce” 恒失败、每轮先压缩再抛错；`-x` 单轮无 usage anchor走估算所以假绿，TUI 同进程第二轮才复发）：当用户说 "Compaction did not reduce"/"压缩失败"/"会话无法延续"/"压缩后发不出消息"/"resume 卡死"/"上下文压缩出了故障" 时使用。
