@@ -36,6 +36,12 @@ ignore = ["E402"]
 # 清债另开一次可评审的提交。
 ".deepcode/hooks/*.py" = ["ALL"]
 ".dsh/cerebellum-scheduler/scheduler.py" = ["ALL"]
+# Fork-imported skills (merge 23cfee41, .deepcode/skills/*): pinned,
+# provenance-tracked code in the same class as core/skills/builtin/** — lint
+# the host around them without silently rewriting vendor workflows. agent.py
+# carries 56 findings and must stay byte-identical to master's copy; any
+# debt cleanup is its own reviewable commit (same policy as .deepcode/hooks).
+".deepcode/skills/**" = ["ALL"]
 
 [tool.check-manifest]
 # The Python sdist contains the shared Agent runtime and CLI. Desktop, tests,
