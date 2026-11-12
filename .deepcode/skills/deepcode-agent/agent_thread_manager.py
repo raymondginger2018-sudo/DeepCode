@@ -28,7 +28,7 @@ DeepCode Agent Thread Manager — Agent 线程派生系统
 
   # Python 嵌入
   from agent_thread_manager import AgentThreadManager
-  mgr = AgentThreadManager("F:/DEEPCODE/database.db")
+  mgr = AgentThreadManager("C:/DEEPCODE/database.db")
   thread_id = mgr.spawn("analyze code", agent_type="researcher")
 """
 

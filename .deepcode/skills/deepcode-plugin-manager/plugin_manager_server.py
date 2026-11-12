@@ -12,7 +12,7 @@ Plugin Manager MCP Server
 注册到 .mcp.json:
   "deepcode-plugin-manager": {
     "command": "python",
-    "args": ["F:/DEEPCODE/.deepcode/skills/deepcode-plugin-manager/plugin_manager_server.py"]
+    "args": ["C:/DEEPCODE/.deepcode/skills/deepcode-plugin-manager/plugin_manager_server.py"]
   }
 """
 

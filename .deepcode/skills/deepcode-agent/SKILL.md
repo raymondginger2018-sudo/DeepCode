@@ -79,7 +79,7 @@ python agent.py export
 "deepcode-agent": {
   "command": "python",
   "args": [
-    "F:/DEEPCODE/.deepcode/skills/deepcode-agent/agent.py",
+    "C:/DEEPCODE/.deepcode/skills/deepcode-agent/agent.py",
     "--mcp"
   ]
 }
@@ -139,7 +139,7 @@ python agent_thread_manager.py stats
 ```json
 "deepcode-agent-threads": {
   "command": "python",
-  "args": ["F:/DEEPCODE/.deepcode/skills/deepcode-agent/agent_thread_manager.py", "--mcp"]
+  "args": ["C:/DEEPCODE/.deepcode/skills/deepcode-agent/agent_thread_manager.py", "--mcp"]
 }
 ```
 
@@ -268,7 +268,7 @@ curl -X POST http://127.0.0.1:8088/execute \
 ```json
 "deepcode-agent-sdk": {
   "command": "python",
-  "args": ["F:/DEEPCODE/.deepcode/skills/deepcode-agent/agent_sdk_server.py", "--mcp"],
+  "args": ["C:/DEEPCODE/.deepcode/skills/deepcode-agent/agent_sdk_server.py", "--mcp"],
   "env": { "DEEPSEEK_API_KEY": "${DEEPSEEK_API_KEY}" }
 }
 ```

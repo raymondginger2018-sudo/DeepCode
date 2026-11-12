@@ -47,6 +47,6 @@ python telemetry.py demo
 ```json
 "deepcode-telemetry": {
   "command": "python",
-  "args": ["F:/DEEPCODE/.deepcode/skills/deepcode-telemetry/telemetry.py", "--mcp"]
+  "args": ["C:/DEEPCODE/.deepcode/skills/deepcode-telemetry/telemetry.py", "--mcp"]
 }
 ```

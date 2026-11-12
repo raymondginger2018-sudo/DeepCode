@@ -36,6 +36,6 @@ python starlark_engine.py demo
 ```json
 "deepcode-starlark": {
   "command": "python",
-  "args": ["F:/DEEPCODE/.deepcode/skills/deepcode-starlark/starlark_engine.py", "--mcp"]
+  "args": ["C:/DEEPCODE/.deepcode/skills/deepcode-starlark/starlark_engine.py", "--mcp"]
 }
 ```
