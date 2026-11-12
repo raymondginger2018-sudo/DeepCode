@@ -34,6 +34,9 @@ def _rules_for(line: str) -> list[str]:
         r"C:\DS-HARNESS\.dsh",
         r'profile = "C:\Users\Some User\AppData\Roaming"',
         "/f/DEEPCODE/core",
+        # file:// keeps matching: the slash before the drive segment is a
+        # plain slash, not a word character, so the boundary still holds.
+        "open file:///f/DEEPCODE/notes.md",
     ],
 )
 def test_local_layout_is_flagged(line):
@@ -49,6 +52,13 @@ def test_local_layout_is_flagged(line):
         "see docs/PR8-Claude-Code-Improvements-Schematic.md",
         "a purely ordinary line of prose",
         "",
+        # Badge/CDN URLs: the version segment of the PyPI badge looks like an
+        # msys mount when the slash is read out of context. Regression: these
+        # four README lines blocked the fork-to-master merge (2026-11-11).
+        '<img src="https://img.shields.io/pypi/v/deepcode-hku.svg">',
+        '<a href="https://pypi.org/project/deepcode-hku/">pkg</a>',
+        # A remote URL path is not this machine either.
+        "docs live at https://host.example/f/DEEPCODE/pages",
     ],
 )
 def test_ordinary_content_is_not_flagged(line):

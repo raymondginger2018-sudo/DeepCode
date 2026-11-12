@@ -2,7 +2,7 @@
 
 - **日期**: 2026-09-13
 - **来源材料**: CS146S Week 8「Background Agents」（async cloud agents / fleets of parallel agents / issue→PR pipelines via Slack/Linear/GitHub）；https://themodernsoftware.dev/fall2025
-- **落地对象**: C:\deepcode
+- **落地对象**: 本仓库
 - **性质**: 就绪位（默认关，**本次无任何运行时改动**）
 
 ---

@@ -51,7 +51,14 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "msys-workspace",
-        re.compile(r"/[a-z]/(?:deepcode|DS-HARNESS)\b", re.IGNORECASE),
+        # The lookbehind requires a boundary before the slash, so a URL path
+        # segment does not match: the PyPI badge URL carries ``pypi/v/`` plus
+        # ``deepcode-hku`` and reads as a mount point only when the slash is
+        # taken out of context. A real msys path follows whitespace, a quote,
+        # ``=`` or the line start and still matches; ``file://`` URLs also
+        # still match, because there the drive segment is preceded by a plain
+        # slash rather than a word character.
+        re.compile(r"(?<![\w.])/[a-z]/(?:deepcode|DS-HARNESS)\b", re.IGNORECASE),
     ),
 )
 

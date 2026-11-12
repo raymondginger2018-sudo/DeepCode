@@ -3,7 +3,7 @@
 - **日期**: 2026-09-13
 - **来源**: CS146S Week 9「MCP portals / LLM gateways / 成本治理」
   （themodernsoftware.dev；见 `.deepcode/skills/paper-radar/2026-09-13-cs146s-study.md`）
-- **落地对象**: `C:\deepcode`（DEEPCODE）
+- **落地对象**: 本仓库（DEEPCODE）
 - **性质**: **就绪位（readiness slot）** —— 本文件只登记设计与缺口，
   **默认关，本次不改运行时、不改 `mcp_servers_canonical.json`、不开任何网络入口**。
 

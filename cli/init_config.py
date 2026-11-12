@@ -78,7 +78,7 @@ def _launch_hint() -> str:
         return (
             f"Configuration directory: {home}. To relocate it, set "
             f"{DEEPCODE_HOME_ENV}, for example: "
-            f"setx {DEEPCODE_HOME_ENV} D:\\deepcode"
+            f"setx {DEEPCODE_HOME_ENV} D:\\apps\\deepcode"
         )
     return (
         f"Configuration directory: {home}. To relocate it, export "
