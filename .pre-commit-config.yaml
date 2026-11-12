@@ -15,8 +15,11 @@ repos:
       - id: ruff-format
         # Keep byte-stable legacy client/kernel files outside the Desktop
         # rebuild. New and actively modified architecture code is formatted.
+        # Fork-imported skills stay byte-stable too — provenance rationale in
+        # pyproject [tool.ruff.lint.per-file-ignores] (avoids reformat-drift
+        # against master's copies of the same files).
         exclude: >-
-          ^(cli/mcp_server\.py|tools/code_indexer\.py|workflows/agents/code_implementation_agent\.py|workflows/agents/memory_agent_concise\.py|\.deepcode/hooks/[^/]+\.py|\.dsh/cerebellum-scheduler/scheduler\.py)$
+          ^(cli/mcp_server\.py|tools/code_indexer\.py|workflows/agents/code_implementation_agent\.py|workflows/agents/memory_agent_concise\.py|\.deepcode/hooks/[^/]+\.py|\.dsh/cerebellum-scheduler/scheduler\.py|\.deepcode/skills/.*\.py)$
 
   - repo: https://github.com/mgedmin/check-manifest
     rev: "0.49"
