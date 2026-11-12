@@ -1,0 +1,68 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: trailing-whitespace
+      - id: end-of-file-fixer
+      - id: requirements-txt-fixer
+
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.15.21
+    hooks:
+      - id: ruff
+        args: [--fix, --ignore=E402]
+      - id: ruff-format
+        # Keep byte-stable legacy client/kernel files outside the Desktop
+        # rebuild. New and actively modified architecture code is formatted.
+        exclude: >-
+          ^(cli/mcp_server\.py|tools/code_indexer\.py|workflows/agents/code_implementation_agent\.py|workflows/agents/memory_agent_concise\.py|\.deepcode/hooks/[^/]+\.py|\.dsh/cerebellum-scheduler/scheduler\.py)$
+
+  - repo: https://github.com/mgedmin/check-manifest
+    rev: "0.49"
+    hooks:
+      - id: check-manifest
+        stages: [manual]
+
+  - repo: https://github.com/rhysd/actionlint
+    rev: v1.7.12
+    hooks:
+      - id: actionlint
+
+  # Local DEEPCODE guards (root hygiene, 2026-09-06).
+  - repo: local
+    hooks:
+      - id: scan-secrets
+        name: scan-secrets
+        entry: python scripts/scan_secrets.py --staged
+        language: system
+        pass_filenames: false
+        stages: [pre-commit, pre-push]
+      - id: check-file-sizes
+        name: check-file-sizes
+        entry: python scripts/check_file_sizes.py
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
+      # Skill/harness dependency layer (2026-09-13). The audit is cheap and only runs
+      # on files that can change the answer; pre-existing mirror asymmetry and pin debt
+      # warn, while a NEW hygiene violation (skill dir without SKILL.md, SKILL.md
+      # without name/description, duplicate names) fails the commit.
+      - id: skill-audit
+        name: skill-audit
+        entry: python scripts/skill_audit.py
+        language: system
+        pass_filenames: false
+        files: ^(\.deepcode/skills/|core/skills/builtin/|mcp_servers_canonical\.json|\.skill-audit-baseline$)
+        stages: [pre-commit]
+      # Local-path hygiene. DEEPCODE contributes upstream (HKUDS/DeepCode), and
+      # an absolute path from this machine names the user account and the
+      # private fork's layout. Not a security boundary — a deliberate scrub of
+      # our own traces, the small version of what a product should do before
+      # anything leaves the building.
+      - id: check-local-paths
+        name: check-local-paths
+        entry: python scripts/check_local_paths.py --staged
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]

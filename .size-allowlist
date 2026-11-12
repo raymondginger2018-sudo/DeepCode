@@ -1,0 +1,28 @@
+# Known oversized files (repo debt). Remove a line once the file is
+# split below the limit. Regenerate with:
+#   python scripts/check_file_sizes.py --write-allowlist
+core/mcp_servers/router_mcp_server.py  # 2335 [2026-09-18: HEAD 既有债务，非本轮引入；已在 HEAD 上就超限，先记录后拆。2026-09-27: 接入小米官网 MiMo 通道 +25 行，拆分债继续挂账]
+core/application/turn_service.py  # 2068
+workflows/agent_orchestration_engine.py  # 2065
+core/agent_runtime/runner.py  # 2021
+workflows/agents/memory_agent_concise.py  # 1878
+core/application/workflow_service.py  # 1791
+tests/application/test_automation_goal_runs.py  # 1746
+tools/document_segmentation_server.py  # 1669
+tests/app_server/test_server.py  # 1584
+core/application/thread_service.py  # 1556
+core/application/automation_service.py  # 1457
+tests/test_tui.py  # 1447
+app_server/dispatcher.py  # 1392
+core/persistence/migrations.py  # 1382
+prompts/code_prompts.py  # 1360
+tools/code_indexer.py  # 1327
+tools/code_implementation_server.py  # 1303
+tests/application/test_turn_service.py  # 1300
+core/providers/openai_compat.py  # 1254
+tools/pdf_downloader.py  # 1203
+core/config.py  # 1275 [2026-10-07: HKUDS v2.3.0 merge 上游侧增长（pre-merge 1068 行），先记录后拆]
+core/events/session.py  # 1248 [2026-10-07: HKUDS v2.3.0 merge 新增的上游文件，先记录后拆]
+cli/tui/app.py  # 1346 [HKUDS v2.3.1 merge 带入的上游 TUI 文件，先记录后拆]
+core/sessions/store.py  # 1208 [2026-10-18: upstream/main merge 上游 run-lease 增长（pre-merge 1038 行），先记录后拆]
+core/mcp_servers/token_saver_mcp_server.py  # 1248 [2026-10-18: HEAD 版 1005 行合规，ruff-format 强制重排长行后 1248（无新增逻辑），先记录后拆]

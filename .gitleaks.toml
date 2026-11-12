@@ -1,0 +1,54 @@
+# Gitleaks 配置（repo 侧，随 PR 一起走 ⇒ 本地与 CI 读同一份真相源）
+#
+# 为什么存在：
+#   tests/test_skill_scan.py 是**密钥扫描器自己的测试语料**。它的 SKILL_SECRET_* /
+#   SKILL_SECRET_PRIVATE_KEY 样本必须是字面量，否则扫描器正则"匹配不到任何东西"——
+#   而那和"扫得很干净"长得一模一样（见该文件 docstring 的不变量 1：开发期把
+#   private-key 规则里的 \s+ 删掉，整个语料库照样 PASS，而树里正躺着两把真 PEM key）。
+#   这些值全是占位串，不是真凭据：
+#     sk-abcdefghijklmnopqrstuvwxyz / sk-ant-api03-abcdefghijklmnopqrst /
+#     ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij / xoxb-1234567890abcdefghij /
+#     AKIAIOSFODNN7EXAMPLE（AWS 文档里的示例 key）/ 截断的假 PEM 头。
+#   该文件的既有约定是行尾 `# deepcode-scan-ignore`（scripts/scan_secrets.py 认这个），
+#   gitleaks 不认这套约定，故在此按**路径**豁免。
+#
+# 为什么按路径而不是 fingerprint：
+#   fingerprint 绑定 commit hash（2e0ba15:...:72 这种）。PR 一旦 rebase/squash/改行号，
+#   指纹就失效 ⇒ CI 又红，且红得很隐蔽（本地不复现）。路径豁免对重排免疫。
+#
+# 2026-10-18 追加两处（同类理由，逐条给依据，不加"裸一行"）：
+#   1) tests/test_scan_secrets.py —— 与 test_skill_scan.py 同性质：**密钥扫描器自己的
+#      单测语料**。第 110 行是一枚 JWT 规则夹具，行尾同样写 `# deepcode-scan-ignore`
+#      （scripts/scan_secrets.py 认这套约定，gitleaks 不认）。按**路径**豁免，与既有
+#      夹具文件同一条款，不新开"按 fingerprint"的口子。
+#   2) core/mcp_servers/router_mcp_server.py 第 146 行 —— 这是**产品代码**，故不按
+#      路径整文件豁免（整文件豁免会把该文件里将来真出现的 key 一起放行）。命中的只是
+#      `FREETOKEN_MODEL = "Qwen3.6-35B-A3B-NVFP4"` 这一**模型名常量**：它形似高熵
+#      API key 触发 generic-api-key，实为模型标识符。用一条**精确到该赋值行**的正则
+#      豁免，只放行这个常量声明；同文件里任何别的字符串（真 key）都匹配不上，照抓。
+#
+# 边界（防止这张豁免被当成万能通行证）：
+#   路径豁免仅限上面列出的三个**扫描器/脱敏测试夹具**文件；产品代码一律走第 2 条那种
+#   "窄正则"，不做整文件路径豁免。useDefault = true 保证上游/内置规则集一条不少，
+#   其余文件照报。真凭据若出现在别处一律会被抓到。
+#   要放宽这里的范围，请连同理由一起改，别只加一行 paths。
+
+title = "deepcode gitleaks config"
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "扫描器/脱敏测试语料（占位串、夹具 JWT，非真凭据）"
+paths = [
+  '''tests/test_skill_scan\.py''',     # 扫描器测试语料（占位串）
+  '''tests/test_redaction\.py''',      # 脱敏测试语料（第37行: Values are synthetic）
+  '''tests/test_scan_secrets\.py''',   # 扫描器单测语料（第110行 JWT 夹具，行尾 deepcode-scan-ignore）
+]
+
+[[allowlists]]
+description = "router_mcp_server.py:146 的 FREETOKEN_MODEL 是模型名常量，非 API key（形似高熵串触发 generic-api-key）"
+regexes = [
+  # gitleaks 的 allowlist 正则匹配的是 Secret（引号内的值本身），不是整行 Match。
+  # 故这里只锚定模型名这一段字面量：同文件/全树任何真 key 都不含它，照抓不误。
+  '''Qwen3\.6-35B-A3B-NVFP4''',
+]
