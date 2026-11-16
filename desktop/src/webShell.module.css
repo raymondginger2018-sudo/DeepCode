@@ -9,9 +9,9 @@
   display: flex;
   align-items: center;
   gap: 16px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--border-subtle);
-  font-size: 12px;
+  padding: 0 12px 0 16px;
+  color: var(--text-tertiary);
+  font-size: var(--text-2xs);
 }
 .bar button {
   margin-left: auto;
@@ -61,14 +61,52 @@
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
 }
+.browser {
+  margin-top: 12px;
+  max-height: min(320px, 40dvh);
+  overflow-y: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--surface-shell);
+}
+.dialog .browser button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.dialog .browser button:hover,
+.dialog .browser button:focus-visible {
+  background: var(--surface-hover);
+}
+.dialog .browserNote {
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--text-secondary);
+}
 .dialog footer {
   display: flex;
   justify-content: flex-end;
   gap: 12px;
   margin-top: 24px;
 }
-.dialog button,
 .bar button {
+  padding: 3px 8px;
+  border-radius: var(--radius-xs);
+  color: var(--text-secondary);
+  font-size: var(--text-2xs);
+}
+.bar button:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+.dialog button {
   padding: 5px 10px;
   border: 1px solid var(--border-subtle);
   border-radius: 5px;

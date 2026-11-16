@@ -31,13 +31,14 @@ from core.application.views import (
     artifact_view,
     automation_run_view,
     automation_view,
+    directory_listing_view,
     event_view,
     file_content_view,
     file_diff_view,
     file_entry_view,
     git_status_view,
     goal_outcome_view,
-    hook_info_view,
+    hook_discovery_view,
     item_view,
     mcp_inventory_view,
     mcp_oauth_flow_view,
@@ -71,6 +72,7 @@ from core.domain.execution_security import ExecutionAccessPreset
 from core.domain.message_provenance import ClientSurface
 from core.domain.project import TrustState
 from core.domain.thread import ThreadMode
+from core.domain.thread_goal import KEEP_TIME_BUDGET, GoalCheck
 from core.skills.models import MAX_SELECTED_SKILLS, SkillScope
 from core.version import __version__
 
@@ -224,6 +226,7 @@ class Dispatcher:
             rpc_methods.PROJECT_READ: self._project_read,
             rpc_methods.PROJECT_UPDATE: self._project_update,
             rpc_methods.PROJECT_REMOVE: self._project_remove,
+            rpc_methods.DIRECTORY_LIST: self._directory_list,
             rpc_methods.SETTINGS_READ: self._settings_read,
             rpc_methods.SETTINGS_UPDATE: self._settings_update,
             rpc_methods.PROVIDER_LIST: self._provider_list,
@@ -250,6 +253,7 @@ class Dispatcher:
             rpc_methods.PLUGINS_SET_ENABLED: self._plugins_set_enabled,
             rpc_methods.PLUGINS_REMOVE: self._plugins_remove,
             rpc_methods.HOOKS_LIST: self._hooks_list,
+            rpc_methods.HOOKS_APPROVE: self._hooks_approve,
             rpc_methods.MCP_LIST: self._mcp_list,
             rpc_methods.MCP_UPSERT: self._mcp_upsert,
             rpc_methods.MCP_REMOVE: self._mcp_remove,
@@ -289,6 +293,8 @@ class Dispatcher:
             rpc_methods.THREAD_GOAL_RESUME: self._thread_goal_resume,
             rpc_methods.THREAD_GOAL_CONTINUE: self._thread_goal_continue,
             rpc_methods.THREAD_GOAL_CLEAR: self._thread_goal_clear,
+            rpc_methods.THREAD_GOAL_CHECKS_CONFIRM: self._thread_goal_checks_confirm,
+            rpc_methods.THREAD_GOAL_CHECKS_DISMISS: self._thread_goal_checks_dismiss,
             rpc_methods.TURN_START: self._turn_start,
             rpc_methods.TURN_ENQUEUE: self._turn_enqueue,
             rpc_methods.TURN_STEER: self._turn_steer,
@@ -419,6 +425,13 @@ class Dispatcher:
             trust_state=trust,
         )
         return {"project": project_view(project)}
+
+    def _directory_list(self, params: Params) -> dict[str, Any]:
+        params.only("path")
+        listing = self.application.projects.list_directories(
+            params.string("path", required=False, allow_empty=True)
+        )
+        return directory_listing_view(listing)
 
     def _project_read(self, params: Params) -> dict[str, Any]:
         params.only("projectId")
@@ -697,11 +710,15 @@ class Dispatcher:
     def _hooks_list(self, params: Params) -> dict[str, Any]:
         params.only("projectId")
         discovery = self.application.extensions.hooks(str(params.string("projectId")))
-        return {
-            "hooks": [hook_info_view(hook) for hook in discovery.hooks],
-            "warnings": list(discovery.warnings),
-            "truncated": discovery.truncated,
-        }
+        return hook_discovery_view(discovery)
+
+    def _hooks_approve(self, params: Params) -> dict[str, Any]:
+        params.only("projectId", "digest")
+        discovery = self.application.extensions.approve_hooks(
+            str(params.string("projectId")),
+            str(params.string("digest")),
+        )
+        return hook_discovery_view(discovery)
 
     def _mcp_list(self, params: Params) -> dict[str, Any]:
         params.only("projectId")
@@ -1230,12 +1247,25 @@ class Dispatcher:
     def _thread_goal_get(self, params: Params) -> dict[str, Any]:
         params.only("threadId")
         thread_id = str(params.string("threadId"))
-        goal, outcome = self.application.goals.read_with_outcome(thread_id)
+        goals = self.application.goals
+        goal, outcome = goals.read_with_outcome(thread_id)
+        settled = goal is None or goals.execution_settled(goal, outcome)
+        if settled and goal is not None:
+            # The deciding Turn may have settled after the read above: read
+            # again so a settled answer comes with the usage it settled.
+            again, again_outcome = goals.read_with_outcome(thread_id)
+            if (
+                again is not None
+                and again.id == goal.id
+                and again.status is goal.status
+                and (again_outcome.decided_by_turn_id if again_outcome else None)
+                == (outcome.decided_by_turn_id if outcome else None)
+            ):
+                goal, outcome = again, again_outcome
         return {
             **self._goal_view(goal, outcome),
-            "executionSettled": (
-                goal is None or self.application.goals.execution_settled(goal, outcome)
-            ),
+            "reviews": list(goals.read_reviews(thread_id, goal)),
+            "executionSettled": settled,
         }
 
     def _thread_goal_set(self, params: Params) -> dict[str, Any]:
@@ -1246,9 +1276,17 @@ class Dispatcher:
             "skills",
             "expectedGoalId",
             "start",
+            "checks",
+            "timeBudgetSeconds",
         )
         thread_id = str(params.string("threadId"))
         existing = self.application.goals.read(thread_id)
+        checks = _goal_checks(params) if "checks" in params.values else ()
+        if existing is not None and "checks" in params.values:
+            raise InvalidParams(
+                "checks can be set only when creating a Goal; use "
+                "thread/goal/checks/confirm"
+            )
         expected_goal_id = (
             params.nullable_string("expectedGoalId")
             if "expectedGoalId" in params.values
@@ -1279,6 +1317,13 @@ class Dispatcher:
             if existing is not None
             else None
         )
+        time_budget = (
+            params.optional_integer(
+                "timeBudgetSeconds", minimum=1, maximum=2_147_483_647
+            )
+            if "timeBudgetSeconds" in params.values
+            else KEEP_TIME_BUDGET
+        )
         start = params.boolean("start", default=True)
         if existing is None:
             if expected_goal_id is not None:
@@ -1290,6 +1335,10 @@ class Dispatcher:
                 objective=objective,
                 token_budget=token_budget,
                 skill_ids=skills,
+                checks=checks,
+                time_budget_seconds=(
+                    None if time_budget is KEEP_TIME_BUDGET else time_budget
+                ),
                 start=start,
                 client_surface=self.client_surface,
             )
@@ -1304,6 +1353,7 @@ class Dispatcher:
                 objective=objective,
                 token_budget=token_budget,
                 skill_ids=skills,
+                time_budget_seconds=time_budget,
                 continue_work=start,
                 client_surface=self.client_surface,
             )
@@ -1360,11 +1410,34 @@ class Dispatcher:
         )
         return {"goal": None, "outcome": None}
 
+    def _thread_goal_checks_confirm(self, params: Params) -> dict[str, Any]:
+        params.only("threadId", "expectedGoalId", "checks")
+        thread_id = str(params.string("threadId"))
+        self.application.goals.confirm_checks(
+            thread_id,
+            expected_goal_id=str(params.string("expectedGoalId")),
+            checks=_goal_checks(params),
+        )
+        return self._goal_result(thread_id)
+
+    def _thread_goal_checks_dismiss(self, params: Params) -> dict[str, Any]:
+        params.only("threadId", "expectedGoalId")
+        thread_id = str(params.string("threadId"))
+        self.application.goals.dismiss_proposed_checks(
+            thread_id,
+            expected_goal_id=str(params.string("expectedGoalId")),
+        )
+        return self._goal_result(thread_id)
+
     def _goal_result(self, thread_id: str) -> dict[str, Any]:
         # Read back after the change, Goal and outcome together: a Turn may
         # settle as soon as the change commits, and pairing the changed Goal
         # with that Turn's outcome would describe no state that existed.
-        return self._goal_view(*self.application.goals.read_with_outcome(thread_id))
+        goal, outcome = self.application.goals.read_with_outcome(thread_id)
+        return {
+            **self._goal_view(goal, outcome),
+            "reviews": list(self.application.goals.read_reviews(thread_id, goal)),
+        }
 
     @staticmethod
     def _goal_view(goal, outcome) -> dict[str, Any]:
@@ -1782,3 +1855,26 @@ class Dispatcher:
             "items": [item_view(item) for item in snapshot.items],
             "artifacts": [artifact_view(artifact) for artifact in snapshot.artifacts],
         }
+
+
+def _goal_checks(params: Params) -> tuple[GoalCheck, ...]:
+    """A checklist from request parameters: ``[{requirement, command?}]``."""
+
+    value = params.values.get("checks")
+    if not isinstance(value, list):
+        raise InvalidParams("checks must be an array")
+    checks: list[GoalCheck] = []
+    for entry in value:
+        if not isinstance(entry, dict) or set(entry) - {"requirement", "command"}:
+            raise InvalidParams("each check must be {requirement, command}")
+        requirement = entry.get("requirement")
+        command = entry.get("command", [])
+        if not isinstance(requirement, str) or not isinstance(command, list):
+            raise InvalidParams("a check needs a requirement and a command list")
+        if any(not isinstance(part, str) for part in command):
+            raise InvalidParams("a check command must be a list of strings")
+        try:
+            checks.append(GoalCheck(requirement=requirement, command=tuple(command)))
+        except ValueError as exc:
+            raise InvalidParams(str(exc)) from exc
+    return tuple(checks)

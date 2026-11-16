@@ -299,6 +299,9 @@ def test_thread_goal_continue_has_one_explicit_typed_rpc() -> None:
             assert thread_id == goal.thread_id
             return goal, None
 
+        def read_reviews(self, thread_id: str, current):
+            return ()
+
         def continue_goal(
             self,
             thread_id: str,
@@ -331,6 +334,7 @@ def test_thread_goal_continue_has_one_explicit_typed_rpc() -> None:
     assert result == {
         "goal": thread_goal_view(goal),
         "outcome": None,
+        "reviews": [],
         "disposition": "started",
         "turnId": "turn_000000000000000000000001",
     }
@@ -1208,6 +1212,7 @@ def test_management_methods_round_trip_real_project_state(
             hook["eventName"] == "PreToolUse" and hook["command"] == "python3 check.py"
             for hook in responses[4]["hooks"]
         )
+        assert responses[4]["projectHooks"]["status"] == "approved"
         demo = next(
             server for server in responses[5]["servers"] if server["name"] == "demo"
         )
@@ -1474,7 +1479,7 @@ class _AutomationSession:
 
     async def run_stream(self, _op):
         yield Event("1", TurnStarted())
-        self.goal_runtime.request(
+        await self.goal_runtime.request(
             status="complete",
             reason="Scheduled repository work and verification completed.",
         )
@@ -1922,3 +1927,42 @@ def _read_until(reader, predicate) -> dict[str, Any]:
         if predicate(message):
             return message
     raise AssertionError("timed out waiting for matching App Server message")
+
+
+def test_directory_list_browses_folders_on_the_service_machine(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "root"
+    (root / "project").mkdir(parents=True)
+    (root / "README.md").write_text("x", encoding="utf-8")
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    initialize = _request(
+        1,
+        "initialize",
+        {"protocolVersion": "1.0", "clientInfo": {"name": "test", "version": "1.0"}},
+    )
+    source = io.BytesIO(
+        initialize
+        + _request(2, "directory/list", {"path": str(root)})
+        + _request(3, "directory/list", {"path": str(root / "missing")})
+        + _request(4, "directory/list", {"path": str(root), "hidden": True})
+        + _request(5, "shutdown", {})
+    )
+    sink = io.BytesIO()
+    assert AppServer(application).serve(source, sink) == 0
+    responses = {
+        message["id"]: message for message in _messages(sink) if "id" in message
+    }
+
+    listing = responses[2]["result"]
+    assert listing["path"] == str(root.resolve())
+    assert listing["parent"] == str(root.resolve().parent)
+    assert listing["folders"] == [
+        {"name": "project", "path": str(root.resolve() / "project")}
+    ]
+    assert listing["truncated"] is False
+    assert isinstance(listing["home"], str)
+
+    assert responses[3]["error"]["data"]["code"] == "INVALID_REQUEST"
+    assert "folder does not exist" in responses[3]["error"]["message"]
+    assert "unknown parameter" in responses[4]["error"]["message"]

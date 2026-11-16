@@ -1,9 +1,11 @@
 """Hook discovery — parse ``hooks.json`` into runnable handlers (C3).
 
 Adapted from the reference agent's ``hooks/src/engine/discovery.rs``. The
-enterprise-only machinery there (MDM / managed requirements / trust-hash
-gating) does not apply to DeepCode and is deliberately left out — what remains
-is the config shape both agents share:
+enterprise-only machinery there (MDM / managed requirements) does not apply to
+DeepCode and is left out. Project hooks are gated by a digest of their
+declarations instead (see :mod:`core.harness.hooks.trust`): given a
+:class:`ProjectHookApproval`, project hooks whose current digest is not the
+approved one are skipped. The config shape both agents share:
 
     {
       "hooks": {
@@ -36,6 +38,13 @@ from core.harness.hooks.events import (
     matcher_applies_to_event,
     validate_matcher,
 )
+from core.harness.hooks.trust import (
+    MISSING,
+    UNREADABLE,
+    ProjectHookApproval,
+    canonical_declaration,
+    digest_declarations,
+)
 
 _DEFAULT_TIMEOUT_SEC = 600
 _SESSION_END_DEFAULT_TIMEOUT_SEC = 2
@@ -67,6 +76,10 @@ class Handler:
 class DiscoveryResult:
     handlers: list[Handler]
     warnings: list[str]
+    # Digest of the project hook declarations these handlers were read from.
+    project_digest: str = ""
+    # True when project hooks exist but were left out as unapproved.
+    project_hooks_skipped: bool = False
 
 
 def _hook_source_files(workspace: str, home: str | None) -> list[tuple[Path, str]]:
@@ -85,6 +98,7 @@ def discover_hooks(
     home: str | None = None,
     *,
     project_trusted: bool = False,
+    project_hook_approval: ProjectHookApproval | None = None,
 ) -> DiscoveryResult:
     """Discover all configured hook handlers for ``workspace``.
 
@@ -92,20 +106,39 @@ def discover_hooks(
     feature is dormant (no config files), which callers use to skip hook wiring
     entirely so a project with no hooks pays zero cost.
 
-    Project-level config (``<workspace>/.deepcode/hooks.json`` and
-    ``<workspace>/.claude/settings.json``) is *workspace-supplied code*, so it is
-    only executable when the project is trusted. Untrusted project handlers are
-    still discovered and reported — callers can show what the workspace is asking
-    for — but they carry ``blocked=True`` and the engine refuses to dispatch them.
-    This mirrors how MCP servers from an untrusted project are listed with
-    ``configuration_state="blocked"`` rather than hidden. User-level config
-    (``~/.deepcode/hooks.json``) is the operator's own machine and is never gated.
+    Two gates apply to workspace-supplied code, and both must pass:
+
+    ``project_trusted`` — project config (``<workspace>/.deepcode/hooks.json``
+    and ``<workspace>/.claude/settings.json``) is *workspace-supplied code*, so
+    it is only executable when the project is trusted. Untrusted project
+    handlers are still discovered and reported — callers can show what the
+    workspace is asking for — but they carry ``blocked=True`` and the engine
+    refuses to dispatch them. This mirrors how MCP servers from an untrusted
+    project are listed with ``configuration_state="blocked"`` rather than
+    hidden. User-level config (``~/.deepcode/hooks.json``) is the operator's
+    own machine and is never gated.
+
+    ``project_hook_approval`` — project hooks run only if the digest of the
+    declarations read here equals the approved digest. Otherwise they are left
+    out and one warning says so; the user's own hooks are never gated. The
+    digest is taken from the same bytes the handlers are built from, so a file
+    edited mid-discovery cannot slip in under an older approval.
     """
-    handlers: list[Handler] = []
     warnings: list[str] = []
-    order = 0
+    loaded: list[tuple[Path, str, dict | None]] = []
+    declarations: list[tuple[str, bytes]] = []
+    workspace_root = Path(workspace)
     for path, source in _hook_source_files(workspace, home):
-        events = _load_hook_events(path, warnings)
+        events, canonical = _load_hook_events(path, warnings)
+        if source == "project":
+            label = path.relative_to(workspace_root).as_posix()
+            declarations.append((label, canonical))
+        loaded.append((path, source, events))
+    digest = digest_declarations(declarations)
+
+    handlers: list[Handler] = []
+    order = 0
+    for path, source, events in loaded:
         if not events:
             continue
         blocked = source == "project" and not project_trusted
@@ -143,22 +176,54 @@ def discover_hooks(
                         f"project hooks in {path} are blocked: "
                         "the project is not trusted"
                     )
-    return DiscoveryResult(handlers=handlers, warnings=warnings)
+
+    skipped = False
+    if (
+        project_hook_approval is not None
+        and project_hook_approval.approved_digest != digest
+        and any(handler.source == "project" for handler in handlers)
+    ):
+        handlers = [handler for handler in handlers if handler.source != "project"]
+        skipped = True
+        warnings.append(
+            "Project hooks were not run: the hooks declared in .deepcode/"
+            "hooks.json or .claude/settings.json are new or changed since they "
+            "were approved. Run `deepcode hooks approve` in this project to "
+            "enable them."
+        )
+    return DiscoveryResult(
+        handlers=handlers,
+        warnings=warnings,
+        project_digest=digest,
+        project_hooks_skipped=skipped,
+    )
 
 
-def _load_hook_events(path: Path, warnings: list[str]) -> dict | None:
-    """Read one config file and return its ``hooks`` object (or ``None``)."""
+def project_declaration_digest(workspace: str) -> str:
+    """Digest of ``workspace``'s project hook declarations, without warnings."""
+    workspace_root = Path(workspace)
+    declarations = [
+        (path.relative_to(workspace_root).as_posix(), _load_hook_events(path, [])[1])
+        for path, source in _hook_source_files(workspace, None)
+        if source == "project"
+    ]
+    return digest_declarations(declarations)
+
+
+def _load_hook_events(path: Path, warnings: list[str]) -> tuple[dict | None, bytes]:
+    """Read one config file: its ``hooks`` object and canonical declarations."""
     if not path.is_file():
-        return None
+        return None, MISSING
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         warnings.append(f"failed to read hooks config {path}: {exc}")
-        return None
+        return None, UNREADABLE
+    canonical = canonical_declaration(data)
     hooks = data.get("hooks") if isinstance(data, dict) else None
     if not isinstance(hooks, dict):
-        return None
-    return hooks
+        return None, canonical
+    return hooks, canonical
 
 
 def _append_group(

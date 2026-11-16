@@ -9,22 +9,38 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { Dialog } from "../../components/Dialog";
+import { confirmAction } from "../../platform/confirmAction";
 import type {
   Goal,
+  GoalCheck,
   GoalOutcome,
+  GoalReview,
   SkillInfo,
   Turn,
 } from "../../generated/app-server";
 import type { GoalDefinitionInput } from "../../app/useWorkspaceController";
-import { deriveGoalPresentation } from "./goalPresentation";
+import {
+  deriveGoalPresentation,
+  goalStatusLabel,
+  reviewResultLabel,
+} from "./goalPresentation";
+import { GoalOutcomeView } from "./GoalOutcomeView";
+import {
+  GoalCheckProposal,
+  GoalConfirmedChecks,
+  GoalReviewView,
+} from "./GoalChecksView";
 import styles from "./GoalRail.module.css";
 
 interface GoalRailProps {
   goal: Goal | null;
   outcome: GoalOutcome | null;
+  /** Completion checks of this Goal, oldest first. */
+  reviews?: readonly GoalReview[];
   turns: readonly Turn[];
   enabled: boolean;
   busy: boolean;
@@ -34,6 +50,8 @@ interface GoalRailProps {
   onResume(): Promise<void>;
   onContinue(): Promise<void>;
   onClear(): Promise<void>;
+  onConfirmChecks?(checks: GoalCheck[]): Promise<void>;
+  onDismissChecks?(): Promise<void>;
   onSelectEvidence(itemId: string): void;
 }
 
@@ -42,6 +60,7 @@ const MAX_GOAL_SKILLS = 8;
 export function GoalRail({
   goal,
   outcome,
+  reviews = [],
   turns,
   enabled,
   busy,
@@ -51,13 +70,20 @@ export function GoalRail({
   onResume,
   onContinue,
   onClear,
+  onConfirmChecks,
+  onDismissChecks,
   onSelectEvidence,
 }: GoalRailProps) {
   const [editorOpen, setEditorOpen] = useState(false);
+  const editorTitleId = useId();
+  // With no Goal the editor replaces this button, so its opener is gone by
+  // the time it closes; focus goes back to the button drawn in its place.
+  const emptyRailRef = useRef<HTMLButtonElement | null>(null);
   const [resumeAfterSave, setResumeAfterSave] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [objective, setObjective] = useState("");
   const [tokenBudget, setTokenBudget] = useState("");
+  const [timeLimitMinutes, setTimeLimitMinutes] = useState("");
   const [skillIds, setSkillIds] = useState<string[]>([]);
   const { t } = useTranslation();
   const selectableSkills = useMemo(
@@ -76,10 +102,18 @@ export function GoalRail({
     [goal, outcome?.decidedByTurnId, turns],
   );
 
+  const latestReview = reviews.length ? reviews[reviews.length - 1] : null;
+  // A service from before checklists sends Goals without them.
+  const proposedChecks = goal?.proposedChecks ?? [];
+  const confirmedChecks = goal?.checks ?? [];
+
   const openEditor = (resume = false) => {
     setResumeAfterSave(resume);
     setObjective(goal?.objective ?? "");
     setTokenBudget(goal?.tokenBudget ? String(goal.tokenBudget) : "");
+    setTimeLimitMinutes(
+      goal?.timeBudgetSeconds ? String(Math.ceil(goal.timeBudgetSeconds / 60)) : "",
+    );
     setSkillIds(goal ? [...goal.skillIds] : []);
     setEditorOpen(true);
   };
@@ -93,9 +127,25 @@ export function GoalRail({
     if (parsedBudget !== null && (!Number.isSafeInteger(parsedBudget) || parsedBudget < 1)) {
       return;
     }
+    const parsedMinutes = timeLimitMinutes.trim()
+      ? Number.parseInt(timeLimitMinutes.trim(), 10)
+      : null;
+    if (
+      parsedMinutes !== null &&
+      (!Number.isSafeInteger(parsedMinutes) || parsedMinutes < 1)
+    ) {
+      return;
+    }
+    const timeBudgetSeconds = parsedMinutes === null ? null : parsedMinutes * 60;
+    const shownMinutes = goal?.timeBudgetSeconds
+      ? Math.ceil(goal.timeBudgetSeconds / 60)
+      : null;
     const saved = await onSet({
       objective: cleanObjective,
       tokenBudget: parsedBudget,
+      // Sent only when changed: a limit the user left alone stays exact, and
+      // a service from before time limits is never sent the field.
+      ...(parsedMinutes !== shownMinutes ? { timeBudgetSeconds } : {}),
       skillIds,
       resume: resumeAfterSave,
     });
@@ -107,6 +157,7 @@ export function GoalRail({
   if (!goal && !editorOpen) {
     return (
       <button
+        ref={emptyRailRef}
         className={styles.emptyRail}
         type="button"
         onClick={() => openEditor()}
@@ -139,14 +190,25 @@ export function GoalRail({
             <span className={styles.summaryText}>
               <strong>{goal.objective}</strong>
               <small>
-                <span>{presentation?.label}</span>
+                <span>{presentation ? goalStatusLabel(presentation.status, t) : null}</span>
                 <i>·</i>
-                {presentation?.linkedTurnCount ?? 0}{" "}
-                {presentation?.linkedTurnCount === 1 ? t("goal.turn", "Turn") : t("goal.turns", "Turns")}
+                {t("goal.turnCount", {
+                  count: presentation?.linkedTurnCount ?? 0,
+                  defaultValue_one: "{{count}} Turn",
+                  defaultValue_other: "{{count}} Turns",
+                })}
                 {goal.tokensUsed > 0 ? (
                   <>
                     <i>·</i>
                     {compactNumber(goal.tokensUsed)} {t("goal.tokens", "tokens")}
+                  </>
+                ) : null}
+                {latestReview ? (
+                  <>
+                    <i>·</i>
+                    <span data-review={latestReview.result}>
+                      {reviewResultLabel(latestReview, t)}
+                    </span>
                   </>
                 ) : null}
               </small>
@@ -155,7 +217,10 @@ export function GoalRail({
               <progress
                 max={goal.tokenBudget}
                 value={Math.min(goal.tokensUsed, goal.tokenBudget)}
-                aria-label={`${goal.tokensUsed} of ${goal.tokenBudget} Goal tokens`}
+                aria-label={t("goal.tokenProgress", "{{used}} of {{budget}} Goal tokens", {
+                  used: goal.tokensUsed,
+                  budget: goal.tokenBudget,
+                })}
               />
             ) : (
               <span />
@@ -220,10 +285,18 @@ export function GoalRail({
               </>
             )}
           </div>
+          {proposedChecks.length && onConfirmChecks && onDismissChecks ? (
+            <GoalCheckProposal
+              checks={proposedChecks}
+              busy={busy}
+              onConfirm={() => void onConfirmChecks([...proposedChecks])}
+              onDismiss={() => void onDismissChecks()}
+            />
+          ) : null}
           {expanded ? (
             <div className={styles.details}>
               <p>
-                {t("goal.goalDescription", "Goal {{id}} stays attached to this Session. Normal follow-ups steer the work without rewriting the objective.", { id: shortId(goal.id) })}
+                {t("goal.attachedNote", "This Goal stays attached to the Session. Normal follow-ups steer the work without rewriting the objective.")}
               </p>
               <p>
                 {goal.timeUsedSeconds > 0
@@ -232,44 +305,39 @@ export function GoalRail({
                 {goal.tokenBudget
                   ? ` · ${t("goal.tokenBudgetLabel", "{{budget}} token budget", { budget: compactNumber(goal.tokenBudget) })}`
                   : ` · ${t("goal.noTokenBudget", "no token budget")}`}
+                {goal.timeBudgetSeconds
+                  ? ` · ${t("goal.timeLimitLabel", "{{duration}} time limit", { duration: formatDuration(goal.timeBudgetSeconds) })}`
+                  : ""}
               </p>
               {outcome ? (
                 <section className={styles.outcome} aria-label={t("goal.outcome", "Goal outcome")}>
-                  <header>
-                    <strong>
-                      {outcome.status === "complete"
-                        ? t("goal.completionOutcome", "Completion outcome")
-                        : t("goal.blockedOutcome", "Blocked outcome")}
-                    </strong>
-                    <small>
-                      {outcome.source}
-                      {" · "}
-                      {formatOutcomeTime(outcome.decidedAt)}
-                    </small>
-                  </header>
-                  <p>{outcome.reason}</p>
-                  {outcome.decidedByTurnId ? (
-                    <small>
-                      {t("goal.decidingTurn", "Deciding Turn")} <code>{shortId(outcome.decidedByTurnId)}</code>
-                    </small>
-                  ) : null}
-                  {outcome.evidenceRefs.length ? (
-                    <div className={styles.evidence}>
-                      <span>{t("goal.relatedActivity", "Related activity")}</span>
-                      {outcome.evidenceRefs.map((evidence) => (
-                        <button
-                          type="button"
-                          key={evidence.itemId}
-                          onClick={() => onSelectEvidence(evidence.itemId)}
-                          title={`Open ${evidence.kind.replaceAll("_", " ")} details`}
-                        >
-                          <Check size={12} />
-                          <span>{evidence.summary}</span>
-                        </button>
-                      ))}
-                    </div>
-                  ) : null}
+                  <GoalOutcomeView outcome={outcome} onSelectEvidence={onSelectEvidence} />
                 </section>
+              ) : null}
+              <GoalReviewView reviews={reviews} />
+              {confirmedChecks.length && onConfirmChecks ? (
+                <GoalConfirmedChecks
+                  checks={confirmedChecks}
+                  busy={busy}
+                  onRemove={() => {
+                    void (async () => {
+                      if (
+                        await confirmAction(
+                          t(
+                            "goal.checks.removeConfirm",
+                            "Remove this Goal's checks? DeepCode stops running them when the Goal is claimed complete.",
+                          ),
+                          {
+                            confirmLabel: t("goal.checks.remove", "Remove checks"),
+                            cancelLabel: t("goal.cancel", "Cancel"),
+                          },
+                        )
+                      ) {
+                        await onConfirmChecks([]);
+                      }
+                    })();
+                  }}
+                />
               ) : null}
               {goal.skillIds.length ? (
                 <ul>
@@ -278,7 +346,7 @@ export function GoalRail({
                     return (
                       <li key={skillId}>
                         <Check size={12} />
-                        {skill?.name ?? shortId(skillId)}
+                        {skill?.name ?? t("goal.skillUnavailable", "A skill that is no longer available")}
                       </li>
                     );
                   })}
@@ -290,9 +358,19 @@ export function GoalRail({
                 className={styles.clearButton}
                 type="button"
                 onClick={() => {
-                  if (window.confirm(t("goal.clearConfirm", "Clear this Session Goal?"))) {
-                    void onClear();
-                  }
+                  void (async () => {
+                    if (
+                      await confirmAction(
+                        t("goal.clearConfirm", "Clear this Session Goal?"),
+                        {
+                          confirmLabel: t("goal.clearGoal", "Clear Goal"),
+                          cancelLabel: t("goal.cancel", "Cancel"),
+                        },
+                      )
+                    ) {
+                      await onClear();
+                    }
+                  })();
                 }}
                 disabled={busy}
               >
@@ -305,8 +383,13 @@ export function GoalRail({
       ) : null}
 
       {editorOpen ? (
-        <form
+        <Dialog
+          as="form"
           className={styles.editor}
+          labelledBy={editorTitleId}
+          busy={busy}
+          returnFocus={emptyRailRef}
+          onClose={() => setEditorOpen(false)}
           onSubmit={(event) => {
             event.preventDefault();
             void submit();
@@ -314,7 +397,7 @@ export function GoalRail({
         >
           <header>
             <div>
-              <strong>{goal ? t("goal.editGoal", "Edit Goal") : t("goal.newGoal", "New Goal")}</strong>
+              <strong id={editorTitleId}>{goal ? t("goal.editGoal", "Edit Goal") : t("goal.newGoal", "New Goal")}</strong>
               <span>
                 {t("goal.objectiveHint", "Objective edits keep the same Goal identity and reach the active Turn.")}
               </span>
@@ -345,6 +428,20 @@ export function GoalRail({
               step={1}
               value={tokenBudget}
               onChange={(event) => setTokenBudget(event.target.value)}
+              placeholder={t("goal.noLimit", "No limit")}
+            />
+          </label>
+          <label>
+            <span>
+              {t("goal.timeLimit", "Time limit, minutes")}{" "}
+              <small>{t("goal.tokenBudgetOptional", "optional")}</small>
+            </span>
+            <input
+              type="number"
+              min={1}
+              step={1}
+              value={timeLimitMinutes}
+              onChange={(event) => setTimeLimitMinutes(event.target.value)}
               placeholder={t("goal.noLimit", "No limit")}
             />
           </label>
@@ -397,7 +494,7 @@ export function GoalRail({
               {goal ? (resumeAfterSave ? t("goal.saveResume", "Save & resume") : t("goal.saveGoal", "Save Goal")) : t("goal.startGoal", "Start Goal")}
             </button>
           </footer>
-        </form>
+        </Dialog>
       ) : null}
     </section>
   );
@@ -415,17 +512,4 @@ function formatDuration(seconds: number): string {
   const minutes = Math.floor(seconds / 60);
   if (minutes < 60) return `${minutes}m`;
   return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-}
-
-function formatOutcomeTime(value: string): string {
-  const timestamp = new Date(value);
-  if (Number.isNaN(timestamp.getTime())) return value;
-  return timestamp.toLocaleString(undefined, {
-    dateStyle: "medium",
-    timeStyle: "short",
-  });
-}
-
-function shortId(value: string): string {
-  return value.length > 14 ? `${value.slice(0, 11)}…` : value;
 }

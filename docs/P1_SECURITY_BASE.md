@@ -1,6 +1,6 @@
 # P1 · 安全底座(第一增量)
 
-实现 DEEPCODE_V2_MASTER_PLAN.md §4.3 的安全层——计划标注"现在裸奔,最高优先级"。**机制,非决策**:这些模块只做确定性的判定与包裹,不碰模型、不碰 UI(军规 5/7)。
+DeepCode 安全层的第一批实现:权限判定、命令沙箱与审批。**机制,非决策**:这些模块只做确定性的判定与包裹,不碰模型、不碰 UI。
 
 ## 交付
 
@@ -27,7 +27,7 @@
 
 `AgentRunSpec.permission_checker` 在每次工具执行前调用:
 - `allow` → 放行;
-- `deny` → 变成 `Error: permission denied: <reason>` 的**工具结果**回喂模型(军规 3,不崩溃、不中断);
+- `deny` → 变成 `Error: permission denied: <reason>` 的**工具结果**回喂模型(不崩溃、不中断);
 - `ask` → 有 `approval_callback` 则问(批准放行/拒绝回喂),无(无人值守)则默认拒绝并解释——**自主性永不静默升级**。
 
 fail-closed:checker 或 approver 抛异常 → 一律拒绝。
@@ -54,3 +54,13 @@ fail-closed:checker 或 approver 抛异常 → 一律拒绝。
   冻结进 `ExecutionSecurityProfile`，worker 不再动态重读可变配置。
 - 通用 Agent 循环、CLI 与 Desktop 已共享 Ask / Read only / Full access 预设
   及同一 Approval 状态机；legacy mode 只保留给兼容调用。
+- 可选风险评估（#245，默认关闭）：`DEEPCODE_RISK_EVALUATOR=1` 时，对模式默认
+  会放行（步骤 4 的 `allow`）的调用复用 `command_guard.screen_all` 再看一眼，
+  命中只会 `allow` → `ask`；评估器异常按 fail-closed 处理。它不能放宽 deny、
+  不能覆盖显式规则，属于建议性防御而非安全边界。开关只在
+  `build_permission_engine`（`core/harness/policy.py`）读取；Full access 预设
+  不启用评估器（其审批策略为 `never`，`ask` 会变成无法批准的拒绝）。Read only
+  预设的审批策略同样是 `never`，因此命中即 deny。会话级批准按 thread + 工具名
+  授权，所以批准某个工具后，它之后被评估器标记的调用也一并放行。内置 `bash`
+  工具的入口（`core/harness/tools/shell.py`）已对同一命令跑同一组 screen 并直接
+  拒绝，所以收益主要在接受 `command` 类参数的 MCP 工具。

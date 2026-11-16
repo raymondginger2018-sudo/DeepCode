@@ -84,6 +84,28 @@ def test_sensitive_path_protection_can_only_be_disabled_centrally():
     assert _decide(engine, "write", file_path="/home/u/.ssh/config") is ALLOW
 
 
+def test_hook_write_ask_can_only_be_disabled_centrally():
+    # The hook-config ask is lifted only by the central ``protect_hook_configs``
+    # knob (the Full Access preset), never by a user rule or a mode.
+    #
+    # It applies to hook files that are not also denylisted process sources:
+    # ``.claude/settings.json`` stays DENY from the sensitive-path denylist
+    # (local hardening, CVE-2026-103572 shape) and no preset lifts that.
+    engine = PermissionEngine(
+        mode=PermissionMode.FULL_AUTO,
+        cwd="/home/u/proj",
+        protect_hook_configs=False,
+    )
+    assert (
+        _decide(engine, "write", file_path="/home/u/proj/.deepcode/hooks.json")
+        is ALLOW
+    )
+    assert (
+        _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json")
+        is DENY
+    )
+
+
 def test_ordinary_workspace_path_is_not_denylisted():
     engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
     assert _decide(engine, "write_file", file_path="src/model.py") is ALLOW
@@ -120,6 +142,91 @@ def test_denylist_blocks_mcp_process_source_configs():
     assert _decide(override, "write", file_path="/home/u/proj/.mcp.json") is DENY
 
 
+def test_writing_a_hook_discovery_file_asks_even_in_full_auto():
+    # The hook-discovery files are not secrets, but a written-in handler runs
+    # commands in a later session: a file-tool write surfaces a confirmation
+    # instead of passing through full_auto.
+    #
+    # Precedence matters here (2026-11-16 merge): the sensitive-path denylist
+    # decides *before* this guard, so a hook file that is ALSO a denylisted
+    # process source (``.claude/settings.json``) stays DENY — the stricter
+    # decision never relaxes into an ask. Only the files outside the denylist
+    # reach the ask path.
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
+    for raw in (
+        "/home/u/.deepcode/hooks.json",  # user level
+        "/home/u/proj/.deepcode/hooks.json",  # workspace
+    ):
+        decision, reason = engine.evaluate("write", {"file_path": raw})
+        assert decision is ASK, raw
+        assert "hook" in reason
+    # A hook file that is also a process-source config keeps the deny.
+    assert (
+        _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json") is DENY
+    )
+    # Other mutating file tools count as writes too.
+    assert (
+        _decide(engine, "edit", file_path="/home/u/proj/.deepcode/hooks.json") is ASK
+    )
+    # Windows drops trailing dots/spaces at open time: the decoration still
+    # names the real file, so it still asks.
+    assert _decide(engine, "write", file_path="/home/u/.deepcode/hooks.json .") is ASK
+    # A blanket allow rule cannot silence the confirmation...
+    allowed = PermissionEngine(
+        mode=PermissionMode.FULL_AUTO,
+        rules=[PermissionRule("*", "*", ALLOW)],
+        cwd="/home/u/proj",
+    )
+    assert (
+        _decide(allowed, "write", file_path="/home/u/proj/.deepcode/hooks.json") is ASK
+    )
+    # ...and a stricter decision never relaxes into an ask: deny stays deny.
+    denied = PermissionEngine(
+        mode=PermissionMode.FULL_AUTO,
+        rules=[PermissionRule("*", "*", DENY)],
+        cwd="/home/u/proj",
+    )
+    assert (
+        _decide(denied, "write", file_path="/home/u/proj/.deepcode/hooks.json") is DENY
+    )
+
+
+def test_reading_a_hook_discovery_file_is_never_denied_or_asked():
+    # Reads of hook config are free; reads of a denylisted process source stay
+    # denied (see the precedence note above).
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
+    for raw in (
+        "/home/u/.deepcode/hooks.json",
+        "/home/u/proj/.deepcode/hooks.json",
+    ):
+        assert _decide(engine, "read_file", file_path=raw) is ALLOW, raw
+    # Search tools read them with the same freedom.
+    assert _decide(engine, "grep", path="/home/u/proj/.deepcode/hooks.json") is ALLOW
+    # Default mode keeps its standing rule: read-only tools are allowed.
+    default = PermissionEngine(mode=PermissionMode.DEFAULT, cwd="/home/u/proj")
+    assert (
+        _decide(default, "read_file", file_path="/home/u/proj/.deepcode/hooks.json")
+        is ALLOW
+    )
+
+
+def test_hook_write_ask_never_relaxes_plan_or_read_only_modes():
+    # Plan mode denies mutating tools outright — the ask check must not
+    # surface a confirmation where no mutation is permitted at all.
+    plan = PermissionEngine(mode=PermissionMode.PLAN, cwd="/home/u/proj")
+    assert _decide(plan, "write", file_path="/home/u/proj/.deepcode/hooks.json") is DENY
+    # The read-only preset's mutating-tool denial is likewise an upper bound.
+    read_only = PermissionEngine(
+        mode=PermissionMode.FULL_AUTO,
+        enforce_read_only=True,
+        cwd="/home/u/proj",
+    )
+    assert (
+        _decide(read_only, "write", file_path="/home/u/proj/.deepcode/hooks.json")
+        is DENY
+    )
+
+
 def test_denylist_survives_windows_trailing_dot_and_space():
     # Windows drops trailing dots/spaces from path components at open time
     # (CVE-2026-103572 bypass shape), while os.path.normpath keeps them, so
@@ -129,21 +236,24 @@ def test_denylist_survives_windows_trailing_dot_and_space():
     assert _decide(engine, "write", file_path="/w/.mcp.json.") is DENY
     assert _decide(engine, "write", file_path="/w/.mcp.json .") is DENY
     assert _decide(engine, "write", file_path="C:/w/.mcp.json.") is DENY
-    # Existing credential patterns get the same hardening.
+    # Credential patterns get the same hardening.
     assert _decide(engine, "read_file", file_path="/w/.env.") is DENY
+    assert _decide(engine, "write", file_path="/w/.env .") is DENY
+    assert _decide(engine, "read_file", file_path="C:/w/.env.") is DENY
     assert _decide(engine, "read_file", file_path="/w/.ssh/id_rsa ") is DENY
 
 
 def test_trailing_dot_normalization_does_not_overmatch():
     engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/w")
-    # Editor and ordinary JSON configs are not process sources: no pattern
-    # matches them, decorated or not.
+    # Editor and ordinary JSON configs are neither process sources nor
+    # credentials: no pattern matches them, decorated or not.
     assert _decide(engine, "write", file_path="/w/.vscode/settings.json") is ALLOW
     assert _decide(engine, "write", file_path="/w/settings.json") is ALLOW
     assert _decide(engine, "write", file_path="/w/package.json.") is ALLOW
     assert _decide(engine, "write", file_path="/w/.envx.") is ALLOW
     # Parent-directory references survive normalization untouched.
     assert _decide(engine, "write", file_path="/w/../.mcp.json") is DENY
+    assert _decide(engine, "write", file_path="/w/../.env") is DENY
 
 
 def test_denylist_blocks_a_credential_directory_as_the_argument():
@@ -213,6 +323,78 @@ def test_denylist_ignores_case():
     assert _decide(engine, "read", file_path="/home/u/.SSH/id_rsa") is DENY
     assert _decide(engine, "read", file_path="/home/u/proj/.ENV") is DENY
     assert _decide(engine, "read", file_path="/home/u/proj/Server.PEM") is DENY
+
+
+# ---- file: URL arguments -----------------------------------------------------
+
+
+def test_file_url_under_non_path_key_is_denied():
+    # A file: URL names a filesystem path no matter which key carries it —
+    # "url" is not in _PATH_KEY, and the value resolves as a credential path.
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
+    assert _decide(engine, "web_fetch", url="file:///home/u/.ssh/id_rsa") is DENY
+
+
+def test_file_url_percent_encoding_is_decoded_before_probe():
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
+    assert _decide(engine, "web_fetch", url="file:///home/u/.ssh/%69d_rsa") is DENY
+
+
+def test_file_url_localhost_and_unc_forms_are_denied():
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
+    assert (
+        _decide(engine, "read", url="file://localhost/home/u/.aws/credentials") is DENY
+    )
+    assert _decide(engine, "read", url="file://fileserver/share/.ssh/id_rsa") is DENY
+
+
+def test_file_url_windows_drive_form_is_denied():
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="C:\\proj")
+    assert _decide(engine, "read", url="file:///C:/Users/u/.ssh/id_rsa") is DENY
+
+
+def test_file_url_is_denied_in_nested_arguments():
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
+    decision, _reason = engine.evaluate(
+        "mcp_x_fetch",
+        {"options": {"href": "file:///home/u/.gnupg/something.gpg"}},
+    )
+    assert decision is DENY
+
+
+def test_remote_urls_are_not_treated_as_paths():
+    # https URLs never denote a local path; key-name matching must not start
+    # flagging them just because a file: URL now is.
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
+    assert _decide(engine, "web_fetch", url="https://example.com/.env") is ALLOW
+
+
+def test_text_mentioning_a_file_url_is_not_a_path():
+    # Only a value that *is* a file: URL counts; prose that mentions one does not.
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
+    assert (
+        _decide(
+            engine,
+            "write",
+            file_path="notes.md",
+            content="see file:///home/u/.ssh/id_rsa for details",
+        )
+        is ALLOW
+    )
+
+
+def test_text_starting_with_a_file_url_is_not_a_path():
+    # Content whose first word is a file: URL is still text, not a path.
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
+    assert (
+        _decide(
+            engine,
+            "write",
+            file_path="links.md",
+            content="file:///etc/hosts is the hosts file; keys live in ~/.ssh/",
+        )
+        is ALLOW
+    )
 
 
 # ---- modes -----------------------------------------------------------------
@@ -483,3 +665,34 @@ def test_default_mode_still_asks_at_mcp_prompt_gate():
         approval_mode="prompt",
     )
     assert decision is ASK
+def test_ask_reasons_are_written_for_the_user():
+    engine = make_engine("default")
+    assert engine.evaluate("bash", {"command": "ls"}) == (
+        PermissionDecision.ASK,
+        "Running a command needs your approval.",
+    )
+    assert engine.evaluate("write", {"file_path": "a.txt", "content": "x"}) == (
+        PermissionDecision.ASK,
+        "Changing files needs your approval.",
+    )
+    decision, reason = engine.evaluate("mcp_tracker_create_issue", {"title": "x"})
+    assert decision is PermissionDecision.ASK
+    assert (
+        reason
+        == "mcp_tracker_create_issue can make changes, so it needs your approval."
+    )
+
+
+def test_rule_reasons_name_the_users_rule():
+    engine = make_engine(
+        "full_auto",
+        rules_config={"bash": {"git push*": "ask", "rm *": "deny"}},
+    )
+    assert engine.evaluate("bash", {"command": "git push origin"}) == (
+        PermissionDecision.ASK,
+        "Your permission rule `bash git push*` asks before this runs.",
+    )
+    assert engine.evaluate("bash", {"command": "rm -rf x"}) == (
+        PermissionDecision.DENY,
+        "Blocked by your permission rule `bash rm *`.",
+    )

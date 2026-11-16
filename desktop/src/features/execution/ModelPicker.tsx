@@ -16,8 +16,10 @@ import type {
   SettingsSnapshot,
   Thread,
 } from "../../generated/app-server";
+import { Dialog } from "../../components/Dialog";
 import type { ClientRuntime } from "../../rpc/contracts";
 import { useConnectionCatalog } from "../settings/useConnectionCatalog";
+import { effortLabel } from "./effortLabel";
 import styles from "./ModelPicker.module.css";
 
 interface ModelPickerProps {
@@ -80,9 +82,7 @@ export function ModelPicker({
     () => reasoningOptions(selectedModel),
     [selectedModel],
   );
-  const validReasoningEffort = effortOptions.some(
-    (option) => option.value === reasoningEffort,
-  )
+  const validReasoningEffort = effortOptions.includes(reasoningEffort)
     ? reasoningEffort
     : "auto";
   const effectiveEffort =
@@ -120,22 +120,6 @@ export function ModelPicker({
     };
   }, [listModels, open, selectedConnectionId]);
 
-  useEffect(() => {
-    if (!open) return;
-    const close = (event: MouseEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", close);
-    document.addEventListener("keydown", escape);
-    return () => {
-      document.removeEventListener("mousedown", close);
-      document.removeEventListener("keydown", escape);
-    };
-  }, [open]);
-
   const models = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase();
     return (
@@ -162,12 +146,7 @@ export function ModelPicker({
         !modelError,
     );
 
-  const effortText = (value: string) =>
-    value === "auto"
-      ? t("composer.model.effortAuto", "Auto")
-      : value === "none"
-        ? t("composer.model.effortOff", "Off")
-        : effortLabel(value);
+  const effortText = (value: string) => effortLabel(value, t);
 
   const apply = () => {
     if (!selectedConnectionId || !modelId) return;
@@ -218,35 +197,36 @@ export function ModelPicker({
         aria-haspopup="dialog"
         aria-expanded={open}
         aria-label={t("composer.model.label", "Session model")}
-        title={t("composer.model.title", "Connection and model for this Session")}
-      >
-        <Cpu size={12} />
-        <span>
-          <small>
-            {effectiveConnection?.label ??
-              t("composer.model.automatic", "Automatic")}
-          </small>
-          <strong>
-            {effectiveModel ||
-              t("composer.model.configured", "Configured model")}
-          </strong>
-          <em>
-            {effortText(effectiveEffort)} ·{" "}
-            {effectiveContextWindow
+        title={[
+          t("composer.model.title", "Connection and model for this Session"),
+          [
+            effectiveConnection?.label ??
+              t("composer.model.automatic", "Automatic"),
+            effortText(effectiveEffort),
+            effectiveContextWindow
               ? t("composer.model.contextCap", "{{tokens}} context cap", {
                   tokens: formatTokens(effectiveContextWindow),
                 })
-              : t("composer.model.autoContext", "Auto context")}
-          </em>
-        </span>
+              : t("composer.model.autoContext", "Auto context"),
+          ].join(" · "),
+        ].join("\n")}
+      >
+        <Cpu size={13} />
+        <strong>
+          {effectiveModel || t("composer.model.configured", "Configured model")}
+        </strong>
+        <em>{effortText(effectiveEffort)}</em>
         <ChevronDown size={12} />
       </button>
 
       {open ? (
-        <section
+        <Dialog
+          as="section"
           className={styles.menu}
-          role="dialog"
-          aria-label={t("composer.model.choose", "Choose connection and model")}
+          data-popover=""
+          label={t("composer.model.choose", "Choose connection and model")}
+          dismissOnPressOutside={rootRef}
+          onClose={() => setOpen(false)}
         >
           <header>
             <div>
@@ -378,15 +358,15 @@ export function ModelPicker({
               role="radiogroup"
               aria-label={t("composer.model.effortLevel", "Thinking effort level")}
             >
-              {effortOptions.map((option) => (
+              {effortOptions.map((effort) => (
                 <button
                   type="button"
                   role="radio"
-                  aria-checked={validReasoningEffort === option.value}
-                  key={option.value}
-                  onClick={() => setReasoningEffort(option.value)}
+                  aria-checked={validReasoningEffort === effort}
+                  key={effort}
+                  onClick={() => setReasoningEffort(effort)}
                 >
-                  {effortText(option.value)}
+                  {effortText(effort)}
                 </button>
               ))}
             </div>
@@ -466,7 +446,7 @@ export function ModelPicker({
               {t("composer.model.useDefaults", "Use defaults")}
             </button>
           </footer>
-        </section>
+        </Dialog>
       ) : null}
     </div>
   );
@@ -500,23 +480,15 @@ function agentDefaults(
   return { connection, model, reasoningEffort };
 }
 
-function reasoningOptions(
-  model: CatalogModel | null,
-): Array<{ value: string; label: string }> {
+/** The efforts a model offers: always "auto", then "none" when it may skip. */
+function reasoningOptions(model: CatalogModel | null): string[] {
   const capabilities = model?.reasoning;
-  const options = [{ value: "auto", label: "Auto" }];
-  if (!capabilities) return options;
-  if (!capabilities.mandatory) options.push({ value: "none", label: "Off" });
-  for (const effort of capabilities.supportedEfforts) {
-    options.push({ value: effort, label: effortLabel(effort) });
-  }
-  return options;
-}
-
-function effortLabel(value: string): string {
-  if (value === "auto") return "Auto";
-  if (value === "none") return "Off";
-  return value.charAt(0).toLocaleUpperCase() + value.slice(1);
+  if (!capabilities) return ["auto"];
+  return [
+    "auto",
+    ...(capabilities.mandatory ? [] : ["none"]),
+    ...capabilities.supportedEfforts,
+  ];
 }
 
 function resolveConnection(

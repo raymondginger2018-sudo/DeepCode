@@ -31,6 +31,7 @@ from core.harness.hooks.execution import (
     parse_handler_output,
     run_command,
 )
+from core.harness.hooks.trust import ProjectHookApproval
 
 
 @dataclass(slots=True)
@@ -114,14 +115,24 @@ class HooksEngine:
         model: str = "",
         permission_mode: str = "default",
         project_trusted: bool = False,
+        project_hook_approval: ProjectHookApproval | None = None,
     ):
         """Build an engine for ``workspace``, or ``None`` if no hooks configured.
 
         ``project_trusted`` gates workspace-supplied config: handlers from an
         untrusted project are discovered but marked blocked, and are therefore
         never dispatched (see :func:`discover_hooks`).
+
+        With ``project_hook_approval``, project hooks run only while their
+        declaration digest is the approved one (see
+        :mod:`core.harness.hooks.trust`); without it, nothing is gated.
         """
-        result = discover_hooks(workspace, home=home, project_trusted=project_trusted)
+        result = discover_hooks(
+            workspace,
+            home=home,
+            project_trusted=project_trusted,
+            project_hook_approval=project_hook_approval,
+        )
         if all(handler.blocked for handler in result.handlers):
             # Nothing runnable — including the "no hooks configured" case, where
             # the list is empty. Behave exactly like the dormant feature so the

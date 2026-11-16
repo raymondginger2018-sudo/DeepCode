@@ -55,7 +55,11 @@ from core.agent_runtime.evidence_ledger import (
     DEFAULT_NO_PROGRESS_THRESHOLD,
     EvidenceLedger,
 )
-from core.agent_runtime.hook import AgentHook, AgentHookContext
+from core.agent_runtime.hook import AgentHook, AgentHookContext, ToolEvent
+from core.agent_runtime.microcompact import (
+    MicrocompactPolicy,
+    apply_microcompact as _apply_microcompact,
+)
 from core.agent_runtime.pruner import ToolResultPruner
 from core.agent_runtime.repeat_guard import (
     DEFAULT_THRESHOLDS as DEFAULT_REPEAT_THRESHOLDS,
@@ -76,6 +80,7 @@ from core.agent_runtime.runtime import (
     repeated_external_lookup_error,
 )
 from core.agent_runtime.tools.base import ToolResult
+from core.agent_runtime.tools.model_notes import ERROR_HINT, with_hook_context
 from core.agent_runtime.tools.registry import ToolRegistry
 from core.agent_runtime.tools.semantic_hint import build_miss_message
 from core.providers.base import (
@@ -97,6 +102,24 @@ _DEFAULT_MAX_ITERATIONS_MESSAGE = (
     "stopped here. Those iterations ran {tool_calls} tool calls, and any file "
     "changes they made are still in place — so check the current state before "
     "assuming the work is unfinished. To continue, ask me to carry on from here."
+)
+_NO_PROGRESS_MESSAGE = (
+    "I stopped because {reason} in this turn, so I was not making progress. "
+    "Tell me how you would like to proceed."
+)
+_TOKEN_BUDGET_MESSAGE = (
+    "I stopped because the Goal's budget (tokens or time) is used up. Raise "
+    "it to let the work continue."
+)
+# Codex's rule: a spent budget still gets one answer to wrap up, so the user
+# learns where the work stands. No tools: nothing new is started.
+_TOKEN_BUDGET_WRAP_UP = (
+    "The Goal's budget (tokens or time) is used up, so this Turn ends now and no tools "
+    "are available. Do not start new work. In a few sentences, tell the user "
+    "what you finished, what you verified and how, and what is left to do. "
+    "Report only what the tool results in this conversation show: for each "
+    "check, the command you ran and what it showed. Say plainly what you did "
+    "not run or did not see; never state a result you did not observe."
 )
 _MAX_EMPTY_RETRIES = 2
 _MAX_LENGTH_RECOVERIES = 3
@@ -166,6 +189,19 @@ def _load_anomaly_module() -> Any | None:
     return _ANOMALY_MODULE
 
 
+@dataclass(frozen=True, slots=True)
+class _Refusal:
+    """Why a tool call may not run.
+
+    ``errored`` when the permission check or the approval request itself
+    broke: the call is refused all the same (fail-closed), but that is a
+    fault, not a decision.
+    """
+
+    reason: str
+    errored: bool = False
+
+
 @dataclass(slots=True)
 class AgentRunSpec:
     """Configuration for a single agent execution."""
@@ -198,6 +234,15 @@ class AgentRunSpec:
     # the tracker already flagged is left to the tracker, so one iteration
     # injects at most one reminder per call. ``None`` disables the ledger.
     evidence_ledger_threshold: int | None = DEFAULT_NO_PROGRESS_THRESHOLD
+    # Hard stop on top of the ledger's reminders: after a warning, end the run
+    # (stop reason ``no_progress``) when its calls keep bringing nothing new.
+    # Needs the ledger; False keeps the reminders only.
+    no_progress_stop: bool = True
+    # Tokens this run may still spend, asked before every model request:
+    # ``() -> int | None``. Goal Turns use it so a budget holds inside a Turn,
+    # not only between Turns. None means no limit; a failing callback is
+    # logged and treated as no limit.
+    token_allowance: Any | None = None
     # Model-visible means logged (the dsh session-log rule): mid-turn messages
     # the runner itself adds to the PERSISTED model history — injected
     # sub-agent results, Goal updates, repeat-call reminders, length-recovery
@@ -283,6 +328,14 @@ class AgentRunSpec:
     # Turns the current subtask is expected to run for; feeds the clock's
     # repayment arithmetic only. Ignored when ``compaction_clock`` is unset.
     compaction_horizon_turns: int = 3
+    # Optional model-free microcompact pass. When armed, old tool results (all
+    # but the most recent N and the entire latest tool batch) are replaced by a
+    # placeholder under the runner's own pressure gate, before the summarizer is
+    # ever considered — the cheap first rung the ladder was missing. The policy
+    # carries the recency window and the min-savings floor. ``None`` — the
+    # default — disables it (existing runs unchanged); the user-facing
+    # ``agents.defaults.microcompact`` switch arms it.
+    microcompact: MicrocompactPolicy | None = None
     # Per-run: the anchored meter carries this conversation's last
     # reported prompt size, which must not leak into another Session.
     token_meter: TokenMeter = field(default_factory=DEFAULT_TOKEN_METER_FACTORY)
@@ -317,6 +370,50 @@ class AgentRunSpec:
             for schema in definitions
             if ToolRegistry._schema_name(schema) in allowed
         ]
+
+
+@dataclass(slots=True)
+class _SamplingLimit:
+    """Optional caller-selected sampling limit.
+
+    Normal agent turns are unbounded and stop on model completion,
+    cancellation, or runtime failure. Tests and explicit CLI overrides may
+    still set a positive limit without spreading ``None`` checks throughout
+    the execution loop.
+    """
+
+    maximum: int | None
+    remaining: int | None = field(init=False)
+
+    def __post_init__(self) -> None:
+        if self.maximum is not None and self.maximum < 1:
+            raise ValueError("max_iterations must be positive when provided")
+        self.remaining = self.maximum
+
+    @property
+    def exhausted(self) -> bool:
+        return self.remaining == 0
+
+    def consume(self) -> None:
+        if self.remaining is not None:
+            self.remaining -= 1
+
+    def reset(self) -> None:
+        self.remaining = self.maximum
+
+
+@dataclass(slots=True)
+class AgentRunResult:
+    """Outcome of a shared agent execution."""
+
+    final_content: str | None
+    messages: list[dict[str, Any]]
+    tools_used: list[str] = field(default_factory=list)
+    usage: dict[str, int] = field(default_factory=dict)
+    stop_reason: str = "completed"
+    error: str | None = None
+    tool_events: list[ToolEvent] = field(default_factory=list)
+    had_injections: bool = False
 
 
 class AgentRunner:
@@ -516,7 +613,7 @@ class AgentRunner:
         usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
         error: str | None = None
         stop_reason = "completed"
-        tool_events: list[dict[str, str]] = []
+        tool_events: list[ToolEvent] = []
         external_lookup_counts: dict[str, int] = {}
         repeat_tracker = (
             RepeatCallTracker(spec.repeat_call_thresholds)
@@ -528,7 +625,7 @@ class AgentRunner:
         # show it — the harness has to declare it (see compaction_policy).
         repeat_boundary: BoundarySignal | None = None
         evidence_ledger = (
-            EvidenceLedger(spec.evidence_ledger_threshold)
+            EvidenceLedger(spec.evidence_ledger_threshold, stop=spec.no_progress_stop)
             if spec.evidence_ledger_threshold is not None
             else None
         )
@@ -548,7 +645,7 @@ class AgentRunner:
 
             nonlocal response_ordinal
             response_ordinal += 1
-            raw_usage = self._usage_dict(response.usage)
+            raw_usage = self._with_total(self._usage_dict(response.usage))
             self._accumulate_usage(usage, raw_usage)
             # The provider just priced this exact history; that number is a
             # better anchor than any estimate of it (§9.1).
@@ -571,6 +668,14 @@ class AgentRunner:
 
         iteration = 0
         sampling_limit = _SamplingLimit(spec.max_iterations)
+
+        def take_new_input() -> None:
+            # Input from outside the run (a user Steer, a sub-agent result)
+            # starts the step limit and the stall streaks over.
+            sampling_limit.reset()
+            if evidence_ledger is not None:
+                evidence_ledger.reset_streaks()
+
         while True:
             if sampling_limit.exhausted:
                 resumed = await self._try_drain_injections(
@@ -582,7 +687,7 @@ class AgentRunner:
                 )
                 if resumed:
                     had_injections = True
-                    sampling_limit.reset()
+                    take_new_input()
                 else:
                     stop_reason = "max_iterations"
                     template = (
@@ -608,6 +713,36 @@ class AgentRunner:
                     )
                     self._append_final_message(messages, final_content)
                     break
+
+            stall = evidence_ledger.stalled if evidence_ledger is not None else None
+            if stall is not None:
+                resumed = await self._try_drain_injections(
+                    spec,
+                    messages,
+                    None,
+                    phase="at a no-progress stop",
+                    close_if_empty=True,
+                )
+                if resumed:
+                    had_injections = True
+                    take_new_input()
+                else:
+                    stop_reason = "no_progress"
+                    final_content = _NO_PROGRESS_MESSAGE.format(reason=stall)
+                    self._append_final_message(messages, final_content)
+                    break
+
+            if self._token_allowance_spent(spec, usage):
+                stop_reason = "token_budget"
+                final_content = await self._wrap_up_after_budget(
+                    spec,
+                    messages,
+                    hook,
+                    record_response,
+                    iteration=iteration,
+                )
+                self._append_final_message(messages, final_content)
+                break
 
             current_iteration = iteration
             iteration += 1
@@ -640,7 +775,7 @@ class AgentRunner:
                     )
                     if resumed:
                         had_injections = True
-                        sampling_limit.reset()
+                        take_new_input()
                         skip_stop_check_once = True
                         continue
                     break
@@ -662,6 +797,9 @@ class AgentRunner:
                 messages,
                 response_observer=record_compaction_response,
                 extra_boundary=repeat_boundary,
+                on_summarized=(
+                    evidence_ledger.out_of_view if evidence_ledger is not None else None
+                ),
             )
             # Consume the loop signal: it buys one early compaction per threshold
             # crossing. The tracker re-arms it at the next threshold.
@@ -810,24 +948,29 @@ class AgentRunner:
                     if evidence_ledger is not None:
                         # The evidence half: a call that keeps returning the
                         # same result without ever repeating consecutively is
-                        # invisible to the tracker above. Calls it already
-                        # flagged stay with it, so each call contributes at
-                        # most one reminder to this batch. Both halves share
-                        # this one message (and so one note source): stacking
-                        # consecutive user turns would not survive providers
-                        # that require alternating roles.
+                        # invisible to the tracker above. Every call is
+                        # counted, so the stall streaks see all of them, but a
+                        # call the tracker already flagged keeps only its
+                        # reminder: each call contributes at most one reminder
+                        # to this batch. Both halves share this one message
+                        # (and so one note source): stacking consecutive user
+                        # turns would not survive providers that require
+                        # alternating roles.
                         for tc, result_message in zip(
                             response.tool_calls, completed_tool_results
                         ):
-                            if tc.id in flagged:
-                                continue
+                            tool = spec.tools.get(tc.name)
                             reminder = evidence_ledger.observe(
                                 tc.name,
                                 tc.arguments,
                                 result_message.get("content", ""),
+                                waits=getattr(tool, "waits", False) is True,
                             )
-                            if reminder is not None:
+                            if reminder is not None and tc.id not in flagged:
                                 reminders.append(reminder)
+                        warning = evidence_ledger.take_warning()
+                        if warning is not None:
+                            reminders.append(warning)
                     if reminders:
                         self._enter_noted(
                             spec,
@@ -866,7 +1009,7 @@ class AgentRunner:
                     )
                     if should_continue:
                         had_injections = True
-                        sampling_limit.reset()
+                        take_new_input()
                         stop_reason = "completed"
                         error = None
                         continue
@@ -892,7 +1035,7 @@ class AgentRunner:
                 )
                 if drained:
                     had_injections = True
-                    sampling_limit.reset()
+                    take_new_input()
                 await hook.after_iteration(context)
                 continue
 
@@ -991,7 +1134,7 @@ class AgentRunner:
                 await hook.on_stream_end(context, resuming=should_continue)
 
             if should_continue:
-                sampling_limit.reset()
+                take_new_input()
                 await hook.after_iteration(context)
                 continue
 
@@ -1029,7 +1172,7 @@ class AgentRunner:
                 )
                 if should_continue:
                     had_injections = True
-                    sampling_limit.reset()
+                    take_new_input()
                     stop_reason = "completed"
                     error = None
                     continue
@@ -1052,7 +1195,7 @@ class AgentRunner:
                 )
                 if should_continue:
                     had_injections = True
-                    sampling_limit.reset()
+                    take_new_input()
                     stop_reason = "completed"
                     error = None
                     continue
@@ -1111,7 +1254,7 @@ class AgentRunner:
             )
             if resumed:
                 had_injections = True
-                sampling_limit.reset()
+                take_new_input()
                 continue
             break
 
@@ -1295,6 +1438,78 @@ class AgentRunner:
                 continue
         return result
 
+    async def _wrap_up_after_budget(
+        self,
+        spec: AgentRunSpec,
+        messages: list[dict[str, Any]],
+        hook: AgentHook,
+        record_response: Callable[..., Awaitable[dict[str, int]]],
+        *,
+        iteration: int,
+    ) -> str:
+        """One answer without tools after the budget ran out, or a fixed note."""
+
+        if iteration == 0:
+            # Spent before this run asked anything: nothing to wrap up.
+            return _TOKEN_BUDGET_MESSAGE
+        self._enter_noted(
+            spec,
+            messages,
+            {"role": "user", "content": _TOKEN_BUDGET_WRAP_UP},
+            "token_budget",
+        )
+        context = AgentHookContext(iteration=iteration, messages=messages)
+        try:
+            view = self._request_view(spec, messages, iteration=iteration)
+            kwargs = self._build_request_kwargs(spec, view, tools=None)
+            response = await self._await_provider_response(
+                self.provider.chat_with_retry(**kwargs),
+                timeout_s=resolve_request_timeout_s(spec.llm_timeout_s),
+                streaming=False,
+            )
+            await record_response(response, context)
+            text = hook.finalize_content(context, response.content)
+        except Exception:
+            logger.exception(
+                "Budget wrap-up failed for {}", spec.session_key or "default"
+            )
+            return _TOKEN_BUDGET_MESSAGE
+        if response.finish_reason == "error" or is_blank_text(text):
+            return _TOKEN_BUDGET_MESSAGE
+        return str(text)
+
+    @staticmethod
+    def _token_allowance_spent(spec: AgentRunSpec, usage: dict[str, int]) -> bool:
+        """Whether the run has used up the tokens its host allows it."""
+        if spec.token_allowance is None:
+            return False
+        try:
+            allowance = spec.token_allowance()
+        except Exception:
+            logger.exception(
+                "token_allowance failed for {}; continuing run",
+                spec.session_key or "default",
+            )
+            return False
+        if allowance is None:
+            return False
+        # Every response carries a total (``_with_total``), and the Goal
+        # charges a Turn this same accumulated total when it settles.
+        return usage.get("total_tokens", 0) >= allowance
+
+    @staticmethod
+    def _with_total(usage: dict[str, int]) -> dict[str, int]:
+        """One response's usage with a total, so budgets count every response.
+
+        Some providers omit ``total_tokens`` or send 0; summing totals across
+        responses would then undercount.
+        """
+        if usage and usage.get("total_tokens", 0) <= 0:
+            usage["total_tokens"] = max(0, usage.get("prompt_tokens", 0)) + max(
+                0, usage.get("completion_tokens", 0)
+            )
+        return usage
+
     @staticmethod
     def _accumulate_usage(target: dict[str, int], addition: dict[str, int]) -> None:
         for key, value in addition.items():
@@ -1312,9 +1527,9 @@ class AgentRunner:
         spec: AgentRunSpec,
         tool_calls: list[ToolCallRequest],
         external_lookup_counts: dict[str, int],
-    ) -> tuple[list[Any], list[dict[str, str]], BaseException | None]:
+    ) -> tuple[list[Any], list[ToolEvent], BaseException | None]:
         batches = self._partition_tool_batches(spec, tool_calls)
-        tool_results: list[tuple[Any, dict[str, str], BaseException | None]] = []
+        tool_results: list[tuple[Any, ToolEvent, BaseException | None]] = []
         for batch in batches:
             if spec.concurrent_tools and len(batch) > 1:
                 tool_results.extend(
@@ -1332,7 +1547,7 @@ class AgentRunner:
                     )
 
         results: list[Any] = []
-        events: list[dict[str, str]] = []
+        events: list[ToolEvent] = []
         fatal_error: BaseException | None = None
         for result, event, error in tool_results:
             results.append(result)
@@ -1346,8 +1561,7 @@ class AgentRunner:
         spec: AgentRunSpec,
         tool_call: ToolCallRequest,
         external_lookup_counts: dict[str, int],
-    ) -> tuple[Any, dict[str, str], BaseException | None]:
-        _HINT = "\n\n[Analyze the error above and try a different approach.]"
+    ) -> tuple[Any, ToolEvent, BaseException | None]:
         allowed = spec.allowed_tool_names()
         if allowed is not None and tool_call.name not in allowed:
             visible = [
@@ -1366,7 +1580,7 @@ class AgentRunner:
                     f"Available: {available}"
                 )
                 return (
-                    message + _HINT,
+                    message + ERROR_HINT,
                     {
                         "name": tool_call.name,
                         "status": "error",
@@ -1383,7 +1597,7 @@ class AgentRunner:
                 f"Available: {available}"
             )
             return (
-                message + _HINT,
+                message + ERROR_HINT,
                 {
                     "name": tool_call.name,
                     "status": "denied",
@@ -1403,8 +1617,8 @@ class AgentRunner:
                 "detail": "repeated external lookup blocked",
             }
             if spec.fail_on_tool_error:
-                return lookup_error + _HINT, event, RuntimeError(lookup_error)
-            return lookup_error + _HINT, event, None
+                return lookup_error + ERROR_HINT, event, RuntimeError(lookup_error)
+            return lookup_error + ERROR_HINT, event, None
 
         # PreToolUse hook (C3). Fires before the permission gate — it may block
         # the call (errors-as-data, tool never runs), rewrite its arguments, or
@@ -1423,7 +1637,7 @@ class AgentRunner:
                         "detail": reason.replace("\n", " ").strip()[:120],
                     }
                     return (
-                        f"Error: blocked by PreToolUse hook: {reason}" + _HINT,
+                        f"Error: blocked by PreToolUse hook: {reason}" + ERROR_HINT,
                         event,
                         None,
                     )
@@ -1435,15 +1649,18 @@ class AgentRunner:
         # Permission gate (P1 security base). Denials and unresolved asks
         # become errors-as-data results the model can read and react to,
         # never exceptions — a blocked tool must not abort the run.
-        denial = await self._check_permission(spec, tool_call)
-        if denial is not None:
+        refusal = await self._check_permission(spec, tool_call)
+        if refusal is not None:
             event = {
                 "name": tool_call.name,
-                "status": "denied",
-                "detail": denial.replace("\n", " ").strip()[:120],
+                # A check that broke is a fault to see, not a decision.
+                "status": "error" if refusal.errored else "denied",
+                "detail": refusal.reason.replace("\n", " ").strip()[:120],
             }
             result = self._compose_hook_context(
-                f"Error: permission denied: {denial}" + _HINT, pre_contexts
+                f"Error: permission denied: {refusal.reason}" + ERROR_HINT,
+                pre_contexts,
+                event,
             )
             return result, event, None
 
@@ -1464,7 +1681,9 @@ class AgentRunner:
             }
             # Tool never ran (bad args) — surface pre-hook context, no PostToolUse.
             return (
-                self._compose_hook_context(prep_error + _HINT, pre_contexts),
+                self._compose_hook_context(
+                    prep_error + ERROR_HINT, pre_contexts, event
+                ),
                 event,
                 RuntimeError(prep_error) if spec.fail_on_tool_error else None,
             )
@@ -1508,7 +1727,7 @@ class AgentRunner:
                         spec,
                         tool_call,
                         ToolResult(
-                            message + _HINT,
+                            message + ERROR_HINT,
                             is_error=True,
                             metadata={
                                 "error_code": "TOOL_TIMEOUT",
@@ -1550,7 +1769,7 @@ class AgentRunner:
             return await self._finish_tool(
                 spec,
                 tool_call,
-                result + _HINT,
+                result + ERROR_HINT,
                 event,
                 RuntimeError(result) if spec.fail_on_tool_error else None,
                 pre_contexts,
@@ -1588,10 +1807,10 @@ class AgentRunner:
         spec: AgentRunSpec,
         tool_call: ToolCallRequest,
         result: Any,
-        event: dict[str, str],
+        event: ToolEvent,
         error: BaseException | None,
         pre_contexts: list[str],
-    ) -> tuple[Any, dict[str, str], BaseException | None]:
+    ) -> tuple[Any, ToolEvent, BaseException | None]:
         """Apply PostToolUse (the tool ran) and fold hook context into the result."""
         contexts = list(pre_contexts)
         if spec.post_tool_hook is not None:
@@ -1604,7 +1823,7 @@ class AgentRunner:
                     reason = getattr(post, "block_reason", None)
                     if reason:
                         contexts.append(f"PostToolUse hook feedback: {reason}")
-        return self._compose_hook_context(result, contexts), event, error
+        return self._compose_hook_context(result, contexts, event), event, error
 
     @staticmethod
     async def _call_tool_hook(hook: Any, *args: Any) -> Any:
@@ -1636,12 +1855,35 @@ class AgentRunner:
         return None
 
     @staticmethod
-    def _compose_hook_context(result: Any, contexts: list[str]) -> Any:
-        """Append accumulated hook context to a tool result the model will read."""
+    def _compose_hook_context(
+        result: Any, contexts: list[str], event: ToolEvent
+    ) -> Any:
+        """Append accumulated hook context to a tool result the model will read.
+
+        A structured value is first the JSON the model reads anyway, and a list
+        of content blocks gets the context as one more text block. For text,
+        ``event`` records where the result ends, so a display can leave the
+        context out without searching the text for it.
+        """
         if not contexts:
             return result
-        joined = "\n\n".join(f"[hook] {c}" for c in contexts)
-        content = f"{result}\n\n{joined}"
+        # What the model would read without the context: never "None". An
+        # empty ToolResult keeps its wrapper, and with it is_error.
+        filled = ensure_nonempty_tool_result(
+            event["name"], encode_structured_tool_result(result)
+        )
+        if isinstance(result, ToolResult) and not isinstance(filled, ToolResult):
+            filled = result.with_content(filled)
+        result = filled
+        if isinstance(result, dict):  # one content block
+            result = [result]
+        if isinstance(result, list):
+            event["hook_context_at"] = len(result)
+            context = with_hook_context("", contexts).lstrip()
+            return [*result, {"type": "text", "text": context}]
+        text = str(result)
+        event["hook_context_at"] = len(text)
+        content = with_hook_context(text, contexts)
         if isinstance(result, ToolResult):
             return result.with_content(content)
         return content
@@ -1750,8 +1992,8 @@ class AgentRunner:
         self,
         spec: AgentRunSpec,
         tool_call: ToolCallRequest,
-    ) -> str | None:
-        """Return a denial reason, or ``None`` if the call is permitted.
+    ) -> _Refusal | None:
+        """Return why the call may not run, or ``None`` if it is permitted.
 
         ``allow`` → ``None``. ``deny`` → its reason. ``ask`` → resolved via
         ``approval_callback`` (approved → ``None``, rejected → reason);
@@ -1775,7 +2017,7 @@ class AgentRunner:
                 "permission_checker failed for {}; denying by default",
                 tool_call.name,
             )
-            return "permission check errored (fail-closed)"
+            return _Refusal("permission check errored (fail-closed)", errored=True)
 
         value = self._decision_value(decision)
         if value == "allow":
@@ -1790,7 +2032,7 @@ class AgentRunner:
                 return None
             value, reason = "ask", flagged
         if value == "deny":
-            return reason or "denied by policy"
+            return _Refusal(reason or "denied by policy")
 
         # ask — a PermissionRequest hook may resolve it before the human is
         # prompted: a hook "deny" blocks, "allow" permits, no verdict falls
@@ -1801,7 +2043,7 @@ class AgentRunner:
             )
             if verdict is not None:
                 if getattr(verdict, "decision", None) == "deny":
-                    return (
+                    return _Refusal(
                         getattr(verdict, "message", None) or reason or "denied by hook"
                     )
                 if getattr(verdict, "decision", None) == "allow":
@@ -1809,7 +2051,7 @@ class AgentRunner:
 
         approver = spec.approval_callback
         if approver is None:
-            return (
+            return _Refusal(
                 (reason or "requires confirmation")
                 + " — no approver attached (non-interactive run), so this "
                 "action is blocked. Choose a path/command inside the allowed "
@@ -1821,10 +2063,10 @@ class AgentRunner:
                 approved = await approved
         except Exception:
             logger.exception("approval_callback failed for {}", tool_call.name)
-            return "approval request errored (fail-closed)"
+            return _Refusal("approval request errored (fail-closed)", errored=True)
         if approved:
             return None
-        return f"user rejected: {reason or 'action not approved'}"
+        return _Refusal(f"user rejected: {reason or 'action not approved'}")
 
     async def _emit_checkpoint(
         self,
@@ -2011,6 +2253,7 @@ class AgentRunner:
         *,
         response_observer: Callable[[LLMResponse], Awaitable[None]] | None = None,
         extra_boundary: BoundarySignal | None = None,
+        on_summarized: Callable[[], None] | None = None,
     ) -> list[dict[str, Any]]:
         """Relieve context pressure with the cheapest sufficient measure.
 
@@ -2018,10 +2261,13 @@ class AgentRunner:
         repeat-call loop, say, leaves no plan update behind. It only ever
         *permits* the below-pressure path: the clock's economics still decide.
 
-        The ladder (dsh's ordering): pressure gate → model-free prune of
+        ``on_summarized`` is called when a summary replaced old turns.
+
+        The ladder (dsh's ordering): pressure gate → model-free clear of old
+        tool results (microcompact, when armed) → model-free prune of
         oversized tool results → remeasure → only if still over pressure,
         a summarization round-trip that replaces old turns (C4a). Both
-        effects are persisted in ``messages``; the drop-based
+        model-free effects are persisted in ``messages``; the drop-based
         ``_snip_history`` fallback still follows for anything left over.
 
         PreCompact/PostCompact hooks fire around it; a PreCompact ``block`` skips
@@ -2043,6 +2289,28 @@ class AgentRunner:
             spec, messages, estimate, budget, extra_boundary=extra_boundary
         ):
             return messages
+
+        # Cheapest model-free rung first: clear OLD tool results to a
+        # placeholder, keeping only the most recent N plus the entire latest
+        # tool batch (the one the model has not read yet). This fires ahead of
+        # the middle-pruner because it is strictly cheaper (no per-block
+        # head/tail slicing) and clears the common "40 stale results still
+        # resident" case whole. The gate above already decided to compact using
+        # the provider's real token count, so no second estimate is made here.
+        # A landed clear is durable and never triggers a model round-trip.
+        if spec.microcompact is not None:
+            mc = _apply_microcompact(messages, spec.microcompact)
+            if mc.applied:
+                messages = mc.messages
+                logger.info(
+                    "Micro-cleared {} stale tool result(s) for {} (~{} tok)",
+                    mc.cleared,
+                    spec.session_key or "default",
+                    int(mc.savings_tokens),
+                )
+                estimate = self._estimate_prompt(spec, messages)
+                if estimate is None or estimate <= trigger:
+                    return messages
 
         # Model-free pass first (the dsh ladder): middle-prune oversized tool
         # results in the persisted history, remeasure, and skip the model
@@ -2139,6 +2407,8 @@ class AgentRunner:
             _COMPACT_TRIGGER_FRACTION,
         )
         self._notify_compaction_summary(spec, summary, messages, compacted, "auto")
+        if on_summarized is not None:
+            on_summarized()
         return compacted
 
     def _estimate_prompt(

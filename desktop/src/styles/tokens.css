@@ -3,31 +3,50 @@
   background: #e4e9e5;
   color-scheme: light dark;
 
-  /* Appearance preferences (src/app/appearance.ts) override the three
+  /* The dimmed page behind a dialog, a drawer or a floating panel. */
+  --scrim: rgb(18 22 20 / 32%);
+
+  /* Appearance preferences (src/app/appearance.ts) override the four
      variables below on the root element. They are declared here so the app
      works untouched when nothing has been customised, and so the defaults
      stay in the stylesheet rather than being duplicated in TypeScript. */
 
-  /* Empty by default; the preference prepends families to the stack. */
+  /* Empty by default; the preference prepends families to the stack. Declared
+     empty rather than omitted: `var()` with no fallback would make the whole
+     declaration invalid at computed-value time. */
   --font-ui-preferred: ;
+  --font-mono-preferred: ;
   --font-size-base: 14px;
   /* Width of the conversation column, its composer, and the goal rail —
      one value so the three cannot drift apart. */
   --conversation-width: min(820px, 100%);
 
-  font-family:
+  /* The interface face. Chinese falls to PingFang on macOS and Microsoft
+     YaHei on Windows; naming them keeps a Latin fallback from picking a
+     CJK face with odd Latin glyphs. */
+  --font-ui:
     var(--font-ui-preferred) -apple-system, BlinkMacSystemFont, "SF Pro Text",
-    "Segoe UI Variable", "Segoe UI", Inter, sans-serif;
+    "Segoe UI Variable", "Segoe UI", Inter, "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  font-family: var(--font-ui);
   font-size: var(--font-size-base);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
 
+  /* Titles use the interface face at display optical size, not a rounded
+     face: one family keeps headings and body text reading as one voice. */
   --font-display:
-    ui-rounded, "SF Pro Rounded", "Avenir Next", "Segoe UI Variable Display",
-    -apple-system, BlinkMacSystemFont, sans-serif;
+    var(--font-ui-preferred) -apple-system, BlinkMacSystemFont, "SF Pro Display",
+    "Segoe UI Variable Display", "Segoe UI", Inter, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei",
+    "Noto Sans CJK SC", sans-serif;
+  /* ui-monospace and "SFMono-Regular" reach SF Mono only in Safari; Chromium
+     on macOS needs Menlo or Monaco, or it falls back to Courier. */
   --font-mono:
-    "SFMono-Regular", ui-monospace, "Cascadia Code", Consolas, monospace;
+    var(--font-mono-preferred) ui-monospace, "SFMono-Regular", "SF Mono", Menlo,
+    Monaco, "Cascadia Code", Consolas, "Liberation Mono", "DejaVu Sans Mono",
+    monospace;
 
   /* Type scale.
      Every step is `rem`, so it resolves against the root font-size — which is

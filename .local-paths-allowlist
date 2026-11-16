@@ -17,3 +17,8 @@ docs/ROUTER_SUPPLY_CHAIN_HARDENING.md
 # tests/test_check_local_paths.py is the guard's own test corpus: its
 # parametrised lines must quote the exact layouts the patterns assert on.
 tests/test_check_local_paths.py
+# Upstream v2.4.0 desktop fixture: the Windows path it quotes uses a generic
+# placeholder profile name, not this machine's account. Matched by the guard's
+# windows-user-profile pattern; keeping upstream's test byte-identical is worth
+# more than rewriting it into a local divergence.
+desktop/src/features/thread/sessionFolder.test.ts

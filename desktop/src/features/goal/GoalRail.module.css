@@ -11,16 +11,15 @@
   align-items: center;
   gap: 7px;
   padding: 0 12px;
-  border: 1px solid color-mix(in srgb, var(--signal) 15%, var(--border-subtle));
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--surface-raised) 84%, transparent);
   color: var(--text-secondary);
-  box-shadow: var(--shadow-soft);
   backdrop-filter: blur(14px);
 }
 
 .emptyRail:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--signal) 28%, var(--border-subtle));
+  border-color: var(--border-strong);
   background: var(--surface-raised);
   color: var(--text-primary);
 }
@@ -30,8 +29,8 @@
 }
 
 .emptyRail span {
-  font-size: var(--text-2xs);
-  font-weight: var(--weight-bold);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
 }
 
 .emptyRail small {
@@ -49,21 +48,7 @@
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-md);
   background: color-mix(in srgb, var(--surface-raised) 91%, transparent);
-  box-shadow: var(--shadow-soft);
   backdrop-filter: blur(16px);
-}
-
-.rail[data-status="active"] {
-  border-color: color-mix(in srgb, var(--signal) 24%, var(--border-subtle));
-}
-
-.rail[data-status="complete"] {
-  border-color: color-mix(in srgb, var(--success) 25%, var(--border-subtle));
-}
-
-.rail[data-status="blocked"],
-.rail[data-status="budget_limited"] {
-  border-color: color-mix(in srgb, var(--attention) 28%, var(--border-subtle));
 }
 
 .summary {
@@ -113,8 +98,8 @@
 .summaryText strong {
   overflow: hidden;
   color: var(--text-primary);
-  font-size: var(--text-2xs);
-  font-weight: var(--weight-bold);
+  font-size: var(--text-xs);
+  font-weight: var(--weight-medium);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -125,12 +110,21 @@
   align-items: center;
   gap: 4px;
   color: var(--text-tertiary);
-  font: var(--text-micro) var(--font-mono);
+  font: var(--text-2xs) var(--font-ui);
 }
 
 .summaryText i {
   opacity: 0.6;
   font-style: normal;
+}
+
+.summaryText [data-review="passed"] {
+  color: var(--success);
+}
+
+.summaryText [data-review="rejected"],
+.summaryText [data-review="impossible"] {
+  color: var(--attention);
 }
 
 .summary progress {
@@ -184,15 +178,20 @@
   color: var(--text-primary);
 }
 
+/* An opened Goal can hold a long review: it scrolls inside the card, so the
+   card's own header and actions never leave the window. */
 .details {
   display: grid;
   grid-column: 1 / -1;
   gap: 7px;
+  max-height: min(60vh, 560px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 4px 12px 10px 41px;
   border-top: 1px solid var(--border-subtle);
 }
 
-.details ul {
+.details > ul {
   display: grid;
   gap: 4px;
   margin: 5px 0 0;
@@ -200,7 +199,7 @@
   list-style: none;
 }
 
-.details li {
+.details > ul > li {
   display: flex;
   align-items: flex-start;
   gap: 6px;
@@ -209,13 +208,13 @@
   line-height: 1.45;
 }
 
-.details li svg {
+.details > ul > li > svg {
   flex: 0 0 auto;
   margin-top: 1px;
   color: var(--success);
 }
 
-.details p {
+.details > p {
   margin: 0;
   color: var(--text-tertiary);
   font-size: var(--text-2xs);
@@ -231,69 +230,13 @@
   background: var(--surface-inset);
 }
 
-.outcome > header {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 10px;
-}
-
-.outcome > header strong {
-  color: var(--text-primary);
-  font-size: var(--text-2xs);
-  font-weight: var(--weight-bold);
-}
-
-.outcome > header small,
 .outcome > small {
   color: var(--text-tertiary);
-  font: var(--text-micro) var(--font-mono);
+  font: var(--text-2xs) var(--font-ui);
 }
 
-.outcome code {
+.outcome > small code {
   color: var(--text-secondary);
-}
-
-.evidence {
-  display: grid;
-  gap: 4px;
-  margin-top: 2px;
-}
-
-.evidence > span {
-  color: var(--text-tertiary);
-  font-size: var(--text-micro);
-  font-weight: var(--weight-bold);
-  text-transform: uppercase;
-  letter-spacing: var(--tracking-caps);
-}
-
-.evidence button {
-  display: grid;
-  min-width: 0;
-  grid-template-columns: 13px minmax(0, 1fr);
-  align-items: center;
-  gap: 5px;
-  padding: 5px 7px;
-  border-radius: var(--radius-xs);
-  color: var(--text-secondary);
-  text-align: left;
-}
-
-.evidence button:hover {
-  background: var(--surface-hover);
-  color: var(--text-primary);
-}
-
-.evidence button svg {
-  color: var(--success);
-}
-
-.evidence button span {
-  overflow: hidden;
-  font-size: var(--text-micro);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .clearButton {
@@ -415,7 +358,7 @@
 
 .editor legend small {
   color: var(--text-tertiary);
-  font: var(--text-micro) var(--font-mono);
+  font: var(--text-2xs) var(--font-ui);
 }
 
 .skillList {

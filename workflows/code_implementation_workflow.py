@@ -1,7 +1,7 @@
 """
 Paper Code Implementation Workflow — unified on the core AgentRunner kernel.
 
-P0 unification (see DEEPCODE_V2_MASTER_PLAN.md):
+P0 unification:
 - The former hand-rolled ``_pure_code_implementation_loop`` (800-iteration
   while loop with a bespoke text protocol) is gone. The implementation
   phase now runs on ``core.agent_runtime.runner.AgentRunner`` — the same
@@ -252,7 +252,7 @@ class _InstrumentedTool(AliasedTool):
         if state.abort_reason:
             return f"Error: tool execution aborted: {state.abort_reason}"
 
-        loop_status = state.loop_detector.check_tool_call(self.name)
+        loop_status = state.loop_detector.check_tool_call(self.name, kwargs)
         if loop_status["should_stop"]:
             state.abort_reason = loop_status["message"]
             state.run_status = (

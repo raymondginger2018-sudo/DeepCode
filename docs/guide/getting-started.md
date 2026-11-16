@@ -18,7 +18,7 @@ deepcode init
 ```
 
 If you already installed DeepCode, skip this step. For installation from source
-or help setting up `uv`, see [installation](../../README.md#install-the-runtime).
+or help setting up `uv`, see [installation](../../README.md#quick-start).
 If your terminal cannot find `deepcode`, run `uv tool update-shell` and open a
 new terminal.
 
@@ -77,8 +77,8 @@ record that trust once for each project. DeepCode will still ask about tool
 actions that require your approval.
 
 **Using Desktop or Web?** Create the folder, add it as a Project, confirm that
-you trust it, and click **New thread**. A thread is a saved conversation about
-your project. You will also see it called a Session in the TUI.
+you trust it, and click **New Session**. A Session is a saved conversation
+about your project, the same in Desktop, Web and the TUI.
 
 Before sending the task, check the selected model. In the TUI, `/model` opens
 the model picker; Desktop and Web show the selection beside the message box.
@@ -106,7 +106,7 @@ choose whether to allow it. In the TUI:
 | Response | What it allows |
 |---|---|
 | `y` | This action once |
-| `a` | This tool for the rest of the current Session |
+| `a` | The same kind of action for the rest of the current Session: the same command (`git status …`, `npm run test …`), or edits in this workspace. The prompt names what `a` covers. |
 | `n` | Deny this action |
 
 Desktop and Web show buttons for answering the same requests. You can send a
@@ -156,7 +156,7 @@ deepcode --resume SESSION_ID
 ```
 
 Replace `SESSION_ID` with your conversation's ID. In Desktop/Web, open the
-project and select the conversation from its thread list. Try switching to
+project and select the conversation from its Session list. Try switching to
 another interface—you can continue the same conversation there.
 
 Closing the interface leaves a running task in the background. To stop work,
@@ -168,4 +168,4 @@ follow [Troubleshooting](troubleshooting.md) to return to the task.
 - [Use the terminal UI](the-tui.md): attach files, choose Skills, and queue tasks.
 - [Manage conversations](sessions.md): resume work and make room in long chats.
 - [Add project instructions](skills-and-memory.md): teach DeepCode your conventions.
-- [Work on larger goals](goals-and-headless.md): continue a task across turns or run it on a schedule.
+- [Work on larger goals](goals-and-headless.md): continue a task across Turns or run it on a schedule.

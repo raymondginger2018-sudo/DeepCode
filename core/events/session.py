@@ -32,9 +32,11 @@ from loguru import logger
 from core.agent_runtime.compaction import message_chars
 from core.agent_runtime.context import EnvironmentContext
 from core.agent_runtime.hook import AgentHook, AgentHookContext
+from core.agent_runtime.microcompact import MicrocompactPolicy
 from core.agent_runtime.runner import AgentRunner, AgentRunSpec
 from core.agent_runtime.token_meter import ProviderAnchoredTokenMeter
 from core.agent_runtime.tools.base import ToolResult
+from core.agent_runtime.tools.model_notes import without_error_hint
 from core.agent_runtime.tools.registry import ToolRegistry
 from core.events.protocol import (
     AgentMessage,
@@ -89,6 +91,22 @@ def _one_line_detail(value: str, *, limit: int = 80) -> str:
         return ""
     text = value.strip().splitlines()[0] if value.strip() else ""
     return text[:limit] + ("…" if len(text) > limit else "")
+
+
+def display_preview(result: Any, *, hook_context_at: int | None = None) -> str:
+    """The bounded preview of a tool result that people see.
+
+    It leaves out what only the model needs: the error hint, and hook context
+    from ``hook_context_at`` on (see ``ToolEvent``). Used for a live Turn's
+    tool items and for those rebuilt from the session file, so both read the
+    same.
+    """
+    if hook_context_at is not None:
+        result = result[:hook_context_at]
+    if isinstance(result, str):
+        # A ToolResult is a str too; the preview needs only its text.
+        result = without_error_hint(str(result))
+    return summarize_result(result)
 
 
 def _is_error_result(result: Any) -> bool:
@@ -363,7 +381,10 @@ class _EventEmittingHook(AgentHook):
             )
 
     async def after_iteration(self, context: AgentHookContext) -> None:
-        for call, result in zip(context.tool_calls, context.tool_results):
+        # The runner reports one event per call, in order.
+        for call, result, event in zip(
+            context.tool_calls, context.tool_results, context.tool_events
+        ):
             is_error = _is_error_result(result)
             if call.name.lower() == "update_plan" and not is_error:
                 try:
@@ -377,7 +398,10 @@ class _EventEmittingHook(AgentHook):
                     call_id=call.id,
                     name=call.name,
                     is_error=is_error,
-                    result_preview=summarize_result(result),
+                    result_preview=display_preview(
+                        result, hook_context_at=event.get("hook_context_at")
+                    ),
+                    denied=event.get("status") == "denied",
                 )
             )
 
@@ -401,6 +425,7 @@ class AgentSession:
         hooks_engine: Any | None = None,
         agent_context: tuple[str, str] | None = None,
         context_window_tokens: int | None = None,
+        microcompact: bool = False,
         workspace: str | Path | None = None,
         streaming: bool = False,
         streaming_transport: bool | None = None,
@@ -408,6 +433,7 @@ class AgentSession:
         execution_profile: Any | None = None,
         tool_filter: Any | None = None,
         closure_callback: Any | None = None,
+        token_allowance: Any | None = None,
         mcp_runtime: McpSessionRuntime | None = None,
         provider_cleanup: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
@@ -452,6 +478,10 @@ class AgentSession:
         _cw = _os.environ.get("DEEPCODE_CONTEXT_WINDOW", "").strip()
         if _cw.isdigit():
             self._context_window_tokens = int(_cw)
+        # User-facing microcompact switch: arms the model-free stale-tool-result
+        # clear in the runner's pressure gate (see core.agent_runtime.
+        # microcompact). Off by default so existing runs are unchanged.
+        self._microcompact = microcompact
         # The execution root is model-visible Turn context, not just an
         # implementation detail of file and shell tools. This keeps Skill
         # resource paths from being mistaken for the task workspace.
@@ -482,6 +512,10 @@ class AgentSession:
         # this to ask the model for one final complete/blocked/continue decision;
         # ordinary Turns leave it unset.
         self._closure_callback = closure_callback
+        # Optional application-owned token limit, asked before every model
+        # request (see ``AgentRunSpec.token_allowance``). Goal Turns use it so
+        # a Goal's budget holds inside a Turn.
+        self._token_allowance = token_allowance
         # P1-5: compaction summaries → memory vault (compacted sessions stay
         # retrievable). Built once here so auto and manual compaction share it.
         self._compaction_summary_sink = self._make_compaction_summary_sink()
@@ -565,6 +599,20 @@ class AgentSession:
 
     async def next_event(self) -> Event:
         return await self._events.get()
+
+    async def settle_events(self, *, max_yields: int = 100) -> None:
+        """Let the stream consumer take every event emitted so far.
+
+        The Turn consumer records each event synchronously as it takes it, and
+        it takes everything queued in one go, so once the queue is empty the
+        Turn record shows every step reported before this call. Bounded: with
+        no consumer running the queue never empties, and this simply returns.
+        """
+
+        for _ in range(max_yields):
+            if self._events.empty():
+                return
+            await asyncio.sleep(0)
 
     async def run_stream(self, op: Op):
         """Submit ``op`` and yield events live until the turn ends.
@@ -1208,6 +1256,7 @@ class AgentSession:
             transient_context_messages=tuple(turn_context_messages),
             workspace=self._workspace,
             context_window_tokens=self._context_window_tokens,
+            microcompact=MicrocompactPolicy() if self._microcompact else None,
             hook=event_hook,
             permission_checker=self._permission_checker,
             approval_callback=self._approval_callback,
@@ -1232,6 +1281,7 @@ class AgentSession:
                 else None
             ),
             compaction_summary_sink=self._compaction_summary_sink,
+            token_allowance=self._token_allowance,
         )
 
         try:

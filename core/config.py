@@ -118,6 +118,11 @@ class AgentDefaults(_Base):
     max_tool_iterations: int = 200
     max_tool_result_chars: int = 16_000
     context_window_tokens: int = 65_536
+    # Model-free microcompact pass: when True, stale tool results are replaced
+    # by a placeholder under the runner's pressure gate before the summarizer
+    # runs (see core.agent_runtime.microcompact). Off by default — existing
+    # runs are unchanged.
+    microcompact: bool = False
 
 
 class AgentPhase(_Base):
@@ -418,6 +423,27 @@ class WorkspaceConfig(_Base):
     max_input_mb: int = 100
 
 
+class GoalConfig(_Base):
+    """Thread Goal completion verification policy.
+
+    - ``completion_verifier``: ``"off"`` (default) keeps legacy behavior — the
+      model's ``update_goal(status="complete")`` is recorded directly. ``"rule"``
+      arms the built-in fail-closed verifier: every ``complete`` claim is judged
+      exactly once, asynchronously, against the real objective plus this Turn's
+      evidence, and the verifier's justification is returned to the model.
+      ``"reviewer"`` runs the same rule check, then has an independent agent
+      with a read-only view of the workspace check the claim: it reads the
+      changes and re-runs the checks before the Goal is recorded complete.
+    - ``max_rejections``: after this many rejected completion claims in a row
+      with no file changes in between, the Goal is moved to ``blocked``
+      (instead of letting the model burn Turns retrying); after
+      ``MAX_TOTAL_REJECTIONS`` (10) it is blocked whatever changed.
+    """
+
+    completion_verifier: Literal["off", "rule", "reviewer"] = "off"
+    max_rejections: int = Field(default=3, ge=1)
+
+
 class DictationConfig(_Base):
     """Voice input for the prompt box, transcribed by a Parakeet-style server.
 
@@ -580,6 +606,7 @@ class DeepCodeConfig(BaseSettings):
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     security: SecurityConfig = Field(default_factory=SecurityConfig)
     workspace: WorkspaceConfig = Field(default_factory=WorkspaceConfig)
+    goal: GoalConfig = Field(default_factory=GoalConfig)
     # Absent means "voice input is off"; present means the user picked an
     # endpoint for it. A default *instance* could not tell those apart, and a
     # disabled microphone that still ships an endpoint would be a config that

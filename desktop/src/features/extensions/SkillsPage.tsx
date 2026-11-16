@@ -7,9 +7,12 @@ import type {
   Project,
   SkillInfo,
 } from "../../generated/app-server";
+import { confirmAction } from "../../platform/confirmAction";
 import type { ClientRuntime } from "../../rpc/contracts";
 import styles from "../management/ManagementWorkspace.module.css";
 import { MarkdownContent } from "../thread/MarkdownContent";
+import { configScopeLabel } from "../../app/configScope";
+import { skillOriginLabel, skillStatusLabel } from "./skillPresentation";
 import { useSkillManagement } from "./useSkillManagement";
 
 interface SkillsPageProps {
@@ -51,9 +54,6 @@ export function SkillsPage({ runtime, project, onCreateSkill }: SkillsPageProps)
     <section className={styles.page} aria-labelledby="skills-title">
       <header className={styles.pageHeader}>
         <div>
-          <p className={styles.eyebrow}>
-            {t("skills.eyebrow", "Reusable workflows")}
-          </p>
           <h1 id="skills-title">{t("skills.title", "Skills")}</h1>
           <p>
             {t(
@@ -75,9 +75,9 @@ export function SkillsPage({ runtime, project, onCreateSkill }: SkillsPageProps)
               onChange={(event) => setScope(event.target.value as ConfigScope)}
             >
               <option value="project">
-                {t("skills.scopeProject", "This project")}
+                {configScopeLabel("project", t)}
               </option>
-              <option value="user">{t("skills.scopeUser", "User settings")}</option>
+              <option value="user">{configScopeLabel("user", t)}</option>
             </select>
           </label>
           <button
@@ -147,8 +147,8 @@ export function SkillsPage({ runtime, project, onCreateSkill }: SkillsPageProps)
                     onClick={() => void catalog.selectSkill(skill.id)}
                   >
                     <span className={styles.skillRowMeta}>
-                      {skill.originLabel}
-                      <em data-status={skill.status}>{skill.status}</em>
+                      {skillOriginLabel(skill, t)}
+                      <em data-status={skill.status}>{skillStatusLabel(skill.status, t)}</em>
                     </span>
                     <strong>
                       {skill.displayName ??
@@ -173,7 +173,7 @@ export function SkillsPage({ runtime, project, onCreateSkill }: SkillsPageProps)
               {catalog.selectedSkill ? (
                 <>
                   <p className={styles.eyebrow}>
-                    {catalog.selectedSkill.originLabel}
+                    {skillOriginLabel(catalog.selectedSkill, t)}
                   </p>
                   <h2>
                     {catalog.selectedSkill.displayName ??
@@ -188,7 +188,7 @@ export function SkillsPage({ runtime, project, onCreateSkill }: SkillsPageProps)
                       className={styles.badge}
                       data-status={catalog.selectedSkill.status}
                     >
-                      {catalog.selectedSkill.status}
+                      {skillStatusLabel(catalog.selectedSkill.status, t)}
                     </span>
                     <button
                       type="button"
@@ -216,18 +216,24 @@ export function SkillsPage({ runtime, project, onCreateSkill }: SkillsPageProps)
                         disabled={catalog.loading}
                         onClick={() => {
                           const selected = catalog.selectedSkill;
-                          if (
-                            selected &&
-                            window.confirm(
-                              t(
-                                "skills.deleteConfirm",
-                                "Delete the managed Skill “{{name}}”?",
-                                { name: selected.name },
-                              ),
-                            )
-                          ) {
-                            void catalog.deleteSkill(selected.id);
-                          }
+                          if (!selected) return;
+                          void (async () => {
+                            if (
+                              await confirmAction(
+                                t(
+                                  "skills.deleteConfirm",
+                                  "Delete the managed Skill “{{name}}”?",
+                                  { name: selected.name },
+                                ),
+                                {
+                                  destructive: true,
+                                  confirmLabel: t("skills.delete", "Delete"),
+                                },
+                              )
+                            ) {
+                              await catalog.deleteSkill(selected.id);
+                            }
+                          })();
                         }}
                       >
                         <Trash2 size={14} />

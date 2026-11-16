@@ -12,17 +12,19 @@ converting or copying its Session.
 
 ## Start Desktop
 
-After installing the CLI, run:
+There are no Desktop installers on the GitHub Releases page yet, so Desktop
+runs from a source checkout. Follow [Run from source](#run-from-source) below,
+then run:
 
 ```console
 deepcode desktop
 ```
 
-A local-source CLI installation launches its recorded checkout and prepares
-missing development resources. A published CLI opens an installed Desktop app.
-Use `deepcode desktop --source /path/to/DeepCode` to choose a checkout explicitly,
-or `deepcode desktop --app /path/to/application` for a custom app location.
-See the [main installation guide](../README.md#install-the-runtime) for setup.
+A CLI installed from a local checkout launches that checkout and prepares
+missing development resources. Use `deepcode desktop --source /path/to/DeepCode`
+to choose a checkout explicitly, or
+`deepcode desktop --app /path/to/application` to open an app you built
+yourself. The [main README](../README.md#desktop) has the short version.
 
 ## Run from source
 
@@ -266,8 +268,8 @@ execution are available from the interactive CLI with `/goal`.
 ### Run an Automation
 
 Open **Automations** after selecting a trusted Project. A definition may be
-manual or interval-based and owns one canonical Goal Thread. **Run now**
-creates an idempotent Run; **Runs** shows its durable history; **Open Thread**
+manual or interval-based and owns one Goal Session. **Run now**
+creates an idempotent Run; **Runs** shows its durable history; **Open Session**
 opens the same conversation, tools, approvals, evidence, and continuation
 controls used by interactive work.
 
@@ -310,6 +312,7 @@ npm run build:sidecar
 npm run audit:licenses
 npm run lint
 npm run test
+npm run test:web
 npm run check:protocol
 npm run build
 cd src-tauri
@@ -317,6 +320,11 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
+
+`npm run test:web` builds the web client and runs the Playwright browser
+acceptance; install Chromium with `npx playwright install chromium` first.
+The suite starts the local service with the Python test environment described
+in [Working with CI](../docs/CI.md).
 
 `setup:sidecar` is idempotent. It creates `build/sidecar/.venv` and installs the
 locked runtime plus PyInstaller. Regenerate `sidecar-requirements.lock` from

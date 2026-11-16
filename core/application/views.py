@@ -6,8 +6,9 @@ leaking into JSON-RPC or CLI consumers.
 
 from __future__ import annotations
 
+import os
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from core.domain.approval import Approval
 from core.domain.artifact import Artifact
@@ -16,9 +17,12 @@ from core.domain.event import DomainEvent
 from core.domain.item import Item
 from core.domain.project import Project
 from core.domain.thread import Thread
-from core.domain.thread_goal import GoalOutcome, ThreadGoal
+from core.domain.thread_goal import GoalCheck, GoalOutcome, ThreadGoal
 from core.domain.turn import Turn
 from core.domain.workflow import WorkflowRun
+
+if TYPE_CHECKING:
+    from core.application.project_service import DirectoryListing
 
 
 def file_entry_view(entry) -> dict[str, Any]:
@@ -215,6 +219,20 @@ def hook_info_view(hook) -> dict[str, Any]:
     }
 
 
+def hook_discovery_view(discovery) -> dict[str, Any]:
+    approval = discovery.project_hooks
+    return {
+        "hooks": [hook_info_view(hook) for hook in discovery.hooks],
+        "warnings": list(discovery.warnings),
+        "truncated": discovery.truncated,
+        "projectHooks": {
+            "digest": approval.digest,
+            "approvedDigest": approval.approved_digest,
+            "status": approval.status,
+        },
+    }
+
+
 def mcp_server_view(server) -> dict[str, Any]:
     return {
         "id": server.id,
@@ -274,6 +292,11 @@ def agent_preset_view(preset) -> dict[str, Any]:
         "name": preset.display_name or preset.id,
         "description": preset.description,
         "tools": list(preset.tools) if preset.tools is not None else None,
+        "disallowedTools": (
+            list(preset.disallowed_tools)
+            if preset.disallowed_tools is not None
+            else None
+        ),
         "broken": preset.broken,
     }
 
@@ -375,12 +398,19 @@ def thread_goal_view(goal: ThreadGoal) -> dict[str, Any]:
         "objective": goal.objective,
         "status": goal.status.value,
         "tokenBudget": goal.token_budget,
+        "timeBudgetSeconds": goal.time_budget_seconds,
         "tokensUsed": goal.tokens_used,
         "timeUsedSeconds": goal.time_used_seconds,
         "skillIds": list(goal.skill_ids),
+        "checks": [goal_check_view(check) for check in goal.checks],
+        "proposedChecks": [goal_check_view(check) for check in goal.proposed_checks],
         "createdAt": timestamp(goal.created_at),
         "updatedAt": timestamp(goal.updated_at),
     }
+
+
+def goal_check_view(check: GoalCheck) -> dict[str, Any]:
+    return {"requirement": check.requirement, "command": list(check.command)}
 
 
 def goal_outcome_view(outcome: GoalOutcome) -> dict[str, Any]:
@@ -419,6 +449,19 @@ def project_view(project: Project) -> dict[str, Any]:
         "createdAt": timestamp(project.created_at),
         "updatedAt": timestamp(project.updated_at),
         "lastOpenedAt": timestamp(project.last_opened_at),
+    }
+
+
+def directory_listing_view(listing: DirectoryListing) -> dict[str, Any]:
+    return {
+        "path": listing.path,
+        "parent": listing.parent,
+        "home": listing.home,
+        "folders": [
+            {"name": name, "path": os.path.join(listing.path, name)}
+            for name in listing.folders
+        ],
+        "truncated": listing.truncated,
     }
 
 

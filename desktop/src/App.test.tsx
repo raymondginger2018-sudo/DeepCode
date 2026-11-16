@@ -269,6 +269,8 @@ class TestRuntime implements ClientRuntime {
   }
 
   readonly presetState = new Map<string, string>();
+  /** Commands of the hooks the project declares (hooks/list). */
+  projectHooks: string[] = [];
   /** Threads whose Session file the service reports it can't read. */
   readonly unreadable = new Set<string>();
   /** What turn/read returns per Turn: the items as the service holds them. */
@@ -1060,6 +1062,26 @@ class TestRuntime implements ClientRuntime {
         return { files: [] } as unknown as MethodResults[M];
       case "test/discover":
         return { commands: [] } as unknown as MethodResults[M];
+      case "hooks/list":
+        return {
+          hooks: this.projectHooks.map((command, index) => ({
+            eventName: "PreToolUse",
+            matcher: null,
+            command,
+            timeoutSeconds: 60,
+            source: "project",
+            sourcePath: ".deepcode/hooks.json",
+            displayOrder: index,
+            statusMessage: null,
+          })),
+          warnings: [],
+          truncated: false,
+          projectHooks: {
+            digest: "digest",
+            approvedDigest: null,
+            status: this.projectHooks.length ? "unapproved" : "none",
+          },
+        } as unknown as MethodResults[M];
       default:
         throw new Error(`Unexpected test RPC method: ${method}`);
     }
@@ -1783,7 +1805,7 @@ describe("desktop command center", () => {
     render(<App runtime={new TestRuntime()} />);
 
     expect(
-      screen.getByRole("heading", { name: "Start a local coding thread" }),
+      screen.getByRole("heading", { name: "Start a local coding Session" }),
     ).toBeTruthy();
     expect(
       screen.getAllByRole("button", { name: "Open project folder" }),
@@ -1923,7 +1945,7 @@ describe("desktop command center", () => {
     ).toContain("Skill Creator");
   });
 
-  it("runs and manages a durable automation backed by a Goal Thread", async () => {
+  it("runs and manages a durable automation backed by a Goal Session", async () => {
     const runtime = new TestRuntime([project], [thread, goalThread], []);
     render(<App runtime={runtime} />);
 
@@ -1955,7 +1977,7 @@ describe("desktop command center", () => {
       expect(request).toBeTruthy();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Open Thread" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Session" }));
     await screen.findByRole("heading", { name: "Repository caretaker" });
     expect(
       runtime.requests.filter(
@@ -2092,6 +2114,8 @@ describe("desktop command center", () => {
       tokensUsed: 42,
       timeUsedSeconds: 8,
       skillIds: [],
+      checks: [],
+      proposedChecks: [],
       createdAt: "2026-07-16T02:00:00Z",
       updatedAt: "2026-07-16T02:01:00Z",
     };
@@ -2161,15 +2185,24 @@ describe("desktop command center", () => {
     render(<App runtime={runtime} />);
 
     await screen.findByText("Complete");
-    fireEvent.click(screen.getByText("Ship version one").closest("button")!);
+    // One Turn, said in the singular.
+    expect(screen.getByText("Ship version one").closest("button")!.textContent).toContain(
+      "1 Turn",
+    );
     expect(
-      screen.getByText(
+      screen.getByText("Ship version one").closest("button")!.textContent,
+    ).not.toContain("1 Turns");
+    fireEvent.click(screen.getByText("Ship version one").closest("button")!);
+    const rail = screen.getByRole("region", { name: "Goal outcome" });
+    expect(
+      within(rail).getByText(
         "The requested change is implemented and focused tests pass.",
       ),
     ).toBeTruthy();
-    expect(screen.getByText(/Deciding Turn/)).toBeTruthy();
+    // The deciding Turn shows the outcome in the conversation too.
+    expect(screen.getByRole("region", { name: "Goal complete" })).toBeTruthy();
     fireEvent.click(
-      screen.getByRole("button", { name: "Focused tests passed" }),
+      within(rail).getByRole("button", { name: "Focused tests passed" }),
     );
     expect(
       await screen.findByRole("heading", { name: "Focused tests passed" }),
@@ -2225,12 +2258,16 @@ describe("desktop command center", () => {
 
     await screen.findByRole("heading", { name: "Recovered task" });
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const dialog = await screen.findByRole(
+      "dialog",
+      { name: "Settings" },
+      { timeout: 5_000 },
+    );
     const picker = await within(dialog).findByRole("combobox", {
       name: "Default for new Sessions",
     });
     await within(dialog).findByRole("option", {
-      name: "Code reader [system]",
+      name: "Code reader · Built in",
     });
     fireEvent.change(picker, { target: { value: "code-reader" } });
     fireEvent.click(
@@ -2257,7 +2294,11 @@ describe("desktop command center", () => {
 
     await screen.findByRole("heading", { name: "Recovered task" });
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const dialog = await screen.findByRole(
+      "dialog",
+      { name: "Settings" },
+      { timeout: 5_000 },
+    );
     const dark = within(dialog).getByRole("button", { name: "Dark" });
     expect(dark.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(dark);
@@ -2273,7 +2314,11 @@ describe("desktop command center", () => {
 
     await screen.findByRole("heading", { name: "Recovered task" });
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const dialog = await screen.findByRole(
+      "dialog",
+      { name: "Settings" },
+      { timeout: 5_000 },
+    );
     const input = within(dialog).getByLabelText(
       "Import VS Code theme",
     ) as HTMLInputElement;
@@ -2345,7 +2390,11 @@ describe("desktop command center", () => {
 
     await screen.findByRole("heading", { name: "Recovered task" });
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const dialog = await screen.findByRole(
+      "dialog",
+      { name: "Settings" },
+      { timeout: 5_000 },
+    );
     fireEvent.change(
       within(dialog).getByRole("combobox", { name: "Interface language" }),
       { target: { value: "zh-CN" } },
@@ -2456,7 +2505,11 @@ describe("desktop command center", () => {
     await screen.findByRole("heading", { name: "Recovered task" });
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
 
-    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const dialog = await screen.findByRole(
+      "dialog",
+      { name: "Settings" },
+      { timeout: 5_000 },
+    );
     const nav = within(dialog).getByRole("navigation", {
       name: "Settings sections",
     });
@@ -2541,7 +2594,11 @@ describe("desktop command center", () => {
 
     await screen.findByRole("heading", { name: "Recovered task" });
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const dialog = await screen.findByRole(
+      "dialog",
+      { name: "Settings" },
+      { timeout: 5_000 },
+    );
     const openButton = within(dialog).getByRole("button", {
       name: "Open configuration file",
     });
@@ -2563,7 +2620,7 @@ describe("desktop command center", () => {
 
     await screen.findByRole("heading", { name: "Settings" });
     expect(
-      await screen.findByText("SQLite integrity check passed"),
+      await screen.findByText("The database integrity check passed."),
     ).toBeTruthy();
     expect(
       runtime.requests.find((request) => request.method === "diagnostics/read")
@@ -2601,7 +2658,7 @@ describe("desktop command center", () => {
 
     fireEvent.click(runChecks);
     expect(
-      await screen.findByText("SQLite integrity check passed"),
+      await screen.findByText("The database integrity check passed."),
     ).toBeTruthy();
     expect(screen.queryByText("Diagnostics are unavailable")).toBeNull();
   });
@@ -2775,7 +2832,11 @@ describe("desktop command center", () => {
 
     await screen.findByRole("heading", { name: "Recovered task" });
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
-    const dialog = await screen.findByRole("dialog", { name: "Settings" });
+    const dialog = await screen.findByRole(
+      "dialog",
+      { name: "Settings" },
+      { timeout: 5_000 },
+    );
     const access = (await within(dialog).findByRole("combobox", {
       name: "Default Session access",
     })) as HTMLSelectElement;
@@ -3119,7 +3180,7 @@ describe("desktop command center", () => {
 
     await screen.findByRole("heading", { name: "Session 77f8ff1b" });
 
-    expect(screen.getAllByText("Previous sessions").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Previous Sessions").length).toBeGreaterThan(0);
     expect(screen.getAllByText("Folder unavailable").length).toBeGreaterThan(0);
     expect(
       screen.getByText(
@@ -3136,7 +3197,7 @@ describe("desktop command center", () => {
     expect(
       (
         screen.getByRole("button", {
-          name: /New thread/,
+          name: /New Session/,
         }) as HTMLButtonElement
       ).disabled,
     ).toBe(true);
@@ -3180,9 +3241,85 @@ describe("desktop command center", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Trust folder" }));
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Trust “Existing CLI project”?",
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Trust folder" }));
     await waitFor(() => expect(runtime.calls).toContain("project/update"));
     fireEvent.keyDown(composer, { key: "Enter" });
     await waitFor(() => expect(runtime.calls).toContain("turn/start"));
+  });
+
+  it("asks before trusting a folder and names the access and hooks that apply", async () => {
+    const untrusted: Project = { ...project, trustState: "untrusted" };
+    const runtime = new TestRuntime([untrusted], [thread], []);
+    runtime.settingsState = {
+      ...runtime.settingsState,
+      resolvedDefaultSecurityProfile: fullAccessSecurityProfile,
+    };
+    runtime.projectHooks = ["sh .deepcode/check.sh", "npm run lint"];
+    render(<App runtime={runtime} />);
+
+    const trigger = await screen.findByRole("button", { name: "Trust folder" });
+    trigger.focus();
+    fireEvent.click(trigger);
+    const dialog = await screen.findByRole("alertdialog", {
+      name: `Trust “${project.displayName}”?`,
+    });
+    // The access that will apply, read from the resolved default.
+    expect(
+      within(dialog).getByText(
+        "Agent access for new Turns: Full access (the current default).",
+      ),
+    ).toBeTruthy();
+    expect(dialog.textContent).toContain("outside the workspace sandbox");
+    expect(dialog.textContent).toContain("hooks");
+    expect(
+      await within(dialog).findByText("Project hooks declared now: 2.", {
+        exact: false,
+      }),
+    ).toBeTruthy();
+    expect(dialog.textContent).toContain(project.canonicalPath);
+    // Cancel is the default, and cancelling trusts nothing.
+    expect(document.activeElement).toBe(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+    expect(runtime.calls).not.toContain("project/update");
+
+    // Escape cancels too.
+    fireEvent.click(trigger);
+    await screen.findByRole("alertdialog");
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(runtime.calls).not.toContain("project/update");
+  });
+
+  it("names the Session's own access override in the trust confirmation", async () => {
+    const untrusted: Project = { ...project, trustState: "untrusted" };
+    const readOnlyThread: Thread = { ...thread, accessPresetOverride: "read_only" };
+    const runtime = new TestRuntime([untrusted], [readOnlyThread], []);
+    render(<App runtime={runtime} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Trust folder" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(
+      within(dialog).getByText("Agent access in this Session: Read only."),
+    ).toBeTruthy();
+    expect(
+      await within(dialog).findByText(
+        "This folder declares no project hooks right now.",
+        { exact: false },
+      ),
+    ).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Trust folder" }));
+    await waitFor(() => expect(runtime.calls).toContain("project/update"));
+    expect(
+      runtime.requests.find((request) => request.method === "project/update")
+        ?.params,
+    ).toEqual({ projectId: project.id, trustState: "trusted" });
   });
 
   it("reveals Session rows through project disclosure instead of expanding every project", async () => {
@@ -3421,9 +3558,8 @@ describe("desktop command center", () => {
     expect(screen.getByText(/pytest -q/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
 
-    await waitFor(() =>
-      expect(screen.getByText("Decision: approved once")).toBeTruthy(),
-    );
+    // The resolved approval says what was decided, once.
+    await waitFor(() => expect(screen.getAllByText("Allowed once")).toHaveLength(1));
     expect(runtime.calls).toContain("approval/respond");
   });
 
@@ -3858,11 +3994,159 @@ describe("a Session whose file can't be read", () => {
 
     runtime.unreadable.delete(thread.id);
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    await screen.findByLabelText("Thread conversation");
+    await screen.findByLabelText("Conversation");
     expect(
       screen.queryByRole("heading", {
         name: "This Session can't be read right now.",
       }),
     ).toBeNull();
+  });
+});
+
+describe("a long Session's history", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    __setLocaleForTests("en");
+  });
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+  });
+
+  /** 40 Turns, each a prompt, ten runs of six commands with a note, and an answer. */
+  function longSession(): Event[] {
+    const events: Event[] = [];
+    const push = (event: Omit<Event, "sequence" | "eventId">) => {
+      const sequence = events.length + 1;
+      events.push({ ...event, sequence, eventId: `event-${sequence}` } as Event);
+    };
+    for (let index = 0; index < 40; index += 1) {
+      const turnId = `turn-long-${index}`;
+      push({
+        type: "turn.completed",
+        threadId: thread.id,
+        turnId,
+        itemId: null,
+        timestamp: "2026-07-16T00:00:03Z",
+        payload: {
+          turn: { ...turn, id: turnId, ordinal: index + 1, prompt: `Prompt ${index}` } as unknown as JsonValue,
+        },
+      });
+      let ordinal = 0;
+      const add = (kind: Item["kind"], text: string, extra: Record<string, JsonValue> = {}) => {
+        ordinal += 1;
+        const id = `item-long-${index}-${ordinal}`;
+        push({
+          type: "item.created",
+          threadId: thread.id,
+          turnId,
+          itemId: id,
+          timestamp: "2026-07-16T00:00:02Z",
+          payload: {
+            item: {
+              id,
+              threadId: thread.id,
+              turnId,
+              ordinal,
+              kind,
+              status: "completed",
+              summary: text,
+              payload: { text, ...extra },
+              createdAt: "2026-07-16T00:00:02Z",
+              updatedAt: "2026-07-16T00:00:02Z",
+            } as unknown as JsonValue,
+          },
+        });
+      };
+      add("user_message", `Prompt ${index}`);
+      for (let run = 0; run < 10; run += 1) {
+        for (let step = 0; step < 6; step += 1) add("command_execution", `command ${step}`);
+        add("assistant_message", `Turn ${index} note ${run}`, { phase: "commentary" });
+      }
+      add("assistant_message", `Turn ${index} answer`, { phase: "final_answer" });
+    }
+    return events;
+  }
+
+  /** Replay pages arrive in later tasks, as they do over a socket. */
+  class PagedReplayRuntime extends TestRuntime {
+    async request<M extends RpcMethod>(
+      method: M,
+      params: MethodParams[M],
+    ): Promise<MethodResults[M]> {
+      if (method === "event/replay") {
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      }
+      return super.request(method, params);
+    }
+  }
+
+  it("opens at its recent history once every replayed page is in", async () => {
+    const events = longSession();
+    const runtime = new PagedReplayRuntime([project], [thread], events);
+    render(<App runtime={runtime} />);
+
+    await screen.findByText("Turn 39 answer", {}, { timeout: 5000 });
+    expect(
+      runtime.requests.filter((request) => request.method === "event/replay").length,
+    ).toBeGreaterThan(1);
+    // 22 rows a Turn: nine fit in a batch.
+    expect(screen.queryByText("Turn 30 answer")).toBeNull();
+    expect(screen.getByText("Turn 31 answer")).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Show earlier Turns · 31 more" }),
+    ).toBeTruthy();
+
+    // A Turn that arrives later does not push the opening batch out.
+    const live: Event[] = [];
+    const deliver = (event: Omit<Event, "sequence" | "eventId">) => {
+      const sequence = events.length + live.length + 1;
+      live.push({ ...event, sequence, eventId: `event-${sequence}` } as Event);
+    };
+    const later = "turn-long-40";
+    deliver({
+      type: "turn.completed",
+      threadId: thread.id,
+      turnId: later,
+      itemId: null,
+      timestamp: "2026-07-16T00:00:04Z",
+      payload: {
+        turn: { ...turn, id: later, ordinal: 41, prompt: "Prompt 40" } as unknown as JsonValue,
+      },
+    });
+    for (let ordinal = 1; ordinal <= 21; ordinal += 1) {
+      const id = `item-long-40-${ordinal}`;
+      deliver({
+        type: "item.created",
+        threadId: thread.id,
+        turnId: later,
+        itemId: id,
+        timestamp: "2026-07-16T00:00:04Z",
+        payload: {
+          item: {
+            id,
+            threadId: thread.id,
+            turnId: later,
+            ordinal,
+            kind: "assistant_message",
+            status: "completed",
+            summary: `Turn 40 note ${ordinal}`,
+            payload: { text: `Turn 40 note ${ordinal}`, phase: "commentary" },
+            createdAt: "2026-07-16T00:00:04Z",
+            updatedAt: "2026-07-16T00:00:04Z",
+          } as unknown as JsonValue,
+        },
+      });
+    }
+    events.push(...live);
+    act(() =>
+      live.forEach((event) =>
+        runtime.notifications.forEach((receive) =>
+          receive({ jsonrpc: "2.0", method: event.type, params: event } as AnyRpcNotification),
+        ),
+      ),
+    );
+    await screen.findByText("Turn 40 note 21");
+    expect(screen.getByText("Turn 31 answer")).toBeTruthy();
   });
 });

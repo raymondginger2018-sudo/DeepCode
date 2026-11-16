@@ -1,19 +1,23 @@
 import { useTranslation } from "react-i18next";
 
 import type { Item } from "../../generated/app-server";
-import { presentItem } from "../execution/itemPresentation";
+import { itemStatusText, presentItem } from "../execution/itemPresentation";
+import { readableCommand } from "../thread/sessionFolder";
 import { InspectorEmpty } from "./InspectorEmpty";
 import styles from "./Inspector.module.css";
 
 interface DetailsPanelProps {
   selected: Item | null;
   items: Item[];
+  /** The Session's folder, left out of a leading `cd` in the title. */
+  folder: string | null;
   onSelectItem(itemId: string): void;
 }
 
 export function DetailsPanel({
   selected,
   items,
+  folder,
   onSelectItem,
 }: DetailsPanelProps) {
   const { t } = useTranslation();
@@ -31,25 +35,28 @@ export function DetailsPanel({
             type="button"
             onClick={() => onSelectItem(item.id)}
           >
-            {item.summary}
+            {readableCommand(item.summary, folder)}
           </button>
         ))}
       </div>
     );
   }
 
+  const presentation = presentItem(selected, t);
   return (
     <div className={styles.content}>
-      <p className={styles.eyebrow}>{presentItem(selected).stage}</p>
-      <h2>{selected.summary}</h2>
+      <p className={styles.eyebrow}>{presentation.stage}</p>
+      <h2 className={styles.detailTitle}>
+        {readableCommand(selected.summary, folder)}
+      </h2>
       <dl className={styles.metadata}>
         <div>
           <dt>{t("inspector.details.kind", "Kind")}</dt>
-          <dd>{selected.kind.replaceAll("_", " ")}</dd>
+          <dd>{presentation.label}</dd>
         </div>
         <div>
           <dt>{t("inspector.details.status", "Status")}</dt>
-          <dd>{selected.status.replaceAll("_", " ")}</dd>
+          <dd>{itemStatusText(selected.status, t)}</dd>
         </div>
         <div>
           <dt>{t("inspector.details.item", "Item")}</dt>

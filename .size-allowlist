@@ -26,3 +26,7 @@ core/events/session.py  # 1248 [2026-10-07: HKUDS v2.3.0 merge 新增的上游�
 cli/tui/app.py  # 1346 [HKUDS v2.3.1 merge 带入的上游 TUI 文件，先记录后拆]
 core/sessions/store.py  # 1208 [2026-10-18: upstream/main merge 上游 run-lease 增长（pre-merge 1038 行），先记录后拆]
 core/mcp_servers/token_saver_mcp_server.py  # 1248 [2026-10-18: HEAD 版 1005 行合规，ruff-format 强制重排长行后 1248（无新增逻辑），先记录后拆]
+core/application/goal_extension.py  # 1599 [2026-11-16: HKUDS v2.4.0 Goal 系统（checklists/reviewer/time limit）带入的上游文件，先记录后拆]
+cli/tui/renderer.py  # 1216 [2026-11-16: HKUDS v2.4.0 上游 TUI 增长（pre-merge 已接近阈值），先记录后拆]
+.deepcode/skills/deepcode-workflow/workflow_server.py  # 1876 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]
+.deepcode/skills/token-saver/token_saver_server.py  # 1489 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]

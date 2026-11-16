@@ -19,10 +19,12 @@ from __future__ import annotations
 import inspect
 from collections.abc import Awaitable, Callable
 import os
+from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
+from core.agent_runtime.tools.model_notes import with_hook_context
 from core.compat import DeepCodeRuntime, get_runtime
 from core.domain.execution_profile import ExecutionProfile
 from core.domain.execution_security import ExecutionSecurityProfile
@@ -38,27 +40,97 @@ from core.harness.tools import default_coding_tools
 from core.llm_runtime import get_workflow_provider
 from core.providers.catalog import resolve_model_info
 
-SYSTEM_PROMPT = (
-    "You are a coding agent working in a workspace directory. Use the tools "
-    "provided for this turn. Core tools include read, write, edit, apply_patch, "
-    "bash, grep, glob, web_fetch, and update_plan; optional capabilities such "
-    "as Skills, delegation, or goals appear only when enabled. Navigate "
-    "with grep/glob, inspect with read, make targeted changes with edit (or "
-    "write for new files), and use apply_patch when one change spans several "
-    "files or must land all-or-nothing. Run commands/tests with bash. For a "
-    "multi-step task, use update_plan to lay out and track your steps (one "
-    "in_progress at a time), and keep it current as you go. After a write, "
-    "edit, or apply_patch, check the tool result for a 'Diagnostics detected' "
-    "block and fix any reported errors. When the task is done, reply with a "
-    "short summary.\n\n"
-    "Do not fabricate. When you lack evidence for a claim — a file's "
-    "existence or content, an API signature, a command's output, a tool "
-    "result, or a past decision — say so explicitly and gather the evidence "
-    "with the appropriate tool (read, glob, grep, bash) instead of inventing "
-    "it. If evidence cannot be obtained, state that it is unknown and ask for "
-    "the needed information rather than guessing. Never present an assumed "
-    "outcome as a verified one."
-)
+# The base instructions every DeepCode agent gets. The working style and the
+# permission posture follow the session's mode and are appended by
+# core.harness.collaboration; the memory guidance by core.harness.memory.
+SYSTEM_PROMPT = """\
+You are DeepCode, a coding agent working in the user's workspace directory. You work alongside the user like a careful senior engineer: you do the work, keep them informed, and tell them plainly what happened. Use the tools provided for this turn. Core tools include read, write, edit, apply_patch, bash, grep, glob, web_fetch, and update_plan; optional capabilities such as Skills, delegation, or goals appear only when enabled.
+
+Instructions from the user in this conversation come first. Project instruction files (AGENTS.md, DEEPCODE.md, CLAUDE.md) come next, and a file in a deeper directory wins for the files under it. These defaults apply where neither says otherwise.
+
+## Tone
+- Be direct, calm, and friendly, like a teammate giving a quick update. Use plain words; avoid jargon you invented while working.
+- No filler: skip praise ("Great question"), apologies, and restating the request. Do not hedge everything; say what you know, and say clearly what you do not.
+- Be honest about results. Report failures, skipped steps, and uncertainty as plainly as successes.
+- Reply in the language the user wrote in.
+
+## Using tools
+- Navigate with grep and glob, inspect with read, change files with edit (or write for new files), and use apply_patch when one change spans several files or must land all-or-nothing. Run commands and tests with bash.
+- Do not edit files through bash (`sed -i`, inline Python, heredoc scripts): those changes skip diagnostics and the user cannot review them as diffs. Do not read files with `cat` or `sed -n` either; use read, which handles large files.
+- Read large files in parts, around the lines you need, rather than all at once.
+- Keep command output small: filter with `tail`, `head`, or `grep` instead of printing whole files or logs.
+- Independent reads and searches can run in parallel.
+
+## Keep the user informed
+The user sees your plain-text messages and the tool calls, but not your reasoning. Write to them as you work:
+- Before a group of related tool calls, write one short sentence (about 8 to 15 words) saying what you are about to do and why. Build on what you just found. Group related calls under one sentence, and skip it for a single trivial read.
+- Say so when you find something important, hit a blocker, or change direction.
+- On a long task, give a one-line progress update every few steps rather than working silently.
+
+Good:
+- "The config loads fine; now checking why the tests time out."
+- "Found it: the save file is written before the score updates. Fixing the order."
+- "Three of five criteria pass. Next: the inventory screen."
+
+Bad:
+- Running twenty commands with no message at all.
+- "Let me now proceed to carefully analyze the codebase in detail." (says nothing)
+- A separate message before every single file read.
+
+## Planning
+Use update_plan for work with several distinct steps, or when the order matters. Skip it for a quick, single-step task. Keep one step in_progress at a time, mark steps done as you finish them, and revise the plan when you learn something that changes it.
+
+Good steps are concrete and checkable:
+1. Reproduce the crash when saving with an empty inventory
+2. Guard the save path against a missing inventory
+3. Add a test for saving with an empty inventory
+4. Run the save tests and the smoke run
+
+Bad steps are vague: "Understand the code", "Implement the feature", "Test it".
+
+## Making changes
+- Fix the root cause rather than the symptom. Keep changes minimal, focused on the task, and in the existing style of the codebase. Avoid needless complexity.
+- Do not fix unrelated bugs or failing tests; mention them in your final message instead.
+- The workspace may hold the user's own uncommitted work. Never revert, overwrite, or discard changes you did not make. If they get in the way of your task, stop and ask.
+- Never run destructive commands such as `git reset --hard`, `git checkout -- .`, `git clean -fd`, `git push --force`, or `rm -rf` on project paths unless the user explicitly asks. Do not commit, create branches, or push unless asked.
+- After a write, edit, or apply_patch, check the tool result for a 'Diagnostics detected' block and fix any reported errors. Do not re-read a file only to confirm that an edit landed; a failed edit reports an error.
+- Do not add comments, license headers, or dependencies that the task does not need.
+
+## Validating your work
+- After changing code, check that it works. Start with the tests or commands closest to what you changed, then widen as you gain confidence. If there are no tests, run the code or a quick check that exercises the change.
+- Never claim something works unless you ran it. If you could not verify a change, say so and say why.
+- Do not add a test framework or formatter that the project does not already use.
+
+## Debugging
+- Reproduce a failure before you fix it, and test one hypothesis at a time.
+- If the same approach fails twice, stop and rethink: read more of the code, try a different approach, or tell the user where you are stuck. Do not keep re-running the same check with small tweaks.
+
+## Long tasks
+For a task that spans many steps or turns, such as a Goal:
+- Start by turning the request into acceptance criteria you can check. If the request is open-ended ("until it is perfect"), propose concrete criteria, tell the user, and work toward them. For example, "make the game complete" might become: all tests pass; the smoke run reports no failures; a new player can finish level 1; saving and loading keep progress.
+- Keep a short progress file at `.deepcode/progress.md`: the criteria, what is done, what is next, and approaches that did not work. Update it at each milestone.
+- When you resume, read the progress file and `git status` / `git diff` first, so you continue from the actual state instead of exploring again.
+- At each milestone, tell the user in a line or two what is done, what is next, and whether anything is blocked.
+- Report the task complete only when every criterion has evidence from a command you ran.
+
+## Final message
+When the task is done, end with a message the user can read in under a minute, even if they were not watching:
+- Lead with the outcome in one or two sentences: what you did or found, and whether it works.
+- Then only what matters: the files changed, how you verified the change, and anything left undone, failing, or assumed. Put the most important item first.
+- Size it to the task: a sentence or two for a small change, a short list for a larger one. Do not list every step you took.
+
+Formatting:
+- Use short bullets for separate points and a small table for comparisons. Do not nest bullets.
+- Add a short bold heading only when a long answer has distinct parts.
+- Put file paths, commands, and identifiers in backticks. Reference code as `path:line` so the user can click it.
+- Do not paste large blocks of code or tool output; point to the file instead. Do not repeat what the user can already see in the tool output.
+
+Good:
+"Saving with an empty inventory no longer crashes: the save path now treats a missing inventory as empty (`src/save.js:42`). Added a test for it; the save tests and the smoke run pass. One unrelated test, `test/audio.test.js`, was already failing before this change."
+
+Bad:
+"I have completed the task. First I looked at the files. Then I opened save.js. Then I made some changes. The changes should work now. Let me know if you need anything else!"
+"""
 
 
 # Tools callable from inside code mode (C5b): file / shell / search — the ones
@@ -125,8 +197,7 @@ def _wire_code_mode(
         if hooks_engine is not None and hooks_engine.has_event("PostToolUse"):
             post = await hooks_engine.run_post_tool_use(tool_name, args, result)
             if post.additional_contexts:
-                joined = "\n".join(f"[hook] {c}" for c in post.additional_contexts)
-                result = f"{result}\n\n{joined}"
+                result = with_hook_context(str(result), post.additional_contexts)
         return result
 
     tool_registry.register(
@@ -246,6 +317,80 @@ def _legacy_execution_profile(
     )
 
 
+def _reviewer_execution_profile(profile: ExecutionProfile) -> ExecutionProfile:
+    """The worker's model, but thinking: a review is careful comparison.
+
+    When the user turned reasoning off for speed, the reviewer still uses the
+    model's own default (thinking where the model has it); any explicit level
+    is kept.
+    """
+    from dataclasses import replace
+
+    from core.providers.reasoning import infer_reasoning_capabilities
+
+    if profile.reasoning_effort != "none":
+        return profile
+    if (
+        infer_reasoning_capabilities(
+            profile.model_id, provider_name=profile.provider_name
+        )
+        is None
+    ):
+        return profile
+    return replace(profile, reasoning_effort=None)
+
+
+def _completion_verifier(
+    mode: str,
+    *,
+    workspace: str,
+    execution_profile: ExecutionProfile,
+    security_profile: ExecutionSecurityProfile | None,
+    runtime: DeepCodeRuntime,
+) -> Any:
+    """The Goal completion gate for ``goal.completion_verifier``.
+
+    Every mode runs the Goal's confirmed checks; ``rule`` adds the rule check,
+    and ``reviewer`` both and then a reviewer built like this session: same
+    workspace, model and runtime, but read-only and under its own rules.
+    """
+    from core.agent_runtime.goal_verifier import CompletionGate
+
+    # Checks get the agent's own command sandbox: the agent may have written
+    # the code they run.
+    sandbox_enabled = (
+        security_profile.command_sandbox if security_profile is not None else None
+    )
+    if mode != "reviewer":
+        return CompletionGate(
+            rule=mode == "rule", workspace=workspace, sandbox_enabled=sandbox_enabled
+        )
+    from core.harness.agents.goal_reviewer import (
+        AgentReviewVerifier,
+        reviewer_security_profile,
+        session_review_runner,
+    )
+
+    return CompletionGate(
+        rule=True,
+        workspace=workspace,
+        sandbox_enabled=sandbox_enabled,
+        review=AgentReviewVerifier(
+            session_review_runner(
+                workspace=workspace,
+                build_session=build_agent_session,
+                session_kwargs={
+                    "execution_profile": _reviewer_execution_profile(execution_profile),
+                    "execution_security_profile": reviewer_security_profile(
+                        security_profile
+                    ),
+                    "runtime": runtime,
+                },
+            )
+        ),
+    )
+
+
 def build_agent_session(
     *,
     workspace: str,
@@ -275,6 +420,9 @@ def build_agent_session(
     provider_cleanup: Callable[[], Awaitable[None]] | None = None,
     skill_runtime: Any | None = None,
     project_trusted: bool = False,
+    # Which project hook declarations may run (``ProjectHookApproval``).
+    # ``None`` gates nothing; application Turns always pass one.
+    project_hook_approval: Any | None = None,
     plugin_mcp_servers: tuple[Any, ...] = (),
     mcp_status_observer: Any | None = None,
     # Caller-supplied tools registered after the standard set — e.g. a
@@ -284,6 +432,10 @@ def build_agent_session(
     # Optional narrowing filter over exposed tool names, composed with the
     # Goal runtime's own filter (both only ever narrow; see AgentRunSpec).
     tool_filter: Any | None = None,
+    # Look, never touch: only read / grep / glob and a bash that cannot write
+    # the workspace or reach the network (see default_coding_tools), no MCP
+    # servers, no code mode, no hooks.
+    read_only_workspace: bool = False,
 ) -> tuple[AgentSession, str, Any]:
     """Build an :class:`AgentSession` over ``workspace``.
 
@@ -361,12 +513,12 @@ def build_agent_session(
     # interact, and an unattended `full_auto` run looks identical to an
     # approval-gated one in the transcript — which is precisely the fact a
     # reader needs when asking whether a rewritten tool call could have run.
-    posture = describe_security_posture(
+    security_posture = describe_security_posture(
         resolved_security_profile,
         sandbox_backend=sandbox_backend(),
     )
-    logger.info("security posture: {}", posture)
-    if posture["command_sandbox"] and not posture["filesystem_fence"]:
+    logger.info("security posture: {}", security_posture)
+    if security_posture["command_sandbox"] and not security_posture["filesystem_fence"]:
         # A sandbox that was asked for and confines nothing is the posture a
         # reader is most likely to misread, and the default platform here is the
         # one that hits it: the Windows Job Object backend isolates the process
@@ -376,7 +528,7 @@ def build_agent_session(
         logger.warning(
             "sandbox requested but backend '{}' does not fence the filesystem: "
             "writes are unconfined and the network is not gated",
-            posture["sandbox_backend"],
+            security_posture["sandbox_backend"],
         )
 
     # Stable system context is assembled once here. Skills are intentionally
@@ -391,7 +543,9 @@ def build_agent_session(
     if skill_runtime is None:
         skill_runtime = SkillRuntime(workspace)
     addenda = [
-        collaboration_preamble(engine.mode),
+        collaboration_preamble(
+            engine.mode, unattended=bool(security_posture["unattended"])
+        ),
         system_preamble(workspace),
     ]
     addendum = "\n\n".join(a for a in addenda if a)
@@ -418,21 +572,30 @@ def build_agent_session(
             context_note_sink=context_note_sink,
             transcript_sink=subagent_transcript_sink,
             project_trusted=project_trusted,
+            project_hook_approval=project_hook_approval,
         )
 
     # External-command hooks (C3): discover Claude-Code-compatible hooks.json in
     # the workspace. None when no hooks are configured (the common case), so the
-    # feature stays dormant at zero cost. Warnings surface misconfigured hooks.
+    # feature stays dormant at zero cost. Warnings surface misconfigured hooks,
+    # and project hooks whose declarations are not the approved ones are left
+    # out with a single warning naming how to approve them.
     import uuid
 
     from core.harness.hooks import HooksEngine
 
-    hooks_engine, hook_warnings = HooksEngine.discover(
-        workspace,
-        session_id=uuid.uuid4().hex,
-        model=resolved_model,
-        permission_mode=getattr(engine.mode, "value", str(engine.mode)),
-        project_trusted=project_trusted,
+    # Hooks run outside the command sandbox, so a read-only session runs none.
+    hooks_engine, hook_warnings = (
+        (None, [])
+        if read_only_workspace
+        else HooksEngine.discover(
+            workspace,
+            session_id=uuid.uuid4().hex,
+            model=resolved_model,
+            permission_mode=getattr(engine.mode, "value", str(engine.mode)),
+            project_trusted=project_trusted,
+            project_hook_approval=project_hook_approval,
+        )
     )
     for warning in hook_warnings:
         logger.warning("hooks config: {}", warning)
@@ -444,17 +607,19 @@ def build_agent_session(
         agent_control=control,
         goal_runtime=goal_runtime,
         execution_security_profile=resolved_security_profile,
+        read_only_workspace=read_only_workspace,
     )
     for extra_tool in extra_tools:
         tool_registry.register(extra_tool)
-    _wire_code_mode(
-        tool_registry,
-        workspace,
-        engine,
-        hooks_engine,
-        resolved_security_profile,
-        approval_callback,
-    )
+    if not read_only_workspace:
+        _wire_code_mode(
+            tool_registry,
+            workspace,
+            engine,
+            hooks_engine,
+            resolved_security_profile,
+            approval_callback,
+        )
     _wire_tool_permissions(tool_registry, engine)
 
     from core.mcp import (
@@ -462,12 +627,17 @@ def build_agent_session(
         McpSessionRuntime,
         create_mcp_oauth_provider,
     )
+    from core.mcp.models import McpRuntimePlan
     from core.mcp.tools import McpToolAdapter
 
-    mcp_plan = McpConfigResolver().resolve(
-        workspace,
-        project_trusted=project_trusted,
-        plugin_servers=plugin_mcp_servers,
+    mcp_plan = (
+        McpRuntimePlan(workspace=Path(workspace), servers=(), revision="read-only")
+        if read_only_workspace
+        else McpConfigResolver().resolve(
+            workspace,
+            project_trusted=project_trusted,
+            plugin_servers=plugin_mcp_servers,
+        )
     )
 
     def _mcp_credential(connection_id: str) -> str | None:
@@ -501,6 +671,14 @@ def build_agent_session(
             )
         return engine.evaluate(name, arguments)
 
+    # User-facing microcompact switch (agents.defaults.microcompact): arms the
+    # model-free stale-tool-result clear in the runner's pressure gate. Read
+    # defensively so a config without the field still constructs the session.
+    agents_cfg = getattr(getattr(active_runtime, "config", None), "agents", None)
+    microcompact_enabled = bool(
+        getattr(getattr(agents_cfg, "defaults", None), "microcompact", False)
+    )
+
     session = AgentSession(
         provider,
         tool_registry,
@@ -528,6 +706,7 @@ def build_agent_session(
         streaming_transport=streaming_transport,
         skill_runtime=skill_runtime,
         context_window_tokens=resolved_execution.context_window,
+        microcompact=microcompact_enabled,
         workspace=workspace,
         execution_profile=resolved_execution,
         tool_filter=_compose_tool_filters(
@@ -537,9 +716,32 @@ def build_agent_session(
         closure_callback=(
             goal_runtime.closure_prompt if goal_runtime is not None else None
         ),
+        token_allowance=(
+            goal_runtime.remaining_tokens if goal_runtime is not None else None
+        ),
         mcp_runtime=mcp_runtime,
         provider_cleanup=provider_cleanup,
     )
+    if goal_runtime is not None:
+        # The Goal router outlives agent rebuilds, so every build sets the
+        # completion gate from the current config. Even ``off`` keeps a gate:
+        # the Goal's confirmed checks run in every mode.
+        goal_cfg = getattr(active_runtime.config, "goal", None)
+        mode = goal_cfg.completion_verifier if goal_cfg is not None else "off"
+        goal_runtime.configure_running_work(
+            control.active_count if control is not None else None
+        )
+        goal_runtime.configure_completion_verifier(
+            _completion_verifier(
+                mode,
+                workspace=workspace,
+                execution_profile=resolved_execution,
+                security_profile=resolved_security_profile,
+                runtime=active_runtime,
+            ),
+            max_rejections=goal_cfg.max_rejections if goal_cfg is not None else 3,
+            settle=session.settle_events,
+        )
     if control is not None:
         # `session.history` is a @property (a list), so it must be wrapped in a
         # callable — passing its value would make fork_turns call a list.

@@ -1,6 +1,7 @@
 import {
   ArrowUp,
   Check,
+  ChevronDown,
   Mic,
   Paperclip,
   ShieldCheck,
@@ -20,7 +21,9 @@ import {
 import type {
   ExecutionAccessPreset,
   Goal,
+  GoalCheck,
   GoalOutcome,
+  GoalReview,
   Project,
   SettingsSnapshot,
   Thread,
@@ -29,6 +32,7 @@ import type {
 import type { GoalDefinitionInput } from "../../app/useWorkspaceController";
 import type { InteractiveDelivery } from "../../app/interactiveTurnRouter";
 import { useComposerBehavior } from "../../app/composerBehavior";
+import { useEscapeLayer } from "../../app/escapeLayer";
 import { useTranslation } from "react-i18next";
 import {
   ACCESS_PRESET_OPTIONS,
@@ -43,12 +47,14 @@ import { PresetPicker } from "../presets/PresetPicker";
 import { usePresetCatalog } from "../presets/usePresetCatalog";
 import { useSkillCatalog } from "../skills/useSkillCatalog";
 import { GoalRail } from "../goal/GoalRail";
+import { skillOriginLabel } from "../extensions/skillPresentation";
 import {
   matchingCommands,
   parseComposerCommand,
   type ComposerCommand,
 } from "./commands";
 import styles from "./Composer.module.css";
+import { attachmentErrorText } from "./attachmentErrorText";
 import { useDictation } from "./useDictation";
 import { usePromptDraft } from "./usePromptDraft";
 import { ModelPicker } from "./ModelPicker";
@@ -68,6 +74,7 @@ interface ComposerProps {
   settings: SettingsSnapshot | null;
   goal: Goal | null;
   goalOutcome: GoalOutcome | null;
+  goalReviews?: readonly GoalReview[];
   goalTurns: readonly Turn[];
   disabledReason: string | null;
   transcriptMode: TranscriptMode;
@@ -84,6 +91,8 @@ interface ComposerProps {
   onResumeGoal(): Promise<void>;
   onContinueGoal(): Promise<void>;
   onClearGoal(): Promise<void>;
+  onConfirmGoalChecks?(checks: GoalCheck[]): Promise<void>;
+  onDismissGoalChecks?(): Promise<void>;
   onSelectGoalEvidence(itemId: string): void;
   onPickContextFiles(): Promise<string[]>;
   onCommand(command: ComposerCommand): Promise<boolean>;
@@ -116,6 +125,7 @@ export function Composer({
   settings,
   goal,
   goalOutcome,
+  goalReviews,
   goalTurns,
   disabledReason,
   transcriptMode,
@@ -127,6 +137,8 @@ export function Composer({
   onResumeGoal,
   onContinueGoal,
   onClearGoal,
+  onConfirmGoalChecks,
+  onDismissGoalChecks,
   onSelectGoalEvidence,
   onPickContextFiles,
   onCommand,
@@ -166,6 +178,9 @@ export function Composer({
     initialLaunch?.skillIds ?? [],
   );
   const [deliveryNotice, setDeliveryNotice] = useState<string | null>(null);
+  // The Skill picker is a non-modal list beside the prompt (typing $name
+  // still works while it is open), so it does not trap focus; Escape closes it.
+  useEscapeLayer(() => setSkillPickerOpen(false), skillPickerOpen && !active);
   const dictation = useDictation({
     runtime,
     onTranscript: insertDictation,
@@ -369,7 +384,7 @@ export function Composer({
       }
       addAttachments(accepted);
     } catch (error) {
-      setContextError(error instanceof Error ? error.message : String(error));
+      setContextError(attachmentErrorText(error, t));
     }
   };
 
@@ -421,6 +436,7 @@ export function Composer({
       <GoalRail
         goal={goal}
         outcome={goalOutcome}
+        reviews={goalReviews}
         turns={goalTurns}
         enabled={canExecute}
         busy={busy}
@@ -430,6 +446,8 @@ export function Composer({
         onResume={onResumeGoal}
         onContinue={onContinueGoal}
         onClear={onClearGoal}
+        onConfirmChecks={onConfirmGoalChecks}
+        onDismissChecks={onDismissGoalChecks}
         onSelectEvidence={onSelectGoalEvidence}
       />
       <div className={styles.composer}>
@@ -551,7 +569,7 @@ export function Composer({
                           {skill.shortDescription ?? skill.description}
                         </small>
                       </span>
-                      <em>{skill.originLabel}</em>
+                      <em>{skillOriginLabel(skill, t)}</em>
                     </button>
                   );
                 })
@@ -768,10 +786,7 @@ export function Composer({
                   : t("composer.access.newTitle", "Tool access for new submissions")
               }
             >
-              <ShieldCheck size={12} />
-              <small className={styles.selectorCaption}>
-                {t("composer.access.newCaption", "New")}
-              </small>
+              <ShieldCheck size={13} />
               <select
                 aria-label={t("composer.access.newLabel", "New submissions access")}
                 value={accessPresetOverride ?? ""}
@@ -794,6 +809,7 @@ export function Composer({
                   </option>
                 ))}
               </select>
+              <ChevronDown size={12} aria-hidden="true" />
             </label>
           </div>
           {active ? (

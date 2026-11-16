@@ -4,7 +4,7 @@ Model-level quirks used to be scattered through
 ``OpenAICompatProvider._build_kwargs`` as ``model_name.lower()`` substring
 checks (temperature support, reasoning-model detection, Kimi "thinking"
 injection, effort spelling). That is the ``model_id.includes(...)``
-anti-pattern (DEEPCODE_V2_MASTER_PLAN.md §8 #15): it silently rots as
+anti-pattern: it silently rots as
 model names change and hides capability decisions in control flow.
 
 This module consolidates those decisions into one place. Given a
@@ -22,12 +22,19 @@ this layer sits on top and folds in the per-*model* behavior.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
 # Model-name tokens marking a "reasoning" model that rejects a temperature
 # parameter once reasoning is active (OpenAI gpt-5 family + o-series).
 _REASONING_MODEL_TOKENS: tuple[str, ...] = ("gpt-5", "o1", "o3", "o4")
+
+# OpenAI models that always reason, so they reject temperature even with no
+# effort requested: the o-series and the gpt-5 line before 5.1 (gpt-5,
+# gpt-5-mini, gpt-5-nano and their variants). gpt-5.1 and later accept it at
+# their default effort ``none``; gpt-5-chat is not a reasoning model.
+_ALWAYS_REASONING_MODEL = re.compile(r"o[134](?:$|-)|gpt-5(?:$|-(?!chat(?:-|$)))")
 
 # Kimi (Moonshot) thinking-capable models: they take a top-level
 # ``thinking: {type: enabled|disabled}`` in extra_body and want an empty
@@ -58,6 +65,13 @@ def _bare_model_name(model_name: str) -> str:
 def is_reasoning_model(model_name: str) -> bool:
     name = model_name.lower()
     return any(token in name for token in _REASONING_MODEL_TOKENS)
+
+
+def always_reasons(model_name: str) -> bool:
+    """Whether the model rejects temperature with no reasoning effort set."""
+    return (
+        _ALWAYS_REASONING_MODEL.match(_bare_model_name(model_name.lower())) is not None
+    )
 
 
 def model_supports_thinking(model_name: str) -> bool:
@@ -136,8 +150,12 @@ def resolve_model_compat(
     semantic_effort = normalize_effort(reasoning_effort)
     reasoning_active = semantic_effort not in {None, "auto", "none"}
 
-    # Temperature: reasoning models reject it while reasoning is active.
-    include_temperature = not (reasoning_active and is_reasoning_model(resolved_name))
+    # Temperature: reasoning models reject it while reasoning is active, and
+    # the always-reasoning ones reject it at the default effort too.
+    include_temperature = not (
+        always_reasons(resolved_name)
+        or (reasoning_active and is_reasoning_model(resolved_name))
+    )
 
     # Token-limit field is a provider-level capability.
     token_limit_field = (
@@ -180,26 +198,20 @@ def resolve_model_compat(
         else:
             thinking_extra_body = fragment
 
-    # Empty reasoning_content echo is needed whenever the *server* may be in
-    # thinking mode — not only when we asked it to think.
-    #
-    # DeepSeek-family endpoints think by default: with no effort requested we
-    # send no thinking body at all, yet the reply still carries
-    # ``reasoning_content``. The provider then requires that field to be
-    # *present* on every replayed assistant turn (an empty string is accepted,
-    # the text itself is not validated) and rejects the follow-up with
-    # ``400 ... The `reasoning_content` in the thinking mode must be passed
-    # back to the API`` when it is missing. Gating the echo on
-    # ``thinking_enabled`` therefore broke every turn-2 request whose turn 1
-    # happened to emit no trace — the tool result was never accepted.
-    #
-    # ``style`` is already cleared above for models with no thinking mode, so
-    # ``bool(style)`` implies capability here. An explicit ``none`` is the one
-    # case where the endpoint was told to stop thinking, so the echo is
-    # skipped there.
-    style_may_think = bool(style) and semantic_effort != "none"
+    # Empty reasoning_content echo is needed when thinking is actually on.
+    # With no thinking switch sent, an endpoint that thinks by default is on
+    # too: DeepSeek then rejects a prior tool-call turn that has no
+    # reasoning_content, and accepts an empty one whether thinking is on or off.
+    style_thinking_on = bool(style) and thinking_enabled
+    default_thinking_on = (
+        bool(style)
+        and semantic_effort in {None, "auto"}
+        and bool(getattr(spec, "thinking_default_on", False))
+    )
     kimi_thinking_on = is_kimi_thinking_model(resolved_name) and thinking_enabled
-    inject_empty_reasoning_content = style_may_think or kimi_thinking_on
+    inject_empty_reasoning_content = (
+        style_thinking_on or default_thinking_on or kimi_thinking_on
+    )
 
     overrides: dict[str, Any] = {}
     if spec is not None:

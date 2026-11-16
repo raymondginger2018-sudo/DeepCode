@@ -8,7 +8,7 @@ import logging
 import sqlite3
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -56,6 +56,7 @@ from core.application.goal_turn_port import (
     GoalTurnAssociation,
 )
 from core.application.llm_configuration_service import LLMConfigurationService
+from core.application.project_service import ProjectService
 from core.application.input_identity import submission_fingerprint
 from core.application.session_runtime import SessionRuntimeRegistry
 from core.application.turn_input_service import (
@@ -95,6 +96,7 @@ from core.domain.runtime_coordination import ExecutionClass, ResourceClaim
 from core.domain.thread import Thread, ThreadStatus
 from core.domain.turn import Turn, TurnExecutor, TurnStatus
 from core.events import Event, SkillLoaded, TurnStarted, UserInput
+from core.harness.hooks.trust import ProjectHookApproval
 from core.persistence.coordination_repository import RuntimeCoordinationRepository
 from core.persistence.database import Database
 from core.persistence.event_repository import EventRepository
@@ -120,6 +122,19 @@ _DURABLE_STATE_POLL_INTERVAL = 0.1
 _FINISH_RETRY_DELAYS_S = (0.5, 2.0, 10.0)
 
 logger = logging.getLogger(__name__)
+# Readable reasons for the agent's own stops, kept on the failed Turn.
+_AGENT_STOP_MESSAGES = {
+    "no_progress": (
+        "The agent stopped: its recent tool calls kept bringing nothing new."
+    ),
+}
+
+
+def _user_error_text(exc: BaseException) -> str:
+    """An exception as a user reads it: its message, not its class."""
+
+    text = str(exc).strip()
+    return text or "An unexpected error stopped this turn; see the service log."
 
 
 @dataclass(frozen=True, slots=True)
@@ -508,6 +523,7 @@ class TurnService:
         input_source: TurnInputSource = TurnInputSource.START,
         input_delivery: TurnInputDelivery = TurnInputDelivery.CURRENT_TURN,
         execution_class: ExecutionClass = ExecutionClass.INTERACTIVE,
+        retry_of: Mapping[str, str] | None = None,
         reservation_id: str | None = None,
         transaction_participant: (
             TurnTransactionParticipant[ParticipantResultT] | None
@@ -718,6 +734,7 @@ class TurnService:
                 "client": client_surface.value,
                 "delivery": input_delivery.value,
                 "source": input_source.value,
+                **({"retryOf": dict(retry_of)} if retry_of is not None else {}),
                 **(
                     {"messageId": input_message_id, "requestFingerprint": fingerprint}
                     if input_message_id is not None
@@ -821,7 +838,8 @@ class TurnService:
         *,
         use_current_selection: bool = False,
     ) -> TurnSnapshot:
-        original = self.read(turn_id).turn
+        snapshot = self.read(turn_id)
+        original = snapshot.turn
         if not original.status.is_terminal:
             raise ConflictError(
                 "only a completed, failed, or interrupted Turn can retry"
@@ -855,6 +873,7 @@ class TurnService:
                 client_surface=ClientSurface.INTERNAL,
                 input_source=TurnInputSource.RETRY,
                 execution_class=ExecutionClass.INTERACTIVE,
+                retry_of=_retry_origin(snapshot),
             )
         return self._activate_submission(submission).snapshot
 
@@ -1423,6 +1442,7 @@ class TurnService:
                         "client",
                         "delivery",
                         "source",
+                        "retryOf",
                     )
                     if key in initial_item.payload
                 }
@@ -1466,6 +1486,7 @@ class TurnService:
 
             session = await self.session_runtimes.acquire(
                 turn.thread_id,
+                project_hook_approval=self._project_hook_approval(turn.thread_id),
                 workspace=workspace,
                 model=execution_profile.model_id,
                 execution_profile=execution_profile,
@@ -1596,10 +1617,15 @@ class TurnService:
                     "empty_final_response",
                     "busy",
                     "invalid_skill",
+                    "no_progress",
                 }:
+                    # A no-progress stop fails the Turn, so a Goal blocks
+                    # with that reason instead of starting another Turn.
                     status = TurnStatus.FAILED
                     error_code = "AGENT_TURN_FAILED"
-                    error_message = f"agent stopped with reason: {stop_reason}"
+                    error_message = _AGENT_STOP_MESSAGES.get(
+                        stop_reason, f"agent stopped with reason: {stop_reason}"
+                    )
                 else:
                     status = TurnStatus.COMPLETED
                     error_code = error_message = None
@@ -1612,7 +1638,16 @@ class TurnService:
             status = TurnStatus.FAILED
             stop_reason = "error"
             error_code = "AGENT_EXECUTION_ERROR"
-            error_message = f"{type(exc).__name__}: {exc}"
+            # Clients show this to the user: the exception class stays in
+            # the log, the message says what went wrong.
+            logger.warning(
+                "turn %s failed: %s: %s",
+                turn_id,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
+            error_message = _user_error_text(exc)
             if projection is not None:
                 projection.add_error(code=error_code, message=error_message)
         finally:
@@ -1713,7 +1748,7 @@ class TurnService:
                     "status": TurnStatus.FAILED,
                     "stop_reason": "error",
                     "error_code": "TURN_FINISH_FAILED",
-                    "error_message": f"{type(exc).__name__}: {exc}",
+                    "error_message": _user_error_text(exc),
                     "ensure_completion": True,
                 }
             await asyncio.sleep(delay)
@@ -2365,6 +2400,14 @@ class TurnService:
             self._notify_settled(turn)
         return len(active_turns)
 
+    def _project_hook_approval(self, thread_id: str) -> ProjectHookApproval:
+        """Which project hooks this Turn's agent may run (read per Turn)."""
+        with self.database.read() as connection:
+            thread = ThreadRepository(connection).get(thread_id)
+        if thread is None:
+            raise ConflictError("turn thread is missing")
+        return ProjectService(self.database).hook_approval(thread.project_id)
+
     @staticmethod
     def _validate_workspace(thread: Thread, project_path: str) -> None:
         try:
@@ -2390,6 +2433,36 @@ class TurnService:
     def _publish(self, events: list[DomainEvent]) -> None:
         for event in events:
             self.broker.publish(event)
+
+
+def _retry_origin(snapshot: TurnSnapshot) -> dict[str, str]:
+    """Where a retried Turn's prompt came from.
+
+    A retry reuses the prompt but is its own input (``source: retry``), so
+    without this a client cannot tell a retried Goal instruction from words
+    the user typed. A retry of a retry points at the first Turn retried.
+    """
+    prompt = next(
+        (
+            item
+            for item in snapshot.items
+            if item.kind is ItemKind.USER_MESSAGE and item.ordinal == 1
+        ),
+        None,
+    )
+    payload = prompt.payload if prompt is not None else {}
+    if payload.get("source") == TurnInputSource.RETRY.value and isinstance(
+        payload.get("retryOf"), dict
+    ):
+        return dict(payload["retryOf"])
+    return {
+        "turnId": snapshot.turn.id,
+        **{
+            key: value
+            for key in ("source", "client")
+            if isinstance(value := payload.get(key), str)
+        },
+    }
 
 
 def _execution_class_for(source: TurnInputSource) -> ExecutionClass:
