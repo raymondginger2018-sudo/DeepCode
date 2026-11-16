@@ -44,6 +44,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -162,7 +163,7 @@ def audit_mirrors() -> dict:
             "only_in_mirror": sorted(names - canonical),
             "only_in_canonical": sorted(canonical - names),
         }
-    canonical_root = dict((label, root) for label, root, _ in present).get("canonical")
+    canonical_root = {label: root for label, root, _ in present}.get("canonical")
     for label, root, kind in present:
         if kind == "source":
             continue
@@ -258,6 +259,106 @@ def audit_bloat(roots: list[Path]) -> list[dict]:
                     }
                 )
     return findings
+
+
+# ------------------------------------------------------------------ spec conformance
+
+
+# Normative source: https://agentskills.io/specification
+# (anthropics/skills ships only a 87-byte pointer to it; the standard has moved.)
+NAME_MAX = 64
+DESC_MAX = 1024
+BODY_LINES_RECOMMENDED = 500
+NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+BLOCK_SCALAR = {">", "|", ">-", "|-", ">+", "|+"}
+
+
+def _frontmatter_body(text: str) -> str:
+    if not text.startswith("---"):
+        return text
+    end = text.find("\n---", 3)
+    return text if end == -1 else text[end + 4 :]
+
+
+def audit_spec_conformance(roots: list[Path]) -> list[tuple[str, str, str]]:
+    """(baseline_id, detail, severity) for Agent Skills spec violations.
+
+    Severity mirrors the spec's own modality: ``fail`` for MUST rules (name format
+    and directory match, description length, allowed-tools shape) and ``warn`` for
+    SHOULD rules (keep SKILL.md under 500 lines -- splitting a skill is a content
+    decision, not a lint error, so it never blocks a landing).
+
+    Measured 2026-11-14 over 152 skills: 20 name defects (display names such as
+    ``'AgentDB Advanced Features'`` were written into ``name`` instead of the
+    directory slug), 3 ``allowed-tools`` written as a YAML list where the spec
+    requires a space-separated string, and 28 bodies over 500 lines. All of that
+    was invisible before this check existed.
+    """
+    out: list[tuple[str, str, str]] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for child in sorted(root.iterdir()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            skill_md = child / "SKILL.md"
+            if not skill_md.is_file():
+                continue
+            text = skill_md.read_text(encoding="utf-8", errors="replace")
+            meta = _parse_frontmatter(text)
+            path = child.relative_to(ROOT).as_posix()
+
+            name = meta.get("name", "").strip()
+            if name:
+                problems = []
+                if not NAME_RE.match(name):
+                    problems.append("must be lowercase alphanumeric + single hyphens")
+                if len(name) > NAME_MAX:
+                    problems.append(f"{len(name)} chars > {NAME_MAX}")
+                if name != child.name:
+                    problems.append(f"must match directory {child.name!r}")
+                if problems:
+                    out.append(
+                        (
+                            f"spec-name|{path}",
+                            f"name {name!r}: " + "; ".join(problems),
+                            "fail",
+                        )
+                    )
+
+            desc = meta.get("description", "").strip()
+            if desc and desc not in BLOCK_SCALAR and len(desc) > DESC_MAX:
+                out.append(
+                    (
+                        f"spec-desc|{path}",
+                        f"description {len(desc)} chars > {DESC_MAX}",
+                        "fail",
+                    )
+                )
+
+            tools = meta.get("allowed-tools", "").strip()
+            if tools.startswith("["):
+                out.append(
+                    (
+                        f"spec-allowed-tools|{path}",
+                        "allowed-tools is a YAML list; spec requires a space-separated string",
+                        "fail",
+                    )
+                )
+
+            body_lines = len(_frontmatter_body(text).splitlines())
+            if body_lines > BODY_LINES_RECOMMENDED:
+                out.append(
+                    (
+                        f"spec-body-lines|{path}",
+                        (
+                            f"body {body_lines} lines > {BODY_LINES_RECOMMENDED} "
+                            "(spec: move detail into references/)"
+                        ),
+                        "warn",
+                    )
+                )
+    return out
 
 
 # --------------------------------------------------------------------------- index registration
@@ -361,20 +462,31 @@ def main() -> int:
     mirrors = audit_mirrors()
     pins = audit_pins()
     bloat = audit_bloat(roots)
+    spec = audit_spec_conformance(roots)
 
     if "--write-allowlist" in args:
         lines = [
             "# Known skill-audit debt (repo debt). Remove a line once fixed.",
             "# Regenerate with: python scripts/skill_audit.py --write-allowlist",
         ]
-        lines += [f"{key}  # {detail}" for key, detail, _ in hygiene]
+        lines += [f"{key}  # {detail}" for key, detail, _ in hygiene + spec]
         BASELINE_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8")
-        print(f"[OK] Wrote {len(hygiene)} entries to {BASELINE_PATH.name}")
+        print(f"[OK] Wrote {len(hygiene) + len(spec)} entries to {BASELINE_PATH.name}")
         return 0
 
     baseline = _load_baseline()
     knowndebt = [(k, d) for k, d, _ in hygiene if k in baseline]
     newdebt = [(k, d) for k, d, _ in hygiene if k not in baseline]
+
+    # Spec conformance is baseline-backed for the same reason hygiene is: the debt
+    # predates the check.  Split by the spec's own modality -- ``fail`` rows are MUST
+    # rules (they gate a landing once baselined), ``warn`` rows are SHOULD rules.
+    spec_fails = [(k, d) for k, d, sev in spec if sev == "fail"]
+    spec_warns = [(k, d) for k, d, sev in spec if sev == "warn"]
+    spec_new = [(k, d) for k, d in spec_fails if k not in baseline]
+    spec_known = [(k, d) for k, d in spec_fails if k in baseline]
+    spec_warn_new = [(k, d) for k, d in spec_warns if k not in baseline]
+    spec_warn_known = [(k, d) for k, d in spec_warns if k in baseline]
 
     mirror_warns = []
     for label, groups in mirrors["missing_here"].items():
@@ -400,6 +512,12 @@ def main() -> int:
                     "index_unregistered": unregistered,
                     "duplicates": duplicates,
                     "hygiene": {"known": knowndebt, "new": newdebt},
+                    "spec": {
+                        "fail_known": spec_known,
+                        "fail_new": spec_new,
+                        "warn_known": spec_warn_known,
+                        "warn_new": spec_warn_new,
+                    },
                     "mirrors": mirrors,
                     "pins": pins,
                     "bloat": bloat,
@@ -478,21 +596,42 @@ def main() -> int:
     else:
         print("  [OK] every skill is within budget")
 
+    print("\n== 5) Agent Skills spec conformance (agentskills.io/specification) ==")
+    print(f"  MUST violations : {len(spec_fails)}  (baselined {len(spec_known)})")
+    print(
+        f"  SHOULD violations: {len(spec_warns)}  (SKILL.md > {BODY_LINES_RECOMMENDED} lines)"
+    )
+    for key, detail in spec_known:
+        print(f"  [BASELINED] {detail}")
+    for key, detail in spec_new:
+        print(f"  [NEW]       {detail}")
+    for key, detail in spec_warn_new[:CAP]:
+        print(f"  [WARN]      {detail}")
+    if len(spec_warn_new) > CAP:
+        print(f"  [WARN]      ... and {len(spec_warn_new) - CAP} more (see --json)")
+    if not spec_fails and not spec_warns:
+        print("  [OK] every skill conforms")
+
     print("\n== summary ==")
     if newdebt:
         print(f"  [FAIL] hygiene: {len(newdebt)} new violation(s)")
     else:
         print(f"  [PASS] hygiene: no new violations ({len(knowndebt)} baselined)")
+    if spec_new:
+        print(f"  [FAIL] spec: {len(spec_new)} new MUST violation(s)")
+    else:
+        print(f"  [PASS] spec: no new MUST violations ({len(spec_known)} baselined)")
     warn_count = len(mirror_warns) + len(pin_warns) + len(bloat)
     print(
         f"  [{'FAIL' if strict else 'WARN'}] mirrors+pins+bloat: {warn_count} finding(s)"
     )
+    print(f"  [WARN] spec SHOULD: {len(spec_warns)} oversize body/bodies")
 
     if report_only:
         return 0
-    if newdebt:
+    if newdebt or spec_new:
         print(
-            "\n[X] Fix the new hygiene violations, or add a justified line to "
+            "\n[X] Fix the new violations, or add a justified line to "
             f"{BASELINE_PATH.name}."
         )
         return 1

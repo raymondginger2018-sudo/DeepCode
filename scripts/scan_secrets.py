@@ -59,6 +59,31 @@ PATTERNS = [
     ),
 ]
 
+
+def _combine(patterns: list[re.Pattern]) -> re.Pattern | None:
+    """Union of patterns as ONE regex, for boolean pre-filtering only.
+
+    Returns ``None`` (empty input, duplicate group names, inline global flags
+    like ``(?i)`` that are illegal inside a group on py3.11+) meaning "cannot
+    combine"; callers then fall back to per-pattern matching -- always correct,
+    just slower.  Attribution never uses the union: it stays on the ordered
+    PATTERNS loop, so leftmost-alternation ordering cannot change which rule
+    name wins.
+    """
+    if not patterns:
+        return None
+    try:
+        return re.compile("|".join(f"(?:{p.pattern})" for p in patterns))
+    except re.error:
+        return None
+
+
+# 2026-11-10 profile: re.Pattern.search was 27.35M calls / 7.76s of an 11.0s
+# run because every line ran len(allowlist)+len(PATTERNS) separate searches.
+# One union pass per line replaces all of them; the union is only a filter --
+# rule attribution still walks PATTERNS below, so hit names are unchanged.
+COMBINED_PATTERNS: re.Pattern | None = _combine([p for _, p in PATTERNS])
+
 # Match-confidence tiers (claude.exe secret-registry alignment, 2026-10-14).
 #   high   = exact vendor/token shape (prefix + fixed or tailed body): a hit is a
 #            real credential almost by construction.
@@ -140,12 +165,29 @@ def _is_skippable(rel: str) -> bool:
     return bool(parts & SKIP_DIR_PARTS)
 
 
-def scan_lines(text: str, allowlist: list[re.Pattern]) -> list[tuple[int, str, str]]:
+def scan_lines(
+    text: str,
+    allowlist: list[re.Pattern],
+    allow_union: re.Pattern | None = None,
+) -> list[tuple[int, str, str]]:
+    """Return (lineno, rule name, line preview) for each suspicious line.
+
+    ``allow_union`` is the pre-compiled union of ``allowlist`` (``_combine``);
+    when given it replaces the per-line ``any(...)`` loop, and ``None`` keeps
+    that loop -- identical semantics either way.
+    """
     findings = []
     for lineno, raw in enumerate(text.splitlines(), start=1):
         if "deepcode-scan-ignore" in raw:
             continue
-        if any(p.search(raw) for p in allowlist):
+        if allow_union is not None:
+            if allow_union.search(raw):
+                continue
+        elif any(p.search(raw) for p in allowlist):
+            continue
+        # Boolean pre-filter: the union matched => the ordered loop below
+        # always hits; no union match => no PATTERNS entry matches (same set).
+        if COMBINED_PATTERNS is not None and not COMBINED_PATTERNS.search(raw):
             continue
         for name, pattern in PATTERNS:
             if pattern.search(raw):
@@ -155,7 +197,9 @@ def scan_lines(text: str, allowlist: list[re.Pattern]) -> list[tuple[int, str, s
 
 
 def scan_file(
-    path: Path, allowlist: list[re.Pattern]
+    path: Path,
+    allowlist: list[re.Pattern],
+    allow_union: re.Pattern | None = None,
 ) -> list[tuple[str, int, str, str]]:
     try:
         rel = path.relative_to(ROOT).as_posix()
@@ -176,11 +220,14 @@ def scan_file(
         return []
     return [
         (rel, lineno, name, snippet)
-        for lineno, name, snippet in scan_lines(text, allowlist)
+        for lineno, name, snippet in scan_lines(text, allowlist, allow_union)
     ]
 
 
-def scan_canonical(allowlist: list[re.Pattern]) -> list[tuple[str, int, str, str]]:
+def scan_canonical(
+    allowlist: list[re.Pattern],
+    allow_union: re.Pattern | None = None,
+) -> list[tuple[str, int, str, str]]:
     """Scan mcp_servers_canonical.json, which the tree scan cannot see.
 
     The file is gitignored here (it holds the local server set), so
@@ -200,13 +247,16 @@ def scan_canonical(allowlist: list[re.Pattern]) -> list[tuple[str, int, str, str
     except OSError:
         return []
 
-    findings = list(scan_file(CANONICAL_PATH, allowlist))
+    findings = list(scan_file(CANONICAL_PATH, allowlist, allow_union))
     seen = {lineno for _, lineno, _, _ in findings}
     rel = CANONICAL_PATH.relative_to(ROOT).as_posix()
     for lineno, raw in enumerate(text.splitlines(), start=1):
         if lineno in seen or "deepcode-scan-ignore" in raw:
             continue
-        if any(pattern.search(raw) for pattern in allowlist):
+        if allow_union is not None:
+            if allow_union.search(raw):
+                continue
+        elif any(pattern.search(raw) for pattern in allowlist):
             continue
         if URL_CREDENTIALS.search(raw):
             findings.append((rel, lineno, "url-credentials", raw.strip()[:160]))
@@ -236,6 +286,8 @@ def _git_files(scope: str) -> list[str]:
 def main() -> int:
     args = sys.argv[1:]
     allowlist = _load_allowlist()
+    # Union compiled once for the whole run (None => per-line any() fallback).
+    allow_union = _combine(allowlist)
     findings: list[tuple[str, int, str, str]] = []
 
     # --fail-on high: fail only on high-confidence findings (vendor tokens, JWT,
@@ -256,21 +308,26 @@ def main() -> int:
             return 2
         target = (ROOT / args[idx + 1]).resolve()
         findings = (
-            scan_canonical(allowlist)
+            scan_canonical(allowlist, allow_union)
             if target == CANONICAL_PATH.resolve()
-            else scan_file(target, allowlist)
+            else scan_file(target, allowlist, allow_union)
         )
     else:
         scope = "staged" if "--staged" in args else "tree"
         files = _git_files(scope)
         for rel in files:
-            path = (ROOT / rel).resolve()
+            # ROOT is already resolve()d at import (L27) and rel is a git
+            # ls-files path (no ".."), so a second resolve() only re-walked
+            # every component on Windows (nt._getfinalpathname: ~51K calls /
+            # 2.5s of the 2026-11-10 profile).  Plain join is the same path;
+            # open()/stat() below follow symlinks anyway.
+            path = ROOT / rel
             suffix = Path(rel).suffix
             if path.is_file() and suffix in SOURCE_SUFFIXES and not _is_skippable(rel):
-                findings.extend(scan_file(path, allowlist))
+                findings.extend(scan_file(path, allowlist, allow_union))
         # Explicit: the canonical file is gitignored, so the loop above never reaches
         # it -- yet it is exactly where inline credentials are forbidden (scan_canonical).
-        findings.extend(scan_canonical(allowlist))
+        findings.extend(scan_canonical(allowlist, allow_union))
 
     if not findings:
         print("[OK] No secrets found.")

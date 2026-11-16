@@ -405,3 +405,44 @@ lint/package 类作业跑在**另一个干净 worktree @21acd253**（不是用�
   覆盖 ⇒ 属性与门禁都够不到它，CRLF 的生存空间正好在那里（同模式 27：判据是**门的输入集合**）。
 - **退出码要看对的那一环**：`cmd | tail` 之后的 `$?` 是管道尾环的 ⇒ 红会被读成绿；
   本轮三处脚本 bug 的共同教训是：**"测试失败"这四个字先别信，看报错指向的是不是自己的命令/环境。**
+
+## 2026-10-20（PR-A preflight 追加）— run3 两条新红定性 + run4 复验收敛
+
+PR-A（docs-only diff: docs/CI.md + desktop/README.md @770abce6）本地 preflight 门禁循环 run3→run4：
+
+- **run3 `job-package:verify_rc=1`「expected exactly one wheel, found 2」**：不是代码问题，是
+  **gitignored `dist/` 跨轮累积**——sanitize 只管 tracked 文件，`python -m build` 不清 dist，
+  上轮误测主仓遗留的 `deepcode_hku-2.2.0` wheel 留在 ci-tree 里。CI=fresh checkout 永无此物。
+  修法：harness `job_package` 在 build 前 `rm -rf dist`（对齐 CI 语义）+ 手删陈旧 2.2.0 对。
+- **run3 `job-test-py3.13` 新红** `test_rows_that_reuse_deleted_rowids_are_still_relayed`：
+  套件干扰（Windows）——py3.13 套件红（run3 -n4 并发腿）+ 单跑绿×4（A树冷/热 + ci-tree×2）
+  + 整文件绿×2（12绿）+ 同文件姊妹节点已定性 platform + run1/run2 未挂 ⇒ 写入
+  `baselines/pytest-win-py3.13.txt` platform 段。
+- **run4 复验**：py3.13 ✓（基线命中转绿）、package ✓（dist 清理生效）、py3.12 ✓；
+  新浮出 py3.14 一条：`test_agent_runtime_mcp_env.py::test_stdio_server_never_sees_deepcode_model_keys`
+  —— 机理 = serve 守护线程在 stdin 已关后仍 readline（`ValueError: I/O operation on closed file`，
+  app_server/server.py:17）的 teardown 竞态；单跑绿×4（A树 7.1s冷/1.5s热 + ci-tree 1.2s×2）+
+  整文件绿×2 + run1/2/3 未挂 ⇒ 写入 `pytest-win-py3.14.txt` platform 段。
+- **模式观察**：每轮 preflight 各 xdist 腿（-n4 并发）随机浮出不同节点的套件干扰 flaky
+  —— 定性证据链（跨树单跑×2 + 整文件 + 历史未挂 + docs-only 非 PR 引入）逐条入基线，
+  直到一轮 `new=0`。本轮收敛路径：run3 new=2 → run4 new=1 → run5 待验。
+
+## 2026-11-02 feat/agent-transcript-20261102（transcript 渲染修复）三重证据链定性 + 三腿基线入账
+
+**Revision**：`feat/agent-transcript-20261102` @ `8df55fbe`（单 commit，仅 `core/sessions/transcript.py`），base = `aa6ed161`；PR worktree `C:\deepcode-pr-nameless` 工作树 clean，force-with-lease 已推（新旧分支同 sha）。分支由 `feat/agent-transcript` 更名加日期后缀（同 sha，防同名旧头混淆）。
+
+**Environment**：Windows 10 / MINGW64_NT-10.0-26300（Git bash），python 3.12 / 3.13 / 3.14 三腿 pytest（-n4 xdist 并发）。日志同源三件套：`~/ci-tools/logs-nameless-20261102`（三腿套件轮）+ `iso-fix-py314-flakes.log` / `iso-base-py314-flakes.log`（fix/base 同源对撞单跑）+ `iso-base-py312-7nodes.log`（base 树 7 节点单跑）；跨 run 对照 = `preflight-fileurl-20261101`（11-01，a0dd0cec 时代）。
+
+**Gates / 取证结果（7/7 腿跑完，逐节点三重证据链）**：
+- 三腿各出新红 7 节点，全部经「套件红签名 ↔ base 树 aa6ed161 单跑同签名 ↔ fileurl 轮跨 run 复现」定性 = **非 PR 引入**（PR 单 commit 零交集）。分四类：
+  1. **WinError 1314 symlink 特权**（2 节点：`test_approval_scope` / `test_hook_declaration_trust`）——Windows 创建符号链接需 SeCreateSymbolicLinkPrivilege，ubuntu CI 绿；三腿红 + base 单跑同签名 + fileurl 轮 py3.14 同红。
+  2. **goal_runner 反斜杠路径拒收**（1 节点：`test_goal_checks::test_a_failing_stage_fails_a_piped_check`）——`InvalidArgumentError: ... runs in bash, where \ is not a path separator`；该校验 = 上游 3966fe7d/70fc1700（11-02，∈ aa6ed161 祖先）引入，11-01 的 a0dd0cec 轮该节点绿 ⇒ 上游其后引入，非本 PR。
+  3. **长路径截断**（2 节点：`test_tui_waiting_states` ×2）——审批框/diff 渲染长 Windows 临时路径被截断，同族 `test_tui_still_uploads_while` 已入基线；ubuntu /tmp 短路径不触发。
+  4. **套件负载 flake**（2 节点：`test_server::test_directory_list` + `test_goal_completion_verifier_e2e::test_the_reviews_tokens`）——serve 守护线程 `closed-file` 族 / e2e 服务请求超时，-n4 套件负载下 ERROR 与 FAILED 两形态随机；单跑绿×2（iso-fix 7.95s / iso-base 5.92s 对撞）+ base 树 7 节点跑绿。前者 3 腿防漂移入账，后者 py3.14 腿跨腿预防入账。
+- **基线入账（append-only）**：`baselines/pytest-win-py3.12.txt` 190→197、`pytest-win-py3.13.txt` 185→192、`pytest-win-py3.14.txt` 186→193，各 +7 条 `platform:` 条目，每条携带上述证据引用（run 签名 / base 单跑日志名 / fileurl 跨 run / 上游 commit）。
+- 单跑对撞结论：directory_list 与 reviews_tokens 在 fix/base 两树单跑均 2passed，套件负载下才浮出 ⇒ 版本无关。
+
+**NOT RUN / Gaps**：
+- **ubuntu CI 闭环（run_pr_ready，约 101 min）**：本记录追加时刚启动，结果待下节补记——离线 Windows 取证 ≠ CI 验收。
+- **pr-ready 判定**：待 CI 完成后由 run_pr_ready 出判。
+- Windows 三腿套件负载 flake 面仍随机浮出不同节点（本轮收敛路径沿用 11-01 的 run-by-run 入基线法），基线吸收后重跑应 new=0。

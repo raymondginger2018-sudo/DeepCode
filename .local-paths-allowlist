@@ -22,3 +22,7 @@ tests/test_check_local_paths.py
 # windows-user-profile pattern; keeping upstream's test byte-identical is worth
 # more than rewriting it into a local divergence.
 desktop/src/features/thread/sessionFolder.test.ts
+# docs/verification.md is the local verification ledger: each entry records the
+# exact worktree and log paths used as evidence, so the layout is the subject of
+# the document, not an accident (same reasoning as the router supply-chain doc).
+docs/verification.md
