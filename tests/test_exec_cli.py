@@ -283,6 +283,8 @@ def test_exec_permission_mode_flag_parses_all_six_values(monkeypatch):
 
     with pytest.raises(SystemExit):
         exec_cli.main(["hello", "--permission-mode", "nonsense"])
+
+
 def test_exec_marks_a_refused_call_apart_from_a_failed_one(capsys):
     from core.events import Event, ToolCompleted
     from cli.transcript import TranscriptMode

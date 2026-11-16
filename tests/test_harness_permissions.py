@@ -97,12 +97,10 @@ def test_hook_write_ask_can_only_be_disabled_centrally():
         protect_hook_configs=False,
     )
     assert (
-        _decide(engine, "write", file_path="/home/u/proj/.deepcode/hooks.json")
-        is ALLOW
+        _decide(engine, "write", file_path="/home/u/proj/.deepcode/hooks.json") is ALLOW
     )
     assert (
-        _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json")
-        is DENY
+        _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json") is DENY
     )
 
 
@@ -165,9 +163,7 @@ def test_writing_a_hook_discovery_file_asks_even_in_full_auto():
         _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json") is DENY
     )
     # Other mutating file tools count as writes too.
-    assert (
-        _decide(engine, "edit", file_path="/home/u/proj/.deepcode/hooks.json") is ASK
-    )
+    assert _decide(engine, "edit", file_path="/home/u/proj/.deepcode/hooks.json") is ASK
     # Windows drops trailing dots/spaces at open time: the decoration still
     # names the real file, so it still asks.
     assert _decide(engine, "write", file_path="/home/u/.deepcode/hooks.json .") is ASK
@@ -665,6 +661,8 @@ def test_default_mode_still_asks_at_mcp_prompt_gate():
         approval_mode="prompt",
     )
     assert decision is ASK
+
+
 def test_ask_reasons_are_written_for_the_user():
     engine = make_engine("default")
     assert engine.evaluate("bash", {"command": "ls"}) == (

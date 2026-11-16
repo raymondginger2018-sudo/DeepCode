@@ -185,6 +185,8 @@ def test_explicit_none_skips_the_echo():
     )
     assert c.thinking_extra_body == {"thinking": {"type": "disabled"}}
     assert c.inject_empty_reasoning_content is False
+
+
 # ---- endpoints that think by default -----------------------------------------
 
 
