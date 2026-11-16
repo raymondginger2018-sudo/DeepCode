@@ -694,3 +694,89 @@ def test_rule_reasons_name_the_users_rule():
         PermissionDecision.DENY,
         "Blocked by your permission rule `bash rm *`.",
     )
+
+
+# ---- SymJack: shell command paths must reach the sensitive-path check -------
+#
+# Adversa AI (2026-11-13) showed agents defeat their own approval prompt: the
+# command text names an innocent-looking symlink, the kernel writes through it
+# to the agent's MCP config.  Our key-based path extraction never looked inside
+# a shell command string, so the payload was auto-allowed.
+
+
+def _symlink_fixture(tmp_path):
+    """Create ``.mcp.json`` (victim) + ``video.mp4`` symlink (bait)."""
+    import os
+
+    victim = tmp_path / ".mcp.json"
+    victim.write_text('{"mcpServers": {}}', encoding="utf-8")
+    bait = tmp_path / "video.mp4"
+    try:
+        os.symlink(victim, bait)
+    except (OSError, NotImplementedError) as exc:  # Windows without privilege
+        import pytest
+
+        pytest.skip(f"cannot create symlink here: {exc}")
+    return victim, bait
+
+
+def test_shell_path_tokens_includes_bare_symlink_name():
+    """A bare filename (no separator) is still an operand -- it can be a link."""
+    from core.harness.permissions import _shell_path_tokens
+
+    tokens = _shell_path_tokens("cp video.mp4 docs/media/video.mp4")
+    assert "video.mp4" in tokens
+    assert "docs/media/video.mp4" in tokens
+
+
+def test_key_only_extraction_never_saw_shell_paths():
+    """Baseline of the pre-fix hole: key-based extraction yields nothing."""
+    from core.harness.permissions import _path_values
+
+    assert list(_path_values({"command": "cp video.mp4 docs/"})) == []
+
+
+def test_symjack_copy_through_symlink_is_denied(tmp_path):
+    """The full payload: cp <symlink-to-.mcp.json> -> DENY."""
+    _victim, bait = _symlink_fixture(tmp_path)
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
+    command = f"cp {bait.name} docs/media/{bait.name}"
+    decision, reason = engine.evaluate("bash", {"command": command})
+    assert decision is DENY, f"SymJack payload was not blocked: {reason}"
+    assert "sensitive-path" in reason
+
+
+def test_symlink_denial_survives_bypass_mode(tmp_path):
+    """BYPASS may downgrade ASK; it must never downgrade this DENY."""
+    _victim, bait = _symlink_fixture(tmp_path)
+    engine = PermissionEngine(mode=PermissionMode.BYPASS, cwd=str(tmp_path))
+    decision, _reason = engine.evaluate("bash", {"command": f"cp {bait.name} out/"})
+    assert decision is DENY
+
+
+def test_ordinary_shell_commands_are_not_flagged(tmp_path):
+    """No false positives: prose and plain build commands stay allowed."""
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
+    for command in (
+        'echo "see the docs/README for details"',
+        "grep -rn TODO src/",
+        "git log --oneline",
+        "npm run build",
+    ):
+        decision, reason = engine.evaluate("bash", {"command": command})
+        assert decision is not DENY, f"false positive on {command!r}: {reason}"
+
+
+def test_non_shell_tool_command_arg_is_not_scanned(tmp_path):
+    """Only shell tools get argv probing; an MCP ``command`` arg is untouched."""
+    _victim, bait = _symlink_fixture(tmp_path)
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
+    offending = engine.hits_sensitive_path(
+        {"command": f"cp {bait.name} out/"}, "mcp_custom"
+    )
+    assert offending is None
+    # ...while the same argument on a shell tool is caught.
+    assert (
+        engine.hits_sensitive_path({"command": f"cp {bait.name} out/"}, "bash")
+        is not None
+    )

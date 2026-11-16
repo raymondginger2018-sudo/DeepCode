@@ -415,7 +415,7 @@ class AgentSession:
         tools: ToolRegistry,
         *,
         model: str,
-        system_prompt: str = "",
+        system_prompt: str | list[dict[str, Any]] = "",
         max_iterations: int | None = None,
         permission_checker: Any | None = None,
         approval_callback: Any | None = None,
@@ -857,7 +857,7 @@ class AgentSession:
             if not engine.has_event("SessionStart"):
                 return None
             return await engine.run_session_start("startup")
-        except Exception:
+        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception("start hook failed")
             return None
 
@@ -905,7 +905,7 @@ class AgentSession:
         if engine.has_event("UserPromptSubmit"):
             try:
                 out = await engine.run_user_prompt_submit(text)
-            except Exception:
+            except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                 logger.exception("UserPromptSubmit hook failed")
                 return None
             hook_contexts.extend(out.additional_contexts)
@@ -1168,7 +1168,7 @@ class AgentSession:
                 if external_stop_hook is not None:
                     try:
                         external_outcome = await external_stop_hook(stop_hook_active)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                         logger.exception("external stop hook failed")
                     else:
                         reason = _stop_continuation_reason(external_outcome)
@@ -1177,7 +1177,7 @@ class AgentSession:
                 if self._closure_callback is not None:
                     try:
                         reason = self._closure_callback(stop_hook_active)
-                    except Exception:
+                    except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                         logger.exception("turn closure callback failed")
                     else:
                         if isinstance(reason, str) and reason.strip():
@@ -1241,6 +1241,17 @@ class AgentSession:
                 "perf-turn exe_hooks elapsed_s={}",
                 round(__import__("time").perf_counter() - _et_t0, 2),
             )
+        # Concurrent tool execution (runner batches only concurrency_safe
+        # tools — read-only, non-exclusive native tools and MCP servers that
+        # declare parallel support). Default ON for speed; set
+        # DEEPCODE_CONCURRENT_TOOLS=0/false/no/off to force the serial path.
+        _conc_env = (
+            __import__("os")
+            .environ.get("DEEPCODE_CONCURRENT_TOOLS", "1")
+            .strip()
+            .lower()
+        )
+        _concurrent_tools = _conc_env not in {"0", "false", "no", "off"}
         spec = AgentRunSpec(
             initial_messages=initial,
             tools=self._tools,
@@ -1248,6 +1259,7 @@ class AgentSession:
             max_iterations=self._max_iterations,
             max_tool_result_chars=_DEFAULT_MAX_TOOL_RESULT_CHARS,
             token_meter=self._token_meter,
+            concurrent_tools=_concurrent_tools,
             temperature=(
                 _profile_temperature
                 if _profile_temperature is not None

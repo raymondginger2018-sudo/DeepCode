@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from typing import Any
 
@@ -75,6 +76,16 @@ class McpToolAdapter(Tool):
 
     @property
     def concurrency_safe(self) -> bool:
+        # Global override for MCP tool batching. MCP servers vary in how well
+        # they tolerate interleaved stdio JSON-RPC, so the default defers to
+        # each server's declaration. DEEPCODE_MCP_PARALLEL=1 batches every MCP
+        # tool (max speed, assumes the fleet handles concurrent requests);
+        # =0 forces serial; unset keeps the per-server signal.
+        override = os.environ.get("DEEPCODE_MCP_PARALLEL", "").strip().lower()
+        if override in {"1", "true", "yes", "on"}:
+            return True
+        if override in {"0", "false", "no", "off"}:
+            return False
         return self.connection.server.definition.supports_parallel_tool_calls
 
     def presentation_detail(self, arguments: dict[str, Any]) -> str | None:

@@ -688,12 +688,33 @@ def sandbox_enabled(configured: bool | None = None) -> bool:
     return True if configured is None else configured
 
 
+#: Ready-position switch for egress. Unset keeps today's behavior (network
+#: allowed). Set to ``1``/``true``/``on``/``yes`` to deny the network for
+#: sandboxed commands. Default-on is deliberately NOT taken: pip / gh / model
+#: downloads are ordinary coding traffic, and a fail-closed default would break
+#: them for everyone to defend one attack chain. See paper-radar study
+#: `2026-11-15-embracethered-automode-study.md` (P1-3).
+SANDBOX_NO_NETWORK_ENV_VAR = "DEEPCODE_SANDBOX_NO_NETWORK"
+
+
+def sandbox_network_allowed() -> bool:
+    """Resolve the egress default for sandboxed commands.
+
+    ``DEEPCODE_SANDBOX_NO_NETWORK`` accepts ``1``/``true``/``yes``/``on`` to
+    deny; absent or any other value keeps the network open (legacy behavior).
+    """
+    raw = os.environ.get(SANDBOX_NO_NETWORK_ENV_VAR, "").strip().lower()
+    if raw:
+        return raw not in {"1", "true", "yes", "on"}
+    return True
+
+
 def build_exec_command(
     *,
     command: str | None = None,
     argv: list[str] | None = None,
     workspace: str | os.PathLike[str],
-    allow_network: bool = True,
+    allow_network: bool | None = None,
     shell: str | None = None,
     enabled: bool | None = None,
     read_only: bool = False,
@@ -705,10 +726,12 @@ def build_exec_command(
     and a backend is available; otherwise returns the bare command flagged
     ``backend="none"``/``"disabled"`` so the caller can log the degradation.
 
-    ``allow_network`` defaults to ``True``: coding tasks routinely need pip /
-    downloads, so the executor keeps the filesystem write-fence (the high-
-    value, low-breakage protection) while leaving the network open. Callers
-    that want strict isolation pass ``allow_network=False``.
+    ``allow_network`` keeps today's behavior when left as ``None``: the network
+    stays open, because coding tasks routinely need pip / downloads, so the
+    executor keeps the filesystem write-fence (the high-value, low-breakage
+    protection). ``DEEPCODE_SANDBOX_NO_NETWORK=1`` flips that default — the
+    ready-position switch for operators who want egress closed — and an
+    explicit ``True``/``False`` still wins over both.
 
     ``shell`` defaults to :func:`default_shell` — resolved rather than assumed,
     because a hard-coded ``/bin/bash`` cannot be spawned by native Windows
@@ -745,7 +768,12 @@ def build_exec_command(
         )
         return WrappedCommand(argv=bare, backend="disabled")
 
-    policy = SandboxPolicy.for_workspace(workspace, allow_network=allow_network)
+    # ``None`` keeps the legacy default (network open); the env switch is the
+    # operator opt-in, and an explicit True/False always wins over it.
+    effective_network = (
+        sandbox_network_allowed() if allow_network is None else allow_network
+    )
+    policy = SandboxPolicy.for_workspace(workspace, allow_network=effective_network)
     if command is not None:
         return wrap_shell_command(command, policy, shell=resolved_shell)
     return wrap_argv_command(list(argv or []), policy)

@@ -40,6 +40,7 @@ from __future__ import annotations
 import fnmatch
 import os
 import re
+import shlex
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -376,6 +377,46 @@ def _path_values(arguments: Mapping[str, object]):
                 yield item
 
 
+def _shell_path_tokens(command: str) -> list[str]:
+    """Path-like argv tokens in a shell command, for realpath probing.
+
+    A shell tool's arguments are ``{"command": "cp a.mp4 docs/"}``: the value
+    sits under a key named ``command``, which never matches ``_PATH_KEY`` -- so
+    before 2026-11-14 no path inside a shell command reached
+    ``is_sensitive_path`` at all.  That is exactly the SymJack payload shape
+    (Adversa AI, 2026-11-13): the command text names an innocent-looking
+    symlink, and the kernel writes through it to the agent's own MCP config.
+
+    Only tokens that could plausibly name a file are returned.  A bare name
+    with no separator still counts: SymJack's payload source *is* a bare name
+    (``video.mp4`` -- a symlink with no slash in it), so filtering on "looks
+    path-like" silently dropped the actual attack vector when this was first
+    written (caught by the offline probe, 2026-11-14).  ``argv[0]`` is skipped
+    because it is the program name.
+
+    Final judgement stays with ``is_sensitive_path``: it resolves realpath
+    first, then matches the basename against the denylist, so a token like
+    ``log`` or ``build`` resolves to a non-sensitive name and is not flagged.
+    """
+    try:
+        tokens = shlex.split(command, posix=True)
+    except ValueError:  # unbalanced quotes -> fall back to whitespace splitting
+        tokens = command.split()
+    out: list[str] = []
+    for index, token in enumerate(tokens):
+        if not token or token.startswith("-"):
+            continue
+        # Strip shell punctuation that wraps a path (``a.mp4;``, ``(x)``).
+        cleaned = token.strip("'\"").rstrip(";,&|)")
+        if not cleaned:
+            continue
+        # argv[0] is the program name, not an operand.
+        if index == 0 and "/" not in cleaned and "\\" not in cleaned:
+            continue
+        out.append(cleaned)
+    return out
+
+
 _SHELL_TOOL_NAMES = ("bash", "exec", "execute_bash", "execute_commands")
 
 
@@ -490,8 +531,23 @@ class PermissionEngine:
             return any(tool_name.endswith(f"_{name}") for name in known)
         return False
 
-    def _candidate_paths(self, arguments: Mapping[str, object]) -> list[str]:
+    def _candidate_paths(
+        self, arguments: Mapping[str, object], tool_name: str = ""
+    ) -> list[str]:
         paths = list(_path_values(arguments))
+        # A shell tool carries its paths inside the command string, where no
+        # argument *key* names them -- so key-based extraction above misses
+        # every one of them.  Probe the argv tokens too (SymJack shape,
+        # 2026-11-14): the fix is to feed them to the same realpath-based check.
+        if tool_name and _is_shell_tool(tool_name):
+            for key in ("command", "cmd", "commands", "script"):
+                value = arguments.get(key)
+                if isinstance(value, str):
+                    paths.extend(_shell_path_tokens(value))
+                elif isinstance(value, (list, tuple)):
+                    for item in value:
+                        if isinstance(item, str):
+                            paths.extend(_shell_path_tokens(item))
         # apply_patch carries paths in a structured patch envelope rather than
         # separate JSON fields. Extract only its declarative path directives so
         # the same central protection applies without a tool-name special case.
@@ -506,9 +562,11 @@ class PermissionEngine:
                         break
         return paths
 
-    def hits_sensitive_path(self, arguments: Mapping[str, object]) -> str | None:
+    def hits_sensitive_path(
+        self, arguments: Mapping[str, object], tool_name: str = ""
+    ) -> str | None:
         """Return the offending raw path if any argument targets a secret."""
-        for raw in self._candidate_paths(arguments):
+        for raw in self._candidate_paths(arguments, tool_name):
             if is_sensitive_path(raw, self.cwd):
                 return raw
         return None
@@ -603,7 +661,7 @@ class PermissionEngine:
         arguments = arguments or {}
 
         offending = (
-            self.hits_sensitive_path(arguments)
+            self.hits_sensitive_path(arguments, tool_name)
             if self.protect_sensitive_paths
             else None
         )
@@ -673,8 +731,10 @@ class PermissionEngine:
                 )
             return (
                 PermissionDecision.DENY,
-                "plan mode: mutating tools are denied; only read-only "
-                "exploration is permitted until the plan is approved.",
+                (
+                    "plan mode: mutating tools are denied; only read-only "
+                    "exploration is permitted until the plan is approved."
+                ),
             )
         if self.mode is PermissionMode.BYPASS:
             # Deny rules and the boundaries above already ran; nothing asks here.

@@ -36,7 +36,7 @@ from core.agent_runtime.processes import (
     terminate_process_tree,
 )
 from core.agent_runtime.tools.base import Tool, ToolResult, tool_parameters
-from core.harness.command_guard import screen_all
+from core.harness.command_guard import python_isolation_hint, screen_all
 from core.harness.env_sanitize import child_env
 from core.harness.sandbox import build_exec_command
 
@@ -206,7 +206,15 @@ class BashTool(Tool):
         # Destructive argv is always refused; under DEEPCODE_COMMAND_SCREEN=strict
         # so are remote scripts piped into an interpreter, installs from unknown
         # indexes and one-edit package names (see command_guard.screen_all).
-        screened = screen_all(command, known_packages=self._known_packages())
+        # ``workspace`` enables the working-directory shadow screen: a Python
+        # started here imports same-named files from its cwd before the stdlib,
+        # and that chain never leaves the workspace, so the write fence cannot
+        # see it (see command_guard.screen_cwd_shadow).
+        screened = screen_all(
+            command,
+            workspace=self._workspace,
+            known_packages=self._known_packages(),
+        )
         if screened:
             return (
                 f"Error: command blocked by policy screen ({screened}). "
@@ -257,6 +265,10 @@ class BashTool(Tool):
         rc = proc.returncode
         assert rc is not None
         header = f"[exit {rc}]" if rc else ""
+        # Advisory only: never changes the exit code and never blocks the call.
+        hint = python_isolation_hint(command, self._workspace)
+        if hint:
+            text = f"{hint}\n\n{text}"
         if len(text) <= _MAX_OUTPUT_CHARS:
             content = f"{header}\n{text}".strip() if header else text
             return ToolResult(
