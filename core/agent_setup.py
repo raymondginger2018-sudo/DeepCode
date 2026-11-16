@@ -17,8 +17,8 @@ about.
 from __future__ import annotations
 
 import inspect
-from collections.abc import Awaitable, Callable
 import os
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -132,6 +132,29 @@ Bad:
 "I have completed the task. First I looked at the files. Then I opened save.js. Then I made some changes. The changes should work now. Let me know if you need anything else!"
 """
 
+# Delegation guidance, appended to the cache-stable prompt only when the
+# session actually registered the spawn/wait tools (``allow_spawn``). The base
+# SYSTEM_PROMPT mentions "delegation" as a capability that "appears only when
+# enabled" but never tells the model the tools exist or when to reach for them,
+# so the model defaults to grinding through everything serially — the exact
+# failure that kept DEEPCODE slow. Keep this block in the stable (cacheable)
+# prefix: it is identical across turns.
+_DELEGATION_PROMPT = (
+    "## Delegation (parallel sub-agents)\n"
+    "When a task decomposes into two or more genuinely independent subtasks — "
+    "parallel searches, independent analyses, or separate file areas — prefer "
+    "spawning a sub-agent per subtask via spawn_agent, issuing all spawn calls "
+    "in ONE message so they run concurrently, while you keep working the "
+    "critical path yourself. Then wait_agent for each result and fold the "
+    "findings into your answer. Use list_agents to check status and "
+    "send_message to redirect a stuck sub-agent. Sub-agents run one level deep "
+    "(they cannot spawn further agents), inherit your permission mode, and "
+    "work in an isolated copy, so they are safe for read-heavy fan-out. Do NOT "
+    "spawn for trivial single-step work or tightly coupled edits that must "
+    "touch the same lines — those are faster serial. Delegation is a speed "
+    "tool: use it to overlap independent work, not to fragment one small task."
+)
+
 
 # Tools callable from inside code mode (C5b): file / shell / search — the ones
 # worth batching in a loop. Meta tools (plan, delegation, hooks, memory) are
@@ -139,6 +162,29 @@ Bad:
 _CODE_MODE_TOOLS = frozenset(
     {"read", "write", "edit", "apply_patch", "bash", "grep", "glob"}
 )
+
+
+def _register_engine_bridge(tool_registry: Any) -> None:
+    """Opt-in: expose selected DeepCode Engine capabilities as native tools.
+
+    Gated on ``DEEPCODE_ENGINE_TOOLS`` so the default session pays zero token
+    cost. Set it to a comma-separated list of groups ("checkpoint", "headroom",
+    "auto_fix", "cascade") or "all" to register that subset; leave it unset to
+    register nothing. The bridge imports the engine subsystems lazily, so this
+    call is cheap until one of the tools is actually executed.
+    """
+    spec = os.environ.get("DEEPCODE_ENGINE_TOOLS", "").strip()
+    if not spec:
+        return
+    from core.agent_runtime.engine_bridge import build_engine_bridge_tools
+
+    names: tuple[str, ...] | None = (
+        None
+        if spec == "all"
+        else tuple(part.strip() for part in spec.split(",") if part.strip())
+    )
+    for tool in build_engine_bridge_tools(names):
+        tool_registry.register(tool)
 
 
 def _wire_code_mode(
@@ -542,14 +588,34 @@ def build_agent_session(
 
     if skill_runtime is None:
         skill_runtime = SkillRuntime(workspace)
-    addenda = [
-        collaboration_preamble(
-            engine.mode, unattended=bool(security_posture["unattended"])
-        ),
-        system_preamble(workspace),
-    ]
-    addendum = "\n\n".join(a for a in addenda if a)
-    full_system_prompt = f"{system_prompt}\n\n{addendum}" if addendum else system_prompt
+    # Stable/dynamic split (ZCode cacheHint pattern): the base prompt plus the
+    # mode-keyed collaboration preamble rarely change, so they form the
+    # cache-stable prefix; workspace/memory sections can change between
+    # sessions and stay in a dynamic tail. When both halves exist the system
+    # prompt is emitted as two text blocks whose concatenation (the separator
+    # rides at the end of the stable block) reproduces the exact flat-join
+    # text below. cacheHint is a private key: every provider strips it before
+    # the request leaves the process (anthropic._apply_system_cache_control,
+    # openai_compat._sanitize_messages, openai_responses.converters).
+    collab_text = collaboration_preamble(
+        engine.mode, unattended=bool(security_posture["unattended"])
+    )
+    dynamic_text = system_preamble(workspace)
+    stable_parts = [p for p in (system_prompt, collab_text) if p]
+    if allow_spawn:
+        # Advertise delegation in the stable (cacheable) prompt block. The
+        # spawn/wait tools are registered below when allow_spawn is set, but
+        # without this nudge the model never reaches for them and every task
+        # runs serially. Same condition that creates the AgentControl.
+        stable_parts.append(_DELEGATION_PROMPT)
+    stable_text = "\n\n".join(stable_parts)
+    if stable_text and dynamic_text:
+        full_system_prompt: str | list[dict[str, Any]] = [
+            {"type": "text", "text": f"{stable_text}\n\n", "cacheHint": "stable"},
+            {"type": "text", "text": dynamic_text, "cacheHint": "dynamic"},
+        ]
+    else:
+        full_system_prompt = stable_text or dynamic_text
 
     # Delegation: one AgentControl per top-level session drives spawn_agent /
     # wait_agent and feeds sub-agent results back through the injection seam.
@@ -612,6 +678,7 @@ def build_agent_session(
     for extra_tool in extra_tools:
         tool_registry.register(extra_tool)
     if not read_only_workspace:
+        _register_engine_bridge(tool_registry)
         _wire_code_mode(
             tool_registry,
             workspace,

@@ -34,9 +34,9 @@ else:
 from core.harness.redaction import redact_messages
 from core.providers.base import (
     LLMProvider,
+    LLMResponse,
     ProviderCapabilityError,
     ProviderConfigurationError,
-    LLMResponse,
     ReasoningDeltaCallback,
     ToolCallRequest,
 )
@@ -188,7 +188,7 @@ def _loads_tool_arguments(raw: str, *, tool_name: str = "") -> tuple[Any, bool]:
         pass
     try:
         repaired_value = json_repair.loads(raw)
-    except Exception:
+    except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
         repaired_value = {}
     logger.warning(
         "tool call {!r}: arguments were not valid JSON and were repaired "
@@ -220,7 +220,7 @@ def _session_affinity_enabled() -> bool:
 
 
 def _uses_openrouter_attribution(
-    spec: "ProviderSpec | None", api_base: str | None
+    spec: ProviderSpec | None, api_base: str | None
 ) -> bool:
     """Apply Nanobot attribution headers to OpenRouter requests by default."""
     if spec and spec.name == "openrouter":
@@ -228,9 +228,7 @@ def _uses_openrouter_attribution(
     return bool(api_base and "openrouter" in api_base.lower())
 
 
-def _uses_requesty_attribution(
-    spec: "ProviderSpec | None", api_base: str | None
-) -> bool:
+def _uses_requesty_attribution(spec: ProviderSpec | None, api_base: str | None) -> bool:
     """Apply DeepCode attribution headers to Requesty requests by default."""
     if spec and spec.name == "requesty":
         return True
@@ -438,7 +436,7 @@ class OpenAICompatProvider(LLMProvider):
                 return "{}"
             try:
                 parsed = json_repair.loads(stripped)
-            except Exception:
+            except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                 return "{}"
             if isinstance(parsed, dict):
                 return json.dumps(parsed, ensure_ascii=False)
@@ -469,6 +467,20 @@ class OpenAICompatProvider(LLMProvider):
             return id_map.setdefault(value, self._normalize_tool_call_id(value))
 
         for clean in sanitized:
+            # cacheHint is a private agent-side key (stable/dynamic cache
+            # boundary, see core.agent_setup). It must never reach the API;
+            # message-level sanitization above only filters top-level keys, so
+            # walk content blocks here.
+            content = clean.get("content")
+            if isinstance(content, list) and any(
+                isinstance(b, dict) and "cacheHint" in b for b in content
+            ):
+                clean["content"] = [
+                    {k: v for k, v in b.items() if k != "cacheHint"}
+                    if isinstance(b, dict)
+                    else b
+                    for b in content
+                ]
             if isinstance(clean.get("tool_calls"), list):
                 normalized = []
                 for tc in clean["tool_calls"]:
@@ -495,7 +507,7 @@ class OpenAICompatProvider(LLMProvider):
                     # Some OpenAI-compatible gateways reject assistant messages
                     # that mix non-empty content with tool_calls.
                     clean["content"] = None
-            if "tool_call_id" in clean and clean["tool_call_id"]:
+            if clean.get("tool_call_id"):
                 clean["tool_call_id"] = map_id(clean["tool_call_id"])
 
         ordered = self._enforce_role_alternation(sanitized)
@@ -562,9 +574,12 @@ class OpenAICompatProvider(LLMProvider):
         model_name = model or self.default_model
         spec = self._spec
 
-        if spec and spec.supports_prompt_caching:
-            if any(model_name.lower().startswith(k) for k in ("anthropic/", "claude")):
-                messages, tools = self._apply_cache_control(messages, tools)
+        if (
+            spec
+            and spec.supports_prompt_caching
+            and any(model_name.lower().startswith(k) for k in ("anthropic/", "claude"))
+        ):
+            messages, tools = self._apply_cache_control(messages, tools)
 
         compat = resolve_model_compat(
             model_name=model_name, spec=spec, reasoning_effort=reasoning_effort
@@ -641,9 +656,11 @@ class OpenAICompatProvider(LLMProvider):
 
         model_name = (model or self.default_model).lower()
         wants = False
-        if reasoning_effort and reasoning_effort.lower() != "none":
-            wants = True
-        elif any(token in model_name for token in ("gpt-5", "o1", "o3", "o4")):
+        if (
+            reasoning_effort
+            and reasoning_effort.lower() != "none"
+            or any(token in model_name for token in ("gpt-5", "o1", "o3", "o4"))
+        ):
             wants = True
         if not wants:
             return False
@@ -1235,7 +1252,7 @@ class OpenAICompatProvider(LLMProvider):
             if callable(response_json):
                 try:
                     payload = response_json()
-                except Exception:
+                except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                     payload = None
         error_type, error_code = LLMProvider._extract_error_type_code(payload)
 
@@ -1386,7 +1403,7 @@ class OpenAICompatProvider(LLMProvider):
                 )
             )
             return response
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             response = self.redact_error(
                 self._handle_error(e, spec=self._spec, api_base=self.api_base),
                 e,
@@ -1521,7 +1538,7 @@ class OpenAICompatProvider(LLMProvider):
                 error_kind="timeout",
             )
             return response
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             response = self.redact_error(
                 self._handle_error(e, spec=self._spec, api_base=self.api_base),
                 e,
@@ -1603,5 +1620,5 @@ class OpenAICompatProvider(LLMProvider):
                 tool_calls=tool_calls_payload,
                 error=error,
             )
-        except Exception:  # pragma: no cover - logging must not raise
+        except Exception:  # pragma: no cover - logging must not raise  # noqa: S110, BLE001 - best-effort cleanup; nothing actionable to log
             pass
