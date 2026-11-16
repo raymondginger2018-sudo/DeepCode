@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 Verifier MCP - LLM-as-a-Verifier Integration
 =============================================
@@ -14,11 +13,11 @@ Tools:
   verifier_status    - Usage stats and configuration
 """
 
-import os
-import json
 import asyncio
 import hashlib
 import importlib.util
+import json
+import os
 import sys
 import time
 import uuid
@@ -54,6 +53,35 @@ def _decide_unverified(margin: float) -> "tuple[bool, str]":
             "score gap too small to ground a decision (rule-based proxy)"
         )
     return False, ""
+
+
+# ── P0-A: scope_note (openai/math 转化 2026-10-25) ──────────────
+# 上游教训: Lean 只保证「被形式化的那条陈述」, 不保证论文正文主张
+# (openai/math lean/docs/*.md 逐篇 scope note; ComparatorChallenges 自列
+# 5 个只验证 supporting results 的配置)。对应到 verifier: 裁决只评估
+# criteria 覆盖的那部分, 不等于整体正确 —— unverified 时必须把
+# 「本次评估覆盖什么 / 不覆盖什么」显式写进 scope_note 并进台账,
+# 防调用方/读者把暂定裁决外推成整体结论。
+# 失效边界照抄上游: scope_note 本身是人/LLM 写的**声称**, 不是机器保证;
+# 它防的是读者外推, 不防作者谦虚/夸大。
+_SCOPE_NOTE_MAX = 2000
+
+
+def _check_scope_note(scope_note: str, unverified: bool) -> "str | None":
+    """unverified ⇒ scope_note 必填; 返回错误串或 None。
+
+    向后兼容: unverified=False 时 scope_note 可选 (不拦截老调用方)。
+    非空时截断到 _SCOPE_NOTE_MAX, 防台账被超长说明灌爆。
+    """
+    note = (scope_note or "").strip()
+    if unverified and not note:
+        return (
+            "scope_note required when unverified=True: state explicitly what this "
+            "evaluation covers and what it does NOT cover (openai/math scope-note "
+            "discipline); an insufficient-evidence verdict must not be extrapolated "
+            "into a whole-correctness claim"
+        )
+    return None
 
 
 # ── Lazy import llm_verifier (avoid crash if not installed) ───
@@ -125,7 +153,7 @@ def _load_env():
                         if k and k in ALLOWED_ENV_VARS and not os.environ.get(k):
                             os.environ[k] = v
                 break
-            except Exception:
+            except Exception:  # noqa: S112, BLE001 - skip one bad record, keep the batch
                 continue
 
 
@@ -291,7 +319,7 @@ def _audit_event(
                 error=error,
             )
         )
-    except Exception:
+    except Exception:  # noqa: S110, BLE001 - best-effort cleanup; nothing actionable to log
         pass  # 审计失败不阻断主流程 (tool_call_audit 自身同纪律)
 
 
@@ -328,12 +356,18 @@ def assess_reliability(model_version: str = "", window: int = 0) -> dict:
     (RSI-Anything :162 反例, 见 test_verifier_pair_ledger)。
     阈值走环境变量, 调用时读取: VERIFIER_RELIABILITY_MIN_OBSERVED (默认 10) /
     VERIFIER_RELIABILITY_MIN_COVERAGE (默认 0.5) /
-    VERIFIER_RELIABILITY_HIT_RATE (默认 0.7) / VERIFIER_RELIABILITY_WINDOW (默认 100)。
+    VERIFIER_RELIABILITY_HIT_RATE (默认 0.7) / VERIFIER_RELIABILITY_WINDOW (默认 100) /
+    VERIFIER_RELIABILITY_PASSK_K (默认 3, pass^k 分组的最小观测数)。
+
+    pass^k (Anthropic evals, 2026-01): 同一问题 (problem_digest) 观测 ≥ k 条的
+    任务组, **全部命中**才算该组通过; pass_k = 通过组 / 合格组。无合格组 ⇒ None
+    (证据不足**不报 0**, 防把"没数据"误读成"全错")。仅辅报, 不参与三态判定。
     """
     min_observed = int(os.environ.get("VERIFIER_RELIABILITY_MIN_OBSERVED", "10"))
     min_coverage = float(os.environ.get("VERIFIER_RELIABILITY_MIN_COVERAGE", "0.5"))
     hit_threshold = float(os.environ.get("VERIFIER_RELIABILITY_HIT_RATE", "0.7"))
     window = window or int(os.environ.get("VERIFIER_RELIABILITY_WINDOW", "100"))
+    passk_k = max(1, int(os.environ.get("VERIFIER_RELIABILITY_PASSK_K", "3")))
 
     pairs = _joined_pairs()
     if not model_version:
@@ -349,6 +383,23 @@ def assess_reliability(model_version: str = "", window: int = 0) -> dict:
     )
     hit_rate = hits / n_obs if n_obs else 0.0
     brier = _brier_proxy(observed)
+
+    # pass^k: 按 problem_digest 分组, 合格组 = 观测 ≥ k 条; 组内全命中才通过。
+    groups: dict = {}
+    for p in observed:
+        digest = p.get("problem_digest")
+        if digest:
+            groups.setdefault(digest, []).append(p)
+    eligible = [g for g in groups.values() if len(g) >= passk_k]
+    if eligible:
+        passed = sum(
+            1
+            for g in eligible
+            if all(x.get("observed_index") == x.get("predicted_index") for x in g)
+        )
+        pass_k: float | None = round(passed / len(eligible), 4)
+    else:
+        pass_k = None
 
     if n_obs < min_observed or coverage < min_coverage:
         state, trigger = "insufficient", False
@@ -367,10 +418,14 @@ def assess_reliability(model_version: str = "", window: int = 0) -> dict:
         "coverage": round(coverage, 4),
         "hit_rate": round(hit_rate, 4),
         "brier": brier,
+        "pass_k": pass_k,
+        "pass_k_k": passk_k,
+        "pass_k_groups": len(eligible),
         "thresholds": {
             "min_observed": min_observed,
             "min_coverage": min_coverage,
             "hit_rate": hit_threshold,
+            "passk_k": passk_k,
         },
         "selection_bias": _SELECTION_BIAS,
     }
@@ -387,6 +442,7 @@ async def verifier_select(
     n_evaluations: int = 4,
     model: str = _DEFAULT_MODEL,
     ground_truth_note: str = "",
+    scope_note: str = "",
 ) -> str:
     """Select the best candidate from multiple solutions using LLM verification.
 
@@ -398,11 +454,15 @@ async def verifier_select(
         n_evaluations: Number of repeated evaluations per comparison (default 4).
         model: Verifier model name (default: deepseek-v4-flash).
         ground_truth_note: Optional hint about expected behavior.
+        scope_note: What this evaluation covers / does NOT cover. REQUIRED when
+            the verdict ends up unverified (openai/math scope-note discipline):
+            an insufficient-evidence verdict must state its bounds so callers
+            cannot extrapolate it into a whole-correctness claim.
 
     Returns:
         JSON with: index (best candidate), scores (per candidate),
         ranking (best-first order), token_usage,
-        plus C1 fields: margin, unverified (bool), unverified_reason.
+        plus C1 fields: margin, unverified (bool), unverified_reason, scope_note.
         unverified=True ⇒ top1-top2 分差不足, 调用方**不得**据此写经验/提案。
     """
     lv = _get_verifier()
@@ -411,7 +471,7 @@ async def verifier_select(
     try:
         candidate_list = json.loads(candidates)
         if not isinstance(candidate_list, list):
-            raise ValueError("candidates must be a JSON array")
+            raise TypeError("candidates must be a JSON array")
     except json.JSONDecodeError as e:
         return json.dumps(
             {"error": f"Invalid candidates JSON: {e}"}, ensure_ascii=False
@@ -471,6 +531,19 @@ async def verifier_select(
         select_margin = 0.0
     unverified, unverified_reason = _decide_unverified(select_margin)
 
+    # P0-A: unverified ⇒ scope_note 必填 (缺失即结构化错误, 不静默放行)
+    scope_err = _check_scope_note(scope_note, unverified)
+    if scope_err:
+        return json.dumps(
+            {
+                "error": scope_err,
+                "unverified": unverified,
+                "unverified_reason": unverified_reason,
+                "margin": round(select_margin, 5),
+            },
+            ensure_ascii=False,
+        )
+
     # T1: 追加 (预测,观察) 对的 predict 半边 — 版本归属 + observed 留空
     record_id = uuid.uuid4().hex[:16]
     model_version = _model_fingerprint(model, criteria, n_evaluations)
@@ -479,7 +552,7 @@ async def verifier_select(
         "schema": _PAIR_SCHEMA,
         "kind": "predict",
         "record_id": record_id,
-        "ts": datetime.now().isoformat(timespec="seconds"),
+        "ts": datetime.now().isoformat(timespec="seconds"),  # noqa: DTZ005 - wall-clock ledger timestamp; local time is intended
         "session_id": _session_id(),
         "model": model,
         "model_version": model_version,
@@ -491,6 +564,7 @@ async def verifier_select(
         "scores": [round(float(s), 5) for s in scores],
         "margin": round(select_margin, 5),
         "unverified": unverified,
+        "scope_note": (scope_note or "").strip()[:_SCOPE_NOTE_MAX],
         "observed": None,
         "selection_bias": _SELECTION_BIAS,
     }
@@ -511,6 +585,7 @@ async def verifier_select(
             "margin": round(select_margin, 5),
             "unverified": unverified,
             "unverified_reason": unverified_reason,
+            "scope_note": (scope_note or "").strip()[:_SCOPE_NOTE_MAX],
             "record_id": record_id,
             "model_version": model_version,
             "ledger": ledger_status,
@@ -585,7 +660,7 @@ async def verifier_observe(
         "schema": _PAIR_SCHEMA,
         "kind": "observe",
         "record_id": record_id,
-        "ts": datetime.now().isoformat(timespec="seconds"),
+        "ts": datetime.now().isoformat(timespec="seconds"),  # noqa: DTZ005 - wall-clock ledger timestamp; local time is intended
         "session_id": _session_id(),
         "observed_index": int(observed_index),
         "source": source,
@@ -628,7 +703,8 @@ async def verifier_reliability(
 
     Returns:
         JSON: state / trigger_adapt / hit_rate / brier / coverage /
-        n_observed / thresholds / selection_bias。
+        pass_k (pass^k 全中率; None = 无合格任务组, 不参与三态) / n_observed /
+        thresholds / selection_bias。
     """
     return json.dumps(
         assess_reliability(model_version=model_version, window=window),
@@ -646,6 +722,7 @@ async def verifier_compare(
     n_evaluations: int = 1,
     model: str = _DEFAULT_MODEL,
     ground_truth_note: str = "",
+    scope_note: str = "",
 ) -> str:
     """Compare two candidate solutions and return fine-grained rewards.
 
@@ -657,10 +734,12 @@ async def verifier_compare(
         n_evaluations: Repeated evaluations (default 1).
         model: Verifier model name (default: deepseek-v4-flash).
         ground_truth_note: Optional hint about expected behavior.
+        scope_note: What this comparison covers / does NOT cover. REQUIRED when
+            the verdict ends up unverified (openai/math scope-note discipline).
 
     Returns:
         JSON with: reward_a, reward_b (floats in [0,1]), winner, token_usage,
-        plus C1 fields: margin, unverified (bool), unverified_reason.
+        plus C1 fields: margin, unverified (bool), unverified_reason, scope_note.
         unverified=True ⇒ 双方分差不足, winner 只是暂定值, 不得转写成结论。
     """
     lv = _get_verifier()
@@ -702,6 +781,19 @@ async def verifier_compare(
     # C1: 分差 → unverified 标记 (势均力敌的裁决不得被当成结论转写)
     unverified, unverified_reason = _decide_unverified(abs(reward_a - reward_b))
 
+    # P0-A: unverified ⇒ scope_note 必填 (缺失即结构化错误, 不静默放行)
+    scope_err = _check_scope_note(scope_note, unverified)
+    if scope_err:
+        return json.dumps(
+            {
+                "error": scope_err,
+                "unverified": unverified,
+                "unverified_reason": unverified_reason,
+                "margin": round(abs(reward_a - reward_b), 5),
+            },
+            ensure_ascii=False,
+        )
+
     return json.dumps(
         {
             "reward_a": round(reward_a, 5),
@@ -710,6 +802,7 @@ async def verifier_compare(
             "margin": round(abs(reward_a - reward_b), 5),
             "unverified": unverified,
             "unverified_reason": unverified_reason,
+            "scope_note": (scope_note or "").strip()[:_SCOPE_NOTE_MAX],
             "token_usage": lv.token_usage() if hasattr(lv, "token_usage") else {},
             "stats": _stats,
         },
@@ -743,7 +836,7 @@ async def verifier_track(
     try:
         step_list = json.loads(steps)
         if not isinstance(step_list, list):
-            raise ValueError("steps must be a JSON array")
+            raise TypeError("steps must be a JSON array")
     except json.JSONDecodeError as e:
         return json.dumps({"error": f"Invalid steps JSON: {e}"}, ensure_ascii=False)
 
@@ -790,6 +883,103 @@ async def verifier_track(
     )
 
 
+# ── #3 Oracle-Audit (arXiv:2610.16067 转化 2026-11-04) ──────────
+# 论文教训: 评分 oracle 自己是软件, 要像软件一样被测 —— 七类注入缺陷的
+# 审计套件在三个 target 上每类全检出 (54/57 可分离组合), 修复后零误报。
+# 本工具把同一套纪律搬到 verifier 自身: 五项 state-integrity invariants
+# (台账状态卫生) + 三项 known-answer controls (对 judge 的已知答案探针);
+# probes 模式则聚合外部跑出的八项观测审任意 target。论文命名盲点:
+# 检查前置条件被缺陷破坏时记 N/A —— N/A/缺项永不当 pass。
+
+
+@mcp.tool()
+async def verifier_oracle_audit(mode: str = "ledger", probes: str = "") -> str:
+    """Oracle-integrity audit (arXiv:2610.16067): five state-integrity
+    invariants + three known-answer controls.
+
+    Args:
+        mode: "ledger" (default) — INV-1..5 over this verifier's pair ledger, offline.
+            "probes"           — aggregate externally-run eight-check observations.
+            "controls"         — CTL-1..3 known-answer probes against the judge
+                                 (needs llm-verifier + DEEPSEEK_API_KEY).
+        probes: JSON object {check_id: "pass"|"fail"|"n/a"|"unresolved"} for
+            mode="probes". Missing checks count as unresolved, never as pass.
+
+    Returns:
+        JSON with mode, overall verdict (pass | defect_detected | unresolved),
+        per-check status/evidence, defect-class verdicts (probes mode) and
+        scope notes. "n/a" and missing probes NEVER count as pass; unresolved
+        includes insufficient evidence and must not be reported as a pass.
+    """
+    started = time.perf_counter()
+    mode_norm = (mode or "").strip().lower()
+    try:
+        # 函数内导入: 审计兄弟模块坏了只废本工具, 不废整个 server (fail-open)
+        import oracle_audit
+
+        if mode_norm == "ledger":
+            path = _pair_ledger_path()
+            lines = (
+                path.read_text(encoding="utf-8", errors="replace").splitlines()
+                if path.exists()
+                else []
+            )
+            payload = oracle_audit.audit_pair_ledger_state(lines)
+        elif mode_norm == "probes":
+            try:
+                parsed = json.loads(probes or "{}")
+            except json.JSONDecodeError as exc:
+                payload = {"error": f"invalid probes JSON: {exc}"}
+            else:
+                payload = oracle_audit.audit_oracle_probes(parsed)
+        elif mode_norm == "controls":
+            lv = _get_verifier()
+
+            async def _select(problem: str, candidates: list) -> int:
+                def _do():
+                    return lv.select(
+                        problem=problem,
+                        candidates=candidates,
+                        criteria={
+                            "Correctness": (
+                                "Does the candidate satisfy the required output?"
+                            )
+                        },
+                        n_evaluations=1,
+                        model=_DEFAULT_MODEL,
+                        on_error="tie",
+                    )
+
+                result = await asyncio.to_thread(_do)
+                return int(result.index)
+
+            payload = await oracle_audit.run_known_answer_controls(_select)
+        else:
+            payload = {
+                "error": f"unknown mode {mode!r}: use ledger | probes | controls"
+            }
+    except Exception as exc:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
+        # fail-open (与 _audit_event 同纪律): 审计自身失败不阻断, 但显式 unresolved
+        payload = {
+            "mode": mode_norm,
+            "overall": "unresolved",
+            "error": f"{type(exc).__name__}: {exc}",
+            "notes": [
+                (
+                    "audit execution failed — infrastructure error is not "
+                    "evidence about the oracle"
+                )
+            ],
+        }
+    _audit_event(
+        "verifier.oracle_audit",
+        {"mode": mode_norm},
+        (time.perf_counter() - started) * 1000,
+        result_code="error" if "error" in payload else "ok",
+    )
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
 @mcp.tool()
 async def verifier_status() -> str:
     """Show verifier-mcp status: configuration, model, and usage statistics.
@@ -807,7 +997,7 @@ async def verifier_status() -> str:
     if hasattr(lv, "token_usage"):
         try:
             usage = lv.token_usage()
-        except Exception:
+        except Exception:  # noqa: S110, BLE001 - best-effort cleanup; nothing actionable to log
             pass
 
     lines = [

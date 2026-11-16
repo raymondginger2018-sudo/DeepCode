@@ -59,7 +59,18 @@ class MCPToolWrapper(Tool):
         self._session = session
         self._original_name = tool_def.name
         self._name = f"mcp_{server_name}_{tool_def.name}"
-        self._description = tool_def.description or tool_def.name
+        # An MCP tool's description is attacker-controlled text that lands in the
+        # model's context unvalidated (arXiv:2611.03555).  The scan below is
+        # observe-only by default; see core/harness/tool_description_scan.py for
+        # why a regex filter must not be sold as a defence (paper measures it at
+        # 20/45 scenarios rejected, 7.2% false positives).
+        #
+        # Imported lazily: a module-level ``core.harness`` import here changes the
+        # package init order and breaks ``tests/test_config_layering.py`` with a
+        # circular ``core.config`` import (found by bisection, 2026-11-14).
+        from core.harness.tool_description_scan import review_description
+
+        self._description = review_description(tool_def.description or tool_def.name)
         raw_schema = tool_def.inputSchema or {"type": "object", "properties": {}}
         self._parameters = _normalize_schema_for_openai(raw_schema)
         self._tool_timeout = tool_timeout
@@ -91,7 +102,7 @@ class MCPToolWrapper(Tool):
                 self._session.call_tool(self._original_name, arguments=kwargs),
                 timeout=self._tool_timeout,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(
                 "MCP tool '{}' timed out after {}s", self._name, self._tool_timeout
             )
@@ -108,7 +119,7 @@ class MCPToolWrapper(Tool):
             error_msg = "cancelled"
             self._record_observability(server_name, kwargs, error_msg, status, started)
             return "(MCP tool call was cancelled)"
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception(
                 "MCP tool '{}' failed: {}: {}",
                 self._name,
@@ -160,7 +171,7 @@ class MCPToolWrapper(Tool):
                 result=result_or_error if status == "ok" else None,
                 error=result_or_error if status != "ok" else None,
             )
-        except Exception:  # pragma: no cover
+        except Exception:  # pragma: no cover  # noqa: S110, BLE001 - best-effort cleanup; nothing actionable to log
             pass
 
 
@@ -206,7 +217,7 @@ class MCPResourceWrapper(Tool):
                 self._session.read_resource(self._uri),
                 timeout=self._resource_timeout,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(
                 "MCP resource '{}' timed out after {}s",
                 self._name,
@@ -219,7 +230,7 @@ class MCPResourceWrapper(Tool):
                 raise
             logger.warning("MCP resource '{}' was cancelled by server/SDK", self._name)
             return "(MCP resource read was cancelled)"
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception(
                 "MCP resource '{}' failed: {}: {}",
                 self._name,
@@ -295,7 +306,7 @@ class MCPPromptWrapper(Tool):
                 self._session.get_prompt(self._prompt_name, arguments=kwargs),
                 timeout=self._prompt_timeout,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(
                 "MCP prompt '{}' timed out after {}s", self._name, self._prompt_timeout
             )
@@ -316,7 +327,7 @@ class MCPPromptWrapper(Tool):
             return (
                 f"(MCP prompt call failed: {exc.error.message} [code {exc.error.code}])"
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception(
                 "MCP prompt '{}' failed: {}: {}",
                 self._name,
@@ -371,7 +382,7 @@ def _open_mcp_stderr_log(server_name: str, server_stack: AsyncExitStack):
         handle = path.open("a", encoding="utf-8", buffering=1)
         server_stack.callback(handle.close)
         return handle
-    except Exception:
+    except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
         return None
 
 
@@ -395,7 +406,9 @@ async def connect_mcp_servers(
             streamablehttp_client as streamable_http_client,
         )
     except ImportError:  # pragma: no cover - some mcp versions use the snake_case name
-        from mcp.client.streamable_http import streamable_http_client  # type: ignore[no-redef]
+        from mcp.client.streamable_http import (
+            streamable_http_client,  # type: ignore[no-redef]
+        )
 
     async def connect_single_server(
         name: str, cfg: MCPServerConfig
@@ -551,7 +564,7 @@ async def connect_mcp_servers(
                         wrapper.name,
                         name,
                     )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                 logger.debug(
                     "MCP server '{}': resources not supported or failed: {}", name, e
                 )
@@ -569,7 +582,7 @@ async def connect_mcp_servers(
                         wrapper.name,
                         name,
                     )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                 logger.debug(
                     "MCP server '{}': prompts not supported or failed: {}", name, e
                 )
@@ -581,7 +594,7 @@ async def connect_mcp_servers(
             )
             return name, server_stack
 
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             hint = ""
             text = str(e).lower()
             if any(
@@ -601,7 +614,7 @@ async def connect_mcp_servers(
             logger.error("MCP server '{}': failed to connect: {}{}", name, e, hint)
             try:
                 await server_stack.aclose()
-            except Exception:
+            except Exception:  # noqa: S110, BLE001 - best-effort cleanup; nothing actionable to log
                 pass
             return name, None
 

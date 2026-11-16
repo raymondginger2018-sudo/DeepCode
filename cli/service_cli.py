@@ -28,6 +28,14 @@ from core.file_lock import exclusive_file_lock
 from core.persistence.database import default_database_path
 from core.private_storage import open_existing_private_file
 
+# How long a start waits for "Service ready" before giving up. Cold start
+# walks the sessions tree and re-applies Windows ACLs with up to 3 `icacls`
+# spawns per file (harden_private_tree force=True) — measured 25-90s on a
+# 181-file tree (2026-10-21). The old 30s default made `service start` kill
+# its own healthy booting child (_stop_startup_child) and report "did not
+# become ready" while it was still hardening ACLs.
+_START_READY_TIMEOUT: float = 240.0
+
 
 def _service_manager(files: ServiceFiles):
     if sys.platform == "darwin":
@@ -49,7 +57,7 @@ def start_service(
     files: ServiceFiles,
     *,
     port: int | None = None,
-    timeout: float = 30.0,
+    timeout: float = _START_READY_TIMEOUT,
     previous_port: int | None = None,
 ) -> dict:
     """``previous_port`` is where a stopped service listened; a detached one
@@ -102,7 +110,7 @@ def restart_service(
         ):
             port = previous[0].port
         _stop_service(files, timeout=timeout, cancel_running=cancel_running)
-        return _start_service(files, port=port, timeout=30)
+        return _start_service(files, port=port, timeout=_START_READY_TIMEOUT)
 
 
 def stop_service(files: ServiceFiles, *, timeout: float, cancel_running: bool) -> dict:
@@ -157,7 +165,10 @@ def _stop_service(files: ServiceFiles, *, timeout: float, cancel_running: bool) 
 
 
 def _start_detached(
-    files: ServiceFiles, *, port: int | None = None, timeout: float = 30.0
+    files: ServiceFiles,
+    *,
+    port: int | None = None,
+    timeout: float = _START_READY_TIMEOUT,
 ) -> dict:
     client = ServiceClient(files)
     command = service_command(files, DEFAULT_PORT if port is None else port)
@@ -499,7 +510,7 @@ def run(argv: list[str] | None = None) -> int:
                 cancel_running=args.cancel_running,
             )
         else:
-            result = start_service(files, port=args.port, timeout=30)
+            result = start_service(files, port=args.port, timeout=_START_READY_TIMEOUT)
         if args.json:
             print(json.dumps(result, ensure_ascii=False))
         else:

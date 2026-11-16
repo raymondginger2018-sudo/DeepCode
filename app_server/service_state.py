@@ -17,8 +17,10 @@ from core.version import __version__
 
 SERVICE_PROTOCOL_VERSION = 1
 # A preference, not a requirement: when another program holds this port, the
-# service listens on a free one and publishes that address instead.
-DEFAULT_PORT = 3081
+# service listens on a free one and publishes that address instead. 3081 is
+# DSH's fixed web-UI port (start-harness-safe.cmd refuses non-DSH holders);
+# the service prefers 3090 so the two never fight over 3081.
+DEFAULT_PORT = 3090
 # sysexits' EX_UNAVAILABLE: an explicitly requested port could not be bound.
 EXIT_PORT_UNAVAILABLE = 69
 SERVICE_WORKING_DIRECTORY = Path(__file__).resolve().parents[1]
@@ -104,7 +106,7 @@ class ServiceFiles:
             except FileNotFoundError:
                 return None
         if not isinstance(value, dict):
-            raise ValueError("Invalid service discovery record")
+            raise TypeError("Invalid service discovery record")
         try:
             record = ServiceRecord(**value)
         except TypeError as exc:

@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """T1/T2 acceptance: verifier (预测,观察) 对版本归属账本 (RSI-Anything arXiv:2606.10051).
 
 T1 (:144): verifier_select 裁决后落盘 predict 记录 (版本=CLI/模型配置指纹,
@@ -23,7 +22,7 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "core" / "mcp_servers"))
 
-import verifier_mcp_server as vms  # noqa: E402
+import verifier_mcp_server as vms
 
 
 class _FakeResult:
@@ -58,6 +57,7 @@ def ledger(tmp_path, monkeypatch):
         "VERIFIER_RELIABILITY_MIN_COVERAGE",
         "VERIFIER_RELIABILITY_HIT_RATE",
         "VERIFIER_RELIABILITY_WINDOW",
+        "VERIFIER_RELIABILITY_PASSK_K",
     ):
         monkeypatch.delenv(var, raising=False)
     return path
@@ -230,6 +230,81 @@ def test_reliability_insufficient_never_triggers(ledger):
     res = json.loads(asyncio.run(vms.verifier_reliability()))
     assert res["state"] == "insufficient", res
     assert res["trigger_adapt"] is False
+
+
+# ── T2b: pass^k (Anthropic evals 2026-01, 辅报不参与三态) ────────
+
+
+def _write_grouped_pairs(path, groups, version="vA"):
+    """按 problem_digest 分组构造账本: groups = [(digest, hits, n_obs), ...]。"""
+    rows = []
+    idx = 0
+    for digest, hits, n_obs in groups:
+        for i in range(n_obs):
+            predicted = 1 if i < hits else 0
+            rows.append(
+                {
+                    "schema": 1,
+                    "kind": "predict",
+                    "record_id": f"g{idx:03d}",
+                    "ts": f"2026-10-12T00:{idx:02d}:00",
+                    "model_version": version,
+                    "problem_digest": digest,
+                    "n_candidates": 3,
+                    "predicted_index": predicted,
+                    "scores": [0.1, 0.8, 0.1] if predicted == 1 else [0.8, 0.1, 0.1],
+                    "margin": 0.7,
+                    "unverified": False,
+                    "observed": None,
+                }
+            )
+            observed = predicted if i < hits else (predicted + 1) % 3
+            rows.append(
+                {
+                    "schema": 1,
+                    "kind": "observe",
+                    "record_id": f"g{idx:03d}",
+                    "ts": f"2026-10-12T01:{idx:02d}:00",
+                    "observed_index": observed,
+                    "source": "manual",
+                }
+            )
+            idx += 1
+    path.write_text(
+        "\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_reliability_passk_all_hit(ledger):
+    """pass^k: 4 个任务组 × 3 观测全中 ⇒ pass_k=1.0; 三态仍由 hit_rate 主判。"""
+    _write_grouped_pairs(
+        ledger, [("pA", 3, 3), ("pB", 3, 3), ("pC", 3, 3), ("pD", 3, 3)]
+    )
+    res = json.loads(asyncio.run(vms.verifier_reliability()))
+    assert res["pass_k"] == 1.0, res
+    assert res["pass_k_groups"] == 4
+    assert res["pass_k_k"] == 3
+    assert res["state"] == "reliable"  # 12 观测全中
+    assert res["trigger_adapt"] is False
+
+
+def test_reliability_passk_mixed(ledger):
+    """混合: 一组全中 + 一组有失手 ⇒ pass_k=0.5 (任务级全中率, 严于逐条 hit_rate)。"""
+    _write_grouped_pairs(ledger, [("pA", 3, 3), ("pB", 2, 3)])
+    res = json.loads(asyncio.run(vms.verifier_reliability()))
+    assert res["pass_k"] == 0.5, res
+    assert res["pass_k_groups"] == 2
+
+
+def test_reliability_passk_no_eligible_group_reports_none(ledger):
+    """反例: 所有任务组观测 < k ⇒ pass_k=None (证据不足**不报 0**), 即便 hit_rate=1.0。"""
+    _write_grouped_pairs(ledger, [(f"p{i}", 1, 1) for i in range(10)])
+    res = json.loads(asyncio.run(vms.verifier_reliability()))
+    assert res["pass_k"] is None, res
+    assert res["pass_k_groups"] == 0
+    assert res["hit_rate"] == 1.0  # 高命中率不得掩盖 pass^k 证据缺失
+    assert res["state"] == "reliable"
 
 
 def test_reliability_low_coverage_insufficient(ledger):

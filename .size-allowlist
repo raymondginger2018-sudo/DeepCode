@@ -30,3 +30,4 @@ core/application/goal_extension.py  # 1599 [2026-11-16: HKUDS v2.4.0 Goal 系统
 cli/tui/renderer.py  # 1216 [2026-11-16: HKUDS v2.4.0 上游 TUI 增长（pre-merge 已接近阈值），先记录后拆]
 .deepcode/skills/deepcode-workflow/workflow_server.py  # 1876 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]
 .deepcode/skills/token-saver/token_saver_server.py  # 1489 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]
+core/mcp_servers/bounty_mcp.py  # 1274 [2026-11-16: WIP 带入 bounty recon/ledger 工具面（+507 行），先记录后拆]

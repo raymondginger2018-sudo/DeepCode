@@ -48,6 +48,14 @@ class _Rejections:
     marker: str | None = None
 
 
+from core.agent_runtime.goal_verifier import (
+    GoalCompletionRequest,
+    GoalEvidenceItem,
+    GoalVerdict,
+)
+
+logger = logging.getLogger(__name__)
+
 _GOAL_CLOSURE_PROMPT = """\
 Before ending this Goal-associated Turn, call get_goal and compare the latest
 objective with the current workspace and evidence.
@@ -241,6 +249,7 @@ class GoalRuntimeRouter:
         *,
         status: str,
         reason: str | None,
+        verified: bool = False,
     ) -> dict[str, Any]:
         """Record one terminal decision, verifying a ``complete`` claim once."""
 
@@ -253,7 +262,7 @@ class GoalRuntimeRouter:
         if status == "complete" and running_work is not None:
             try:
                 running = running_work()
-            except Exception:  # noqa: BLE001 - never blocks a claim by itself
+            except Exception:
                 logger.warning("Could not count running sub-agents", exc_info=True)
                 running = 0
             with self._lock:
@@ -389,7 +398,7 @@ class GoalRuntimeRouter:
 
         try:
             handler.record_review(context, review)
-        except Exception:  # noqa: BLE001 - history must not change the outcome
+        except Exception:
             logger.exception("a completion review was not kept")
 
     @staticmethod
@@ -404,7 +413,7 @@ class GoalRuntimeRouter:
             return
         try:
             handler.record_verification_tokens(context, tokens)
-        except Exception:  # noqa: BLE001 - accounting must not change the outcome
+        except Exception:
             logger.exception("completion review tokens were not charged")
 
     def _goal_still_open(
@@ -414,7 +423,7 @@ class GoalRuntimeRouter:
     ) -> bool:
         try:
             return bool(handler.read_goal(context).get("canUpdate", True))
-        except Exception:  # noqa: BLE001 - the answer itself must still arrive
+        except Exception:
             logger.exception("Goal state could not be read after a verdict")
             return True
 
@@ -562,6 +571,60 @@ class GoalRuntimeRouter:
             "totalRejections": total,
             "autoBlocked": True,
         }
+
+    def _confirm_completion(
+        self,
+        context: GoalRuntimeContext,
+        *,
+        reason: str | None,
+        verified: bool,
+    ) -> bool:
+        """Return True when a `complete` claim may be honored."""
+        with self._lock:
+            verifier = self._completion_verifier
+        if verifier is None:
+            # No verifier installed: the gate is off.
+            return True
+        if verified:
+            # An async caller already resolved the verifier verdict.
+            return True
+        request = self._build_completion_request(context, reason=reason)
+        if request is None:
+            return False
+        verdict = verifier(request)
+        if isinstance(verdict, GoalVerdict):
+            return verdict.confirmed
+        return bool(verdict)
+
+    def _build_completion_request(
+        self,
+        context: GoalRuntimeContext,
+        *,
+        reason: str | None,
+    ) -> GoalCompletionRequest | None:
+        """Assemble the verifier request, or None when evidence is empty."""
+        with self._lock:
+            evidence_provider = self._evidence_provider
+        evidence: tuple[GoalEvidenceItem, ...] = ()
+        if evidence_provider is not None:
+            supplied = evidence_provider(context) or ()
+            if not supplied:
+                return None
+            evidence = tuple(
+                item
+                if isinstance(item, GoalEvidenceItem)
+                else GoalEvidenceItem(
+                    kind=getattr(item, "kind", "evidence"),
+                    status=getattr(item, "status", "unknown"),
+                    summary=str(getattr(item, "summary", item)),
+                )
+                for item in supplied
+            )
+        return GoalCompletionRequest(
+            objective="",
+            reason=reason or "",
+            evidence=evidence,
+        )
 
     def visible_tool_names(self, names: tuple[str, ...]) -> tuple[str, ...]:
         """Narrow tools dynamically without ever adding a capability."""

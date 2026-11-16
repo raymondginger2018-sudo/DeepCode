@@ -76,7 +76,7 @@ def _bootstrap_logging() -> None:
 
     try:
         configured = load_config().logger
-    except Exception:
+    except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
         # A broken or unreadable config is the subcommand's problem to report
         # properly; logging is already usable, so do not fail here.
         return
@@ -171,6 +171,10 @@ def main():
             from cli.automation_cli import run as automation_run
 
             raise SystemExit(automation_run(sys.argv[2:]))
+        elif sys.argv[1] == "feishu":
+            from cli.feishu_cli import run as feishu_run
+
+            raise SystemExit(feishu_run(sys.argv[2:]))
         elif sys.argv[1] in ["--help", "-h", "help"]:
             print_banner()
 
@@ -238,6 +242,10 @@ def main():
                         row(
                             "deepcode automation <command>",
                             "Manage durable Agent Automations",
+                        ),
+                        row(
+                            "deepcode feishu start",
+                            "Run the Feishu approval bridge / remote control",
                         ),
                         "",
                         "Examples:",

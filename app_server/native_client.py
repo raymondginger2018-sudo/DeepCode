@@ -276,6 +276,12 @@ class NativeRpcClient:
                 else:
                     raise ValueError("Invalid service notification")
         finally:
+            if not self.closed.is_set():
+                # Intentional close() sets closed first; reaching here means
+                # the socket died under us — previously this exited silently.
+                logger.warning(
+                    "native rpc: connection to app_server closed unexpectedly"
+                )
             self.closed.set()
             for future in self._pending.values():
                 if not future.done():

@@ -2,6 +2,27 @@
 requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
+# PEP 621: declare the project table so metadata (notably requires-python) is
+# machine-readable without executing setup.py. Everything setup.py still
+# computes at build time (version from core/version.py, deps from
+# requirements.txt, ...) is marked dynamic and keeps flowing from setup.py —
+# the built METADATA must stay byte-identical (verified by wheel diff).
+[project]
+name = "deepcode-hku"
+requires-python = ">=3.12"
+dynamic = [
+    "version",
+    "description",
+    "readme",
+    "license",
+    "authors",
+    "classifiers",
+    "urls",
+    "dependencies",
+    "optional-dependencies",
+    "entry-points",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

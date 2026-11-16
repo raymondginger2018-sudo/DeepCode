@@ -111,6 +111,51 @@ def check_consistency(mcp_servers):
     return len(issues) == 0
 
 
+# Commands that resolve to the Microsoft Store stub on Windows ("Python was
+# not found") yet look like a working interpreter in config review.
+_DEAD_INTERPRETERS = {"python3", "python", "python3.exe", "python.exe"}
+HOST_SETTINGS_PATH = os.path.join(PROJECT_ROOT, ".deepcode", "settings.json")
+
+
+def check_host_settings():
+    """Guard the file the host actually reads (`.deepcode/settings.json`).
+
+    Not covered by the canonical sync: this file has its own member set
+    (verifier-mcp / fetch / envharness / ...) and hand-maintained env blocks,
+    so it must never be overwritten here. But its interpreter commands drift
+    exactly like the 2026-10-21 incident: 7 bare `python3` entries that all
+    resolve to the WindowsApps store stub while tool-lists looked fine.
+
+    Flags any bare interpreter name (must be absolute) and any command whose
+    path does not exist. Evidence, not assumptions: run
+    ``py scripts/probe_mcp.py`` for a real handshake.
+    """
+    issues = []
+    if not os.path.exists(HOST_SETTINGS_PATH):
+        print(f"  [SKIP] .deepcode/settings.json missing: {HOST_SETTINGS_PATH}")
+        return issues
+    with open(HOST_SETTINGS_PATH, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    for name, cfg in (data.get("mcpServers") or {}).items():
+        if not isinstance(cfg, dict) or name.startswith("//"):
+            continue
+        command = str(cfg.get("command", ""))
+        if command in _DEAD_INTERPRETERS:
+            issues.append(
+                f"[X] .deepcode/settings.json:{name}: bare interpreter {command!r} "
+                f"(store-stub risk; use absolute path)"
+            )
+        elif os.path.isabs(command.replace("/", os.sep)) and not os.path.exists(
+            command.replace("/", os.sep)
+        ):
+            issues.append(
+                f"[X] .deepcode/settings.json:{name}: command path missing: {command}"
+            )
+    if not issues:
+        print("  [OK] .deepcode/settings.json: no dead interpreters")
+    return issues
+
+
 def main():
     if not os.path.exists(CANONICAL_PATH):
         print(f"[X] Canonical file not found: {CANONICAL_PATH}")
@@ -121,7 +166,13 @@ def main():
     print(f"[INFO] Canonical config: {len(mcp_servers)} MCP servers")
 
     if "--check" in sys.argv:
-        if check_consistency(mcp_servers):
+        ok = check_consistency(mcp_servers)
+        host_issues = check_host_settings()
+        if host_issues:
+            ok = False
+            for issue in host_issues:
+                print(f"  {issue}")
+        if ok:
             print("\n[OK] All configs consistent")
         else:
             print("\n[X] Inconsistencies found, run sync")

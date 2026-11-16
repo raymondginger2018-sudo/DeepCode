@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.harness.skills import (  # noqa: E402
+from core.harness.skills import (
     SkillError,
     SkillRegistry,
     SkillTool,
@@ -201,9 +201,17 @@ def test_skill_tool_loads_and_reports_unknown(tmp_path):
 
 def test_skills_preamble(tmp_path):
     ws = tmp_path / "ws"
-    _write_skill(ws / ".deepcode/skills", "x", description="do x")
+    _write_skill(
+        ws / ".deepcode/skills",
+        "x",
+        description="do x",
+        body="SECRET_BODY_X do not leak",
+    )
     pre = skills_preamble(discover_skills(ws, include_user=False))
     assert "Available skills" in pre and "**x**: do x" in pre
+    # CMU 11-768 A1.4 grader-analog: 未选中 skill 的 body 永不进常驻 preamble
+    # (渐进披露 = 摘要恒在, 正文只在 skill 工具载入后出现)
+    assert "SECRET_BODY_X" not in pre, "unloaded skill body leaked into preamble"
     assert skills_preamble(SkillRegistry()) == ""  # no skills → nothing injected
 
 
