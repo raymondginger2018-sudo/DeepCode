@@ -45,6 +45,25 @@ leave both alone:
   is reset, so a loop that keeps filling the context still reaches the stop.
 
 The stop comes only after the model has had one step to read the warning.
+``EvidenceLedger`` keeps the same discipline as ``repeat_guard``: advisory
+only, it never delays, rewrites, or blocks a call, the decision stays entirely
+with the model, and it is the FIRST line of defense in front of any hard stop
+(``max_iterations``, ``should_stop_callback``). The reminder never quotes tool
+output: results are unbounded and may be attacker-controlled, so they stay out
+of the prompt. The runner injects these through its existing reminder channel,
+skipping any call ``repeat_guard`` already flagged, so one iteration injects
+at most one reminder per call.
+
+``UselessStreakTracker`` is the ENFORCED companion (arXiv:2610.06191): one
+run-wide streak of results that added no new evidence — errors, empty output,
+or repeats of results already seen from the same tool — spanning ALL tools.
+At the threshold the runner folds one integration-step directive into that
+same reminder message; if the model keeps requesting tools anyway, the harness
+denies those calls and ends the run. Prompts change WHEN a model stops,
+enforcement changes WHAT it does — the paper's finding, and the reason this
+layer is not advisory. It is a harness-side proxy for the paper's
+agent-stated "useless" judgments (the runner cannot read those), with three
+known false-positive modes documented on the class itself.
 """
 
 from __future__ import annotations
@@ -53,7 +72,13 @@ import hashlib
 import json
 from typing import Any
 
+from core.agent_runtime.runtime import empty_tool_result_message
+
 DEFAULT_NO_PROGRESS_THRESHOLD = 3
+# The enforced layer trips at five consecutive results that added nothing —
+# high enough that a legitimate stretch of errors or no-output commands does
+# not end the run, low enough to matter inside a normal iteration budget.
+DEFAULT_USELESS_STREAK_THRESHOLD = 5
 # A long run can call with unbounded argument variety, and only recent evidence
 # matters for spotting a stall — so the ledger keeps a bounded window of calls.
 _MAX_TRACKED_CALLS = 256
@@ -224,11 +249,93 @@ class EvidenceLedger:
         self._out_of_view = set(self._evidence)
 
 
+def _integration_directive(count: int) -> str:
+    # Never quotes tool output: results are unbounded and may be
+    # attacker-controlled, so they stay out of the prompt (same rule as the
+    # reminders above).
+    return (
+        f"Integration step: the last {count} tool results in a row added no "
+        "new evidence — errors, empty output, or repeats of results you "
+        "already had. Stop querying: tool calls are disabled for this run. "
+        "Write your final answer now from the evidence already in this "
+        "conversation; if you cannot answer, say exactly what is missing."
+    )
+
+
+class UselessStreakTracker:
+    """Counts consecutive results that added no new evidence, across all tools.
+
+    Unlike :class:`EvidenceLedger` (per-pair, advisory), this is a single
+    run-wide streak: a result that is an error, an empty/placeholder output,
+    or byte-identical to an earlier result *from the same tool* extends it; a
+    result with genuinely new content resets it to zero. The runner trips the
+    integration step exactly once, when the streak first reaches
+    ``threshold`` — later useless results cannot re-fire it (the streak only
+    grows past the threshold, and once enforcement is on every result is a
+    denial error).
+
+    The predicate is a harness-side proxy: the paper (arXiv:2610.06191)
+    counted the agent's own "useless" judgments, which the runner cannot
+    read, so it approximates "added no new evidence" instead. Three known
+    false-positive modes, documented rather than fixed: byte-identical
+    success confirmations for distinct actions, runs of side-effect commands
+    that legitimately return no output, and legitimate enumerations where
+    every result is a distinct error. Enforcement makes a false positive
+    costlier than a missed reminder, which is why ``None`` on the runner's
+    spec disables the layer entirely.
+    """
+
+    def __init__(self, threshold: int = DEFAULT_USELESS_STREAK_THRESHOLD) -> None:
+        if (
+            isinstance(threshold, bool)
+            or not isinstance(threshold, int)
+            or threshold < 2
+        ):
+            raise ValueError("useless-streak threshold must be an int >= 2")
+        self.threshold = threshold
+        self._streak = 0
+        # (tool name, result fingerprint) pairs already returned in this run.
+        # Deliberately unbounded: the runner's iteration ceiling bounds the
+        # run, and evicting a pair would let a repeat look like new evidence.
+        self._seen: set[tuple[str, str]] = set()
+
+    @property
+    def streak(self) -> int:
+        return self._streak
+
+    def observe(self, tool_name: str, arguments: Any, result: Any) -> str | None:
+        """Record one finished call; return the directive at the threshold.
+
+        ``arguments`` is accepted for signature symmetry with
+        ``EvidenceLedger.observe`` and deliberately unused: two different
+        calls returning the same content still mean the source is exhausted.
+        """
+        text = result if isinstance(result, str) else _canonicalize(result)
+        fingerprint = _fingerprint(text)
+        key = (tool_name, fingerprint)
+        useless = (
+            text.startswith("Error")
+            or not text.strip()
+            or text.strip() == empty_tool_result_message(tool_name)
+            or key in self._seen
+        )
+        self._seen.add(key)
+        if not useless:
+            self._streak = 0
+            return None
+        self._streak += 1
+        if self._streak == self.threshold:
+            return _integration_directive(self._streak)
+        return None
+
+
 __all__ = [
     "DEFAULT_NO_PROGRESS_THRESHOLD",
+    "DEFAULT_USELESS_STREAK_THRESHOLD",
     "REPEATED_CALL_STOP",
     "REPEATED_CALL_WARNING",
     "STALE_RESULT_STOP",
     "STALE_RESULT_WARNING",
     "EvidenceLedger",
+    "UselessStreakTracker",
 ]

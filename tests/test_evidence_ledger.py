@@ -1,6 +1,8 @@
-"""Advisory no-progress reminders (``core.agent_runtime.evidence_ledger``).
+"""No-progress layers in ``core.agent_runtime.evidence_ledger``: advisory + enforced.
 
-The contract under test:
+The contracts under test.
+
+Advisory (``EvidenceLedger``):
 
 - a call that keeps handing back the same result earns exactly one reminder at
   the threshold — consecutive or interleaved;
@@ -17,6 +19,20 @@ The contract under test:
 - reminders are not enough on their own, so a run whose calls keep bringing
   nothing new is warned once and then stopped (``no_progress``): results it had
   already seen, or calls it had already made. New input starts the count over.
+  and ``evidence_ledger_threshold=None`` disables the layer entirely.
+
+Enforced (``UselessStreakTracker``, arXiv:2610.06191 — the Judged-Useless
+paper's harness-side enforcement, adapted as a proxy over observed results):
+
+- it counts consecutive useless results (errors, empty/placeholder output, or
+  repeats of content already seen FROM THE SAME TOOL) across ALL tools, five
+  by default, and a useful result resets the count;
+- at the threshold it folds ONE integration-step directive into the runner's
+  user message; a model that reads the directive answers, a model that ignores
+  it gets its next tool batch DENIED, and a second ignored batch ends the run
+  with ``stop_reason="integration_step"``;
+- the directive never quotes tool output, and
+  ``useless_streak_threshold=None`` disables the enforcement entirely.
 """
 
 from __future__ import annotations
@@ -34,11 +50,13 @@ if str(ROOT) not in sys.path:
 
 from core.agent_runtime.evidence_ledger import (
     _MAX_TRACKED_CALLS,
+    DEFAULT_USELESS_STREAK_THRESHOLD,
     REPEATED_CALL_STOP,
     REPEATED_CALL_WARNING,
     STALE_RESULT_STOP,
     STALE_RESULT_WARNING,
     EvidenceLedger,
+    UselessStreakTracker,
 )
 from core.agent_runtime.repeat_guard import RepeatCallTracker
 from core.agent_runtime.runner import AgentRunner, AgentRunSpec
@@ -135,6 +153,85 @@ def test_tracked_calls_stay_bounded_and_the_oldest_is_evicted() -> None:
     assert ledger.observe("probe", {"n": _MAX_TRACKED_CALLS}, "same") is not None
 
 
+def test_useless_streak_trips_once_at_five_distinct_errors() -> None:
+    """Distinct errors add nothing either — usefulness means evidence, not novelty."""
+    tracker = UselessStreakTracker()
+    hits = [
+        tracker.observe("bash", {"attempt": n}, f"Error: attempt {n} failed")
+        for n in range(6)
+    ]
+
+    assert hits[:4] == [None] * 4
+    assert hits[4] is not None and "Integration step" in hits[4]
+    # Fires exactly once per streak: past the threshold nothing re-fires it.
+    assert hits[5] is None
+    assert tracker.streak == 6
+
+
+def test_a_useful_result_resets_the_useless_streak() -> None:
+    tracker = UselessStreakTracker(3)
+    assert tracker.observe("bash", {}, "Error: boom 1") is None
+    assert tracker.observe("bash", {}, "Error: boom 2") is None
+    # Progress: genuinely new content resets the streak to zero.
+    assert tracker.observe("bash", {}, "real content here") is None
+    assert tracker.streak == 0
+    # The count starts over from scratch, so three more errors are needed.
+    assert tracker.observe("bash", {}, "Error: boom 3") is None
+    assert tracker.observe("bash", {}, "Error: boom 4") is None
+    assert tracker.observe("bash", {}, "Error: boom 5") is not None
+
+
+def test_repeats_count_per_tool_not_per_arguments() -> None:
+    """Different arguments, same content from one tool: exhausted anyway."""
+    tracker = UselessStreakTracker(3)
+    assert tracker.observe("grep", {"pattern": "a"}, "hit: 1 line") is None
+    assert tracker.observe("grep", {"pattern": "b"}, "hit: 1 line") is None
+    assert tracker.observe("grep", {"pattern": "c"}, "hit: 1 line") is None
+    assert tracker.observe("grep", {"pattern": "d"}, "hit: 1 line") is not None
+    # Another tool returning identical content is fresh evidence by itself.
+    fresh = UselessStreakTracker(3)
+    assert fresh.observe("grep", {"pattern": "a"}, "hit: 1 line") is None
+    assert fresh.observe("read_file", {"path": "x"}, "hit: 1 line") is None
+    assert fresh.streak == 0
+
+
+def test_empty_placeholder_and_blank_outputs_are_useless() -> None:
+    tracker = UselessStreakTracker(3)
+    assert tracker.observe("bash", {}, "(bash completed with no output)") is None
+    assert tracker.observe("bash", {}, "   ") is None
+    assert tracker.observe("bash", {}, "") is not None
+    assert tracker.streak == 3
+
+
+def test_the_integration_directive_never_quotes_tool_output() -> None:
+    tracker = UselessStreakTracker(2)
+    marker = "UNQUOTABLE-OUTPUT-MARKER"
+    assert tracker.observe("read_file", {"path": "x"}, marker) is None
+    assert tracker.observe("read_file", {"path": "x"}, marker) is None
+    directive = tracker.observe("read_file", {"path": "x"}, marker)
+
+    assert directive is not None
+    assert "Integration step" in directive
+    assert marker not in directive
+
+
+def test_structured_results_repeat_on_canonical_form() -> None:
+    """A dict result is a dynamic boundary; key order must not fake novelty."""
+    tracker = UselessStreakTracker(2)
+    first = {"goalId": "goal_1", "status": "in_progress"}
+    same_in_another_order = {"status": "in_progress", "goalId": "goal_1"}
+
+    assert tracker.observe("goal_probe", {}, first) is None
+    assert tracker.observe("goal_probe", {}, same_in_another_order) is None
+    assert tracker.observe("goal_probe", {}, first) is not None
+
+
+@pytest.mark.parametrize("threshold", [0, 1, -1, 2.5, True, "3"])
+def test_invalid_useless_streak_thresholds_fail_loud(threshold: Any) -> None:
+    with pytest.raises(ValueError, match="useless-streak threshold"):
+        UselessStreakTracker(threshold)  # type: ignore[arg-type]
+
+
 @tool_parameters(
     {
         "type": "object",
@@ -177,6 +274,37 @@ class _StructuredTool(Tool):
 
     async def execute(self, **kwargs: Any) -> Any:
         return {"goalId": "goal_1", "status": "in_progress"}
+
+
+@tool_parameters(
+    {
+        "type": "object",
+        "properties": {"attempt": {"type": "integer"}},
+        "required": ["attempt"],
+    }
+)
+class _FailTool(Tool):
+    """Always fails with a fresh error — useless results from the very first call.
+
+    Distinct from ``_NoisyTool``'s repeats: errors are useless by predicate, so
+    the streak starts growing on observation one instead of observation two,
+    which is what makes a five-result trip reachable in exactly five calls.
+    """
+
+    def __init__(self) -> None:
+        self.executions = 0
+
+    @property
+    def name(self) -> str:
+        return "fail_probe"
+
+    @property
+    def description(self) -> str:
+        return "Attempt something that always fails."
+
+    async def execute(self, **kwargs: Any) -> Any:
+        self.executions += 1
+        return f"Error: fail_probe failed on attempt {kwargs.get('attempt')}"
 
 
 class _AlternatingProvider:
@@ -286,10 +414,75 @@ class _StructuredProvider:
         )
 
 
+class _AnswerAfterDirectiveProvider:
+    """Keeps calling until the integration-step directive lands, then answers.
+
+    The compliant half of the paper's finding: a model that READS the
+    directive stops requesting tools; ``_StubbornProvider`` is the half that
+    does not.
+    """
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.saw_directive_at: int | None = None
+
+    def get_default_model(self) -> str:
+        return "fake-model"
+
+    async def chat_with_retry(self, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        messages = kwargs.get("messages") or []
+        if any(
+            m.get("role") == "user" and "Integration step" in str(m.get("content"))
+            for m in messages
+        ):
+            self.saw_directive_at = self.calls
+            return LLMResponse(
+                content="answered from existing evidence", finish_reason="stop"
+            )
+        return LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id=f"call-{self.calls}",
+                    name="fail_probe",
+                    arguments={"attempt": self.calls},
+                )
+            ],
+            finish_reason="tool_calls",
+        )
+
+
+class _StubbornFailProvider:
+    """Never reads the directive: one ``fail_probe`` call per sample, forever."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def get_default_model(self) -> str:
+        return "fake-model"
+
+    async def chat_with_retry(self, **kwargs: Any) -> LLMResponse:
+        self.calls += 1
+        return LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id=f"call-{self.calls}",
+                    name="fail_probe",
+                    arguments={"attempt": self.calls},
+                )
+            ],
+            finish_reason="tool_calls",
+        )
+
+
 def _spec(provider: Any, **overrides: Any) -> AgentRunSpec:
     registry = ToolRegistry()
     registry.register(_NoisyTool())
     registry.register(_StructuredTool())
+    for extra in overrides.pop("extra_tools", ()):
+        registry.register(extra)
     defaults: dict[str, Any] = {
         "initial_messages": [{"role": "user", "content": "find it"}],
         "tools": registry,
@@ -681,3 +874,100 @@ def test_a_budget_spent_before_the_run_gets_no_wrap_up() -> None:
     assert result.stop_reason == "token_budget"
     assert provider.calls == 0
     assert "budget (tokens or time)" in result.final_content
+
+
+def test_runner_folds_the_integration_directive_and_the_model_answers() -> None:
+    """Five useless results fold ONE directive; a model that reads it answers."""
+    provider = _AnswerAfterDirectiveProvider()
+    notes: list[tuple[str, str]] = []
+
+    def sink(content: str, source: str) -> None:
+        notes.append((source, content))
+
+    fail_tool = _FailTool()
+    result = asyncio.run(
+        AgentRunner(provider).run(
+            _spec(
+                provider,
+                extra_tools=[fail_tool],
+                repeat_call_thresholds=None,
+                evidence_ledger_threshold=None,
+                # Opt-in layer: the runner's default stop is no_progress.
+                useless_streak_threshold=DEFAULT_USELESS_STREAK_THRESHOLD,
+                context_note_sink=sink,
+            )
+        )
+    )
+
+    assert result.stop_reason == "completed"
+    assert result.final_content == "answered from existing evidence"
+    assert provider.saw_directive_at == 6
+    integration_notes = [n for n in notes if n[0] == "integration_step"]
+    assert len(integration_notes) == 1
+    assert "Integration step" in integration_notes[0][1]
+    # Advisory first: all five calls ran before the directive, nothing denied.
+    assert fail_tool.executions == 5
+    assert [m["role"] for m in result.messages].count("tool") == 5
+    assert not [e for e in result.tool_events if e.get("status") == "denied"]
+
+
+def test_runner_denies_tools_after_an_ignored_directive_and_stops() -> None:
+    """Ignore the directive once → next batch denied; twice → run ends."""
+    provider = _StubbornFailProvider()
+    fail_tool = _FailTool()
+    notes: list[str] = []
+
+    def sink(content: str, source: str) -> None:
+        notes.append(source)
+
+    result = asyncio.run(
+        AgentRunner(provider).run(
+            _spec(
+                provider,
+                extra_tools=[fail_tool],
+                repeat_call_thresholds=None,
+                evidence_ledger_threshold=None,
+                # Opt-in layer: the runner's default stop is no_progress.
+                useless_streak_threshold=DEFAULT_USELESS_STREAK_THRESHOLD,
+                context_note_sink=sink,
+            )
+        )
+    )
+
+    assert result.stop_reason == "integration_step"
+    # Five calls executed, then two batches refused without executing.
+    assert fail_tool.executions == 5
+    denied = [e for e in result.tool_events if e.get("status") == "denied"]
+    assert len(denied) == 2
+    assert all("integration step active" in e.get("detail", "") for e in denied)
+    assert [m["role"] for m in result.messages].count("tool") == 7
+    assert "harness integration step" in result.final_content
+    assert "5 consecutive" in result.final_content
+    assert "integration_step" in notes
+
+
+def test_runner_integration_enforcement_can_be_disabled() -> None:
+    """``useless_streak_threshold=None`` restores pure max-iterations behavior."""
+    provider = _StubbornFailProvider()
+    fail_tool = _FailTool()
+    result = asyncio.run(
+        AgentRunner(provider).run(
+            _spec(
+                provider,
+                extra_tools=[fail_tool],
+                repeat_call_thresholds=None,
+                evidence_ledger_threshold=None,
+                useless_streak_threshold=None,
+                max_iterations=6,
+            )
+        )
+    )
+
+    assert result.stop_reason == "max_iterations"
+    assert fail_tool.executions == 6
+    assert not [e for e in result.tool_events if e.get("status") == "denied"]
+    assert not [
+        m
+        for m in result.messages
+        if m.get("role") == "user" and "Integration step" in str(m.get("content"))
+    ]

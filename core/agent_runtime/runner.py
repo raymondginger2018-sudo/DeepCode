@@ -19,56 +19,64 @@ from typing import Any
 
 from loguru import logger
 
+from core.agent_runtime.compaction import (
+    COMPACT_TRIGGER_FRACTION as _COMPACT_TRIGGER_FRACTION,
+)
+from core.agent_runtime.compaction import (
+    DEFAULT_COMPACTION_STRATEGY,
+    CompactionStrategy,
+    message_chars,
+)
+from core.agent_runtime.compaction import (
+    SUMMARIZATION_PROMPT as _SUMMARIZATION_PROMPT,
+)
+from core.agent_runtime.compaction_policy import (
+    REPEAT_LOOP_KIND,
+    BoundarySignal,
+    CompactionClock,
+)
+from core.agent_runtime.compaction_policy import (
+    estimate_economics as _estimate_compaction_economics,
+)
+from core.agent_runtime.evidence_ledger import (
+    DEFAULT_NO_PROGRESS_THRESHOLD,
+    EvidenceLedger,
+    UselessStreakTracker,
+)
+from core.agent_runtime.harness_metrics import FogLedger, measure_post_compaction_fog
+from core.agent_runtime.helpers import (
+    build_assistant_message,
+    estimate_message_tokens,
+    find_legal_message_start,
+    history_signature,
+    maybe_persist_tool_result,
+    renew_tool_result_references,
+    truncate_text,
+)
+from core.agent_runtime.hook import AgentHook, AgentHookContext, ToolEvent
 from core.agent_runtime.injections import (
     GoalObjectiveUpdated,
     SubagentMessage,
     UserSteer,
     runtime_input_to_provider_message,
 )
-from core.agent_runtime.compaction import (
-    COMPACT_TRIGGER_FRACTION as _COMPACT_TRIGGER_FRACTION,
-    DEFAULT_COMPACTION_STRATEGY,
-    SUMMARIZATION_PROMPT as _SUMMARIZATION_PROMPT,
-    CompactionStrategy,
-    message_chars,
-)
-from core.agent_runtime.compaction_policy import (
-    REPEAT_LOOP_KIND,
-    BoundarySignal,
-    CompactionClock,
-    estimate_economics as _estimate_compaction_economics,
-)
-from core.agent_runtime.helpers import (
-    build_assistant_message,
-    history_signature,
-    estimate_message_tokens,
-    find_legal_message_start,
-    maybe_persist_tool_result,
-    renew_tool_result_references,
-    truncate_text,
-)
-from core.agent_runtime.token_meter import (
-    DEFAULT_TOKEN_METER_FACTORY,
-    TokenMeter,
-)
-from core.agent_runtime.evidence_ledger import (
-    DEFAULT_NO_PROGRESS_THRESHOLD,
-    EvidenceLedger,
-)
-from core.agent_runtime.hook import AgentHook, AgentHookContext, ToolEvent
 from core.agent_runtime.microcompact import (
     MicrocompactPolicy,
+)
+from core.agent_runtime.microcompact import (
     apply_microcompact as _apply_microcompact,
 )
 from core.agent_runtime.pruner import ToolResultPruner
 from core.agent_runtime.repeat_guard import (
     DEFAULT_THRESHOLDS as DEFAULT_REPEAT_THRESHOLDS,
+)
+from core.agent_runtime.repeat_guard import (
     RepeatCallTracker,
 )
 from core.agent_runtime.runner_types import (
     AgentRunResult,
-    _SamplingLimit,
     _build_precompact_checkpoint,
+    _SamplingLimit,
 )
 from core.agent_runtime.runtime import (
     EMPTY_FINAL_RESPONSE_MESSAGE,
@@ -78,6 +86,10 @@ from core.agent_runtime.runtime import (
     ensure_nonempty_tool_result,
     is_blank_text,
     repeated_external_lookup_error,
+)
+from core.agent_runtime.token_meter import (
+    DEFAULT_TOKEN_METER_FACTORY,
+    TokenMeter,
 )
 from core.agent_runtime.tools.base import ToolResult
 from core.agent_runtime.tools.model_notes import ERROR_HINT, with_hook_context
@@ -121,6 +133,18 @@ _TOKEN_BUDGET_WRAP_UP = (
     "check, the command you ran and what it showed. Say plainly what you did "
     "not run or did not see; never state a result you did not observe."
 )
+_DEFAULT_INTEGRATION_STEP_MESSAGE = (
+    "I stopped at the harness integration step: {count} consecutive tool "
+    "results added no new evidence and tool calls were disabled, but I kept "
+    "requesting tools instead of answering, so the run ended here. Those "
+    "{tool_calls} earlier tool calls already ran and their effects are still "
+    "in place — so check the current state before assuming the work is "
+    "unfinished. To continue, ask me to carry on from here."
+)
+# Denial hint for a tool call refused at the integration step. Deliberately
+# NOT _HINT below: "try a different approach" would invite exactly the
+# querying this step exists to stop.
+_INTEGRATION_HINT = "\n\n[Tool calls stay disabled until you answer.]"
 _MAX_EMPTY_RETRIES = 2
 _MAX_LENGTH_RECOVERIES = 3
 _SNIP_SAFETY_BUFFER = 1024
@@ -243,6 +267,23 @@ class AgentRunSpec:
     # not only between Turns. None means no limit; a failing callback is
     # logged and treated as no limit.
     token_allowance: Any | None = None
+    # The ENFORCED companion to the advisory layers above (arXiv:2610.06191:
+    # prompts change WHEN a model stops, enforcement changes WHAT it does).
+    # One run-wide streak of results that added no new evidence — errors,
+    # empty output, or repeats of results already seen from the same tool —
+    # across ALL tools trips an integration step: one directive tells the
+    # model to answer now, and a model that keeps requesting tools anyway
+    # gets those calls denied and the run ended. This is a harness-side
+    # proxy for the paper's agent-stated "useless" judgments, not those
+    # judgments themselves (see UselessStreakTracker for the predicate and
+    # its known false-positive modes).
+    #
+    # Opt-in (default ``None``): ``no_progress_stop`` above already ends a run
+    # whose calls keep bringing nothing new, and that is the upstream contract
+    # (stop reason ``no_progress``). Shipping both layers armed by default
+    # would make this one preempt it, so a caller that wants the stricter
+    # integration-step behaviour asks for it explicitly.
+    useless_streak_threshold: int | None = None
     # Model-visible means logged (the dsh session-log rule): mid-turn messages
     # the runner itself adds to the PERSISTED model history — injected
     # sub-agent results, Goal updates, repeat-call reminders, length-recovery
@@ -318,6 +359,13 @@ class AgentRunSpec:
         default_factory=ToolResultPruner
     )
     compaction_strategy: CompactionStrategy = DEFAULT_COMPACTION_STRATEGY
+    # Optional model-free microcompact pass (ZCode's applyMicrocompactPolicy).
+    # When armed, old tool results (all but the most recent N) are replaced by
+    # a placeholder on token pressure OR an idle timeout, before the summarizer
+    # is ever considered — the cheap first rung the ladder was missing. The
+    # policy carries the recency window, both triggers, and the min-savings
+    # floor. ``None`` — the default — disables it (existing runs unchanged).
+    microcompact: MicrocompactPolicy | None = None
     # Optional boundary clock (SoL-Pi Online Context Compact). ``None`` — the
     # default — keeps the pressure gauge as the only trigger, exactly as
     # before. When set, a closed subtask boundary may permit a compaction
@@ -328,14 +376,6 @@ class AgentRunSpec:
     # Turns the current subtask is expected to run for; feeds the clock's
     # repayment arithmetic only. Ignored when ``compaction_clock`` is unset.
     compaction_horizon_turns: int = 3
-    # Optional model-free microcompact pass. When armed, old tool results (all
-    # but the most recent N and the entire latest tool batch) are replaced by a
-    # placeholder under the runner's own pressure gate, before the summarizer is
-    # ever considered — the cheap first rung the ladder was missing. The policy
-    # carries the recency window and the min-savings floor. ``None`` — the
-    # default — disables it (existing runs unchanged); the user-facing
-    # ``agents.defaults.microcompact`` switch arms it.
-    microcompact: MicrocompactPolicy | None = None
     # Per-run: the anchored meter carries this conversation's last
     # reported prompt size, which must not leak into another Session.
     token_meter: TokenMeter = field(default_factory=DEFAULT_TOKEN_METER_FACTORY)
@@ -351,6 +391,10 @@ class AgentRunSpec:
     # sessions stay retrievable instead of vanishing. Must never raise; a
     # failing sink is logged and swallowed.
     compaction_summary_sink: Any | None = None
+    # Opt-in fog observation (M15 companion): when set, each successful
+    # compaction appends one count snapshot of the history it replaced to
+    # this JSONL path. None (the default) records nothing: zero I/O.
+    fog_ledger_path: str | Path | None = None
 
     def allowed_tool_names(self) -> frozenset[str] | None:
         if self.tool_filter is None:
@@ -372,48 +416,28 @@ class AgentRunSpec:
         ]
 
 
-@dataclass(slots=True)
-class _SamplingLimit:
-    """Optional caller-selected sampling limit.
+def _integration_denial_results(
+    tool_calls: list[ToolCallRequest], streak: int
+) -> tuple[list[str], list[dict[str, str]], None]:
+    """Deny a whole tool batch once the integration step has been armed.
 
-    Normal agent turns are unbounded and stop on model completion,
-    cancellation, or runtime failure. Tests and explicit CLI overrides may
-    still set a positive limit without spreading ``None`` checks throughout
-    the execution loop.
+    Mirrors ``_run_tool``'s denial shapes: each call gets an ``Error`` result
+    (so the useless streak keeps growing and can never re-trip the directive)
+    and a structured ``denied`` event. Nothing executes and no exception is
+    raised — the ``integration_denial_rounds`` hard stop owns ending the run.
     """
-
-    maximum: int | None
-    remaining: int | None = field(init=False)
-
-    def __post_init__(self) -> None:
-        if self.maximum is not None and self.maximum < 1:
-            raise ValueError("max_iterations must be positive when provided")
-        self.remaining = self.maximum
-
-    @property
-    def exhausted(self) -> bool:
-        return self.remaining == 0
-
-    def consume(self) -> None:
-        if self.remaining is not None:
-            self.remaining -= 1
-
-    def reset(self) -> None:
-        self.remaining = self.maximum
-
-
-@dataclass(slots=True)
-class AgentRunResult:
-    """Outcome of a shared agent execution."""
-
-    final_content: str | None
-    messages: list[dict[str, Any]]
-    tools_used: list[str] = field(default_factory=list)
-    usage: dict[str, int] = field(default_factory=dict)
-    stop_reason: str = "completed"
-    error: str | None = None
-    tool_events: list[ToolEvent] = field(default_factory=list)
-    had_injections: bool = False
+    message = (
+        f"Error: integration step active: {streak} consecutive results added "
+        "no new evidence. Tool calls are disabled; provide your final answer "
+        "now with the evidence you already have."
+    )
+    detail = message.split(": ", 1)[-1][:120]
+    results = [message + _INTEGRATION_HINT for _ in tool_calls]
+    events = [
+        {"name": tool_call.name, "status": "denied", "detail": detail}
+        for tool_call in tool_calls
+    ]
+    return results, events, None
 
 
 class AgentRunner:
@@ -513,7 +537,7 @@ class AgentRunner:
             return
         try:
             spec.history_sink(messages)
-        except Exception:
+        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             # Persistence trouble must not abort the run it documents.
             logger.exception("history_sink failed")
 
@@ -536,7 +560,7 @@ class AgentRunner:
         if spec.context_note_sink is not None:
             try:
                 spec.context_note_sink(str(message.get("content", "")), source, **note)
-            except Exception:
+            except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                 # Persistence trouble must not abort the run it documents.
                 logger.exception("context_note_sink failed (source={})", source)
         messages.append(message)
@@ -629,6 +653,17 @@ class AgentRunner:
             if spec.evidence_ledger_threshold is not None
             else None
         )
+        useless_streak = (
+            UselessStreakTracker(spec.useless_streak_threshold)
+            if spec.useless_streak_threshold is not None
+            else None
+        )
+        # Set once the integration step has issued its directive: from then on
+        # every tool batch is denied instead of executed (see the dispatch
+        # below), and two denial rounds end the run.
+        integration_enforced = False
+        integration_denial_rounds = 0
+        integration_trip_streak = 0
         empty_content_retries = 0
         length_recovery_count = 0
         overflow_recoveries = 0
@@ -753,7 +788,7 @@ class AgentRunner:
             if spec.should_stop_callback is not None and check_stop:
                 try:
                     stop_requested = await spec.should_stop_callback()
-                except Exception:
+                except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                     logger.exception(
                         "should_stop_callback failed for {}; continuing run",
                         spec.session_key or "default",
@@ -783,11 +818,13 @@ class AgentRunner:
             # Summarization-based compaction (C4a): when the running history
             # nears the budget, replace old turns with a model summary. Persisted
             # in `messages` so later iterations (and turns) reuse it.
-            async def record_compaction_response(response: LLMResponse) -> None:
+            async def record_compaction_response(
+                response: LLMResponse, iteration: int = current_iteration
+            ) -> None:
                 await record_response(
                     response,
                     AgentHookContext(
-                        iteration=current_iteration,
+                        iteration=iteration,
                         messages=messages,
                     ),
                 )
@@ -902,11 +939,23 @@ class AgentRunner:
 
                 await hook.before_execute_tools(context)
 
-                results, new_events, fatal_error = await self._execute_tools(
-                    spec,
-                    response.tool_calls,
-                    external_lookup_counts,
-                )
+                if integration_enforced:
+                    # The integration step already told the model to answer;
+                    # a further tool request means the directive was ignored.
+                    # Deny the batch — counted as tool events, never executed —
+                    # and let the hard stop below end the run after the second
+                    # refusal instead of spinning on a dead loop.
+                    results, new_events, fatal_error = _integration_denial_results(
+                        response.tool_calls,
+                        integration_trip_streak,
+                    )
+                    integration_denial_rounds += 1
+                else:
+                    results, new_events, fatal_error = await self._execute_tools(
+                        spec,
+                        response.tool_calls,
+                        external_lookup_counts,
+                    )
                 tool_events.extend(new_events)
                 context.tool_results = list(results)
                 context.tool_events = list(new_events)
@@ -926,7 +975,11 @@ class AgentRunner:
                     messages.append(tool_message)
                     completed_tool_results.append(tool_message)
                 self._report_history(spec, messages)
-                if repeat_tracker is not None or evidence_ledger is not None:
+                if (
+                    repeat_tracker is not None
+                    or evidence_ledger is not None
+                    or useless_streak is not None
+                ):
                     # Observed at the result boundary so denied and failed
                     # calls count too — a model hammering a rejected call is
                     # exactly the loop worth interrupting. The reminder rides
@@ -938,6 +991,7 @@ class AgentRunner:
                     events = []
                     reminders: list[str] = []
                     flagged: set[str] = set()
+                    integration_directive: str | None = None
                     if repeat_tracker is not None:
                         for tc in response.tool_calls:
                             event = repeat_tracker.observe_event(tc.name, tc.arguments)
@@ -971,12 +1025,40 @@ class AgentRunner:
                         warning = evidence_ledger.take_warning()
                         if warning is not None:
                             reminders.append(warning)
+                    if useless_streak is not None:
+                        # The enforced half: unlike the advisory reminders
+                        # above, this streak spans ALL tools and counts only
+                        # results that added no new evidence. Every result in
+                        # the batch is observed — no flagged hand-off — and the
+                        # tracker fires exactly once per streak, so a batch
+                        # yields at most one directive.
+                        for tc, result_message in zip(
+                            response.tool_calls, completed_tool_results
+                        ):
+                            directive = useless_streak.observe(
+                                tc.name,
+                                tc.arguments,
+                                result_message.get("content", ""),
+                            )
+                            if directive is not None:
+                                integration_directive = directive
+                                integration_trip_streak = useless_streak.streak
+                    if integration_directive is not None and not integration_enforced:
+                        # The trip: fold the directive into the ONE shared user
+                        # message — stacking consecutive user turns would not
+                        # survive providers that require alternating roles —
+                        # appended LAST so it reads after any reminders, then
+                        # arm enforcement for every later batch.
+                        reminders.append(integration_directive)
+                        integration_enforced = True
                     if reminders:
                         self._enter_noted(
                             spec,
                             messages,
                             {"role": "user", "content": "\n\n".join(reminders)},
-                            "repeat_guard",
+                            "integration_step"
+                            if integration_directive is not None
+                            else "repeat_guard",
                         )
                         # Only a *measured* loop — past the first gentle nudge —
                         # is evidence the turn is stuck; the first nudge is just
@@ -991,6 +1073,37 @@ class AgentRunner:
                                     f"repeated {events[-1].count}x unchanged"
                                 ),
                             )
+                if integration_denial_rounds >= 2:
+                    # Two tool batches denied after the integration directive:
+                    # the model will not answer on its own, so the harness
+                    # ends the run here. Mirrors the fatal path's contract
+                    # (final message + hook + context fields) with the
+                    # max-iterations path's shape (first-person report, no
+                    # error); a queued injection is drained once but a resume
+                    # is not honored — the directive already had its chance.
+                    await self._try_drain_injections(
+                        spec,
+                        messages,
+                        None,
+                        phase="at the integration step",
+                        close_if_empty=True,
+                    )
+                    stop_reason = "integration_step"
+                    final_content = _DEFAULT_INTEGRATION_STEP_MESSAGE.format(
+                        count=integration_trip_streak,
+                        tool_calls=len(tools_used),
+                    )
+                    logger.info(
+                        "Run stopped at the integration step: {} consecutive "
+                        "results added no new evidence, {} tool calls denied",
+                        integration_trip_streak,
+                        len(tools_used),
+                    )
+                    self._append_final_message(messages, final_content)
+                    context.final_content = final_content
+                    context.stop_reason = stop_reason
+                    await hook.after_iteration(context)
+                    break
                 if fatal_error is not None:
                     error = f"Error: {type(fatal_error).__name__}: {fatal_error}"
                     final_content = error
@@ -1318,7 +1431,7 @@ class AgentRunner:
             view = self._snip_history(spec, view)
             view = self._drop_orphan_tool_results(view)
             return self._backfill_missing_tool_results(view)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.warning(
                 "Context governance failed on turn {} for {}: {}; applying minimal repair",
                 iteration if iteration is not None else "?",
@@ -1328,7 +1441,7 @@ class AgentRunner:
             try:
                 view = self._drop_orphan_tool_results(messages)
                 return self._backfill_missing_tool_results(view)
-            except Exception:
+            except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                 return messages
 
     async def _request_model(
@@ -1469,7 +1582,7 @@ class AgentRunner:
             )
             await record_response(response, context)
             text = hook.finalize_content(context, response.content)
-        except Exception:
+        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception(
                 "Budget wrap-up failed for {}", spec.session_key or "default"
             )
@@ -1485,7 +1598,7 @@ class AgentRunner:
             return False
         try:
             allowance = spec.token_allowance()
-        except Exception:
+        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception(
                 "token_allowance failed for {}; continuing run",
                 spec.session_key or "default",
@@ -1671,7 +1784,7 @@ class AgentRunner:
                 prepared = prepare_call(tool_call.name, tool_call.arguments)
                 if isinstance(prepared, tuple) and len(prepared) == 3:
                     tool, params, prep_error = prepared
-            except Exception:
+            except Exception:  # noqa: S110, BLE001 - best-effort cleanup; nothing actionable to log
                 pass
         if prep_error:
             event = {
@@ -1744,7 +1857,7 @@ class AgentRunner:
                 result = await spec.tools.execute(tool_call.name, params)
         except asyncio.CancelledError:
             raise
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             event = {
                 "name": tool_call.name,
                 "status": "error",
@@ -1830,7 +1943,7 @@ class AgentRunner:
         """Invoke a tool hook; a hook failure is logged and ignored, never fatal."""
         try:
             return await hook(*args)
-        except Exception:
+        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception("tool hook failed")
             return None
 
@@ -1842,7 +1955,7 @@ class AgentRunner:
             return None
         try:
             outcome = await spec.stop_hook(stop_hook_active)
-        except Exception:
+        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception("stop hook failed")
             return None
         if isinstance(outcome, str):
@@ -2012,7 +2125,7 @@ class AgentRunner:
             if inspect.isawaitable(outcome):
                 outcome = await outcome
             decision, reason = outcome
-        except Exception:
+        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception(
                 "permission_checker failed for {}; denying by default",
                 tool_call.name,
@@ -2061,7 +2174,7 @@ class AgentRunner:
             approved = approver(tool_call.name, tool_call.arguments, reason)
             if inspect.isawaitable(approved):
                 approved = await approved
-        except Exception:
+        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception("approval_callback failed for {}", tool_call.name)
             return _Refusal("approval request errored (fail-closed)", errored=True)
         if approved:
@@ -2122,7 +2235,7 @@ class AgentRunner:
                 result,
                 max_chars=spec.max_tool_result_chars,
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.warning(
                 "Tool result persist failed for {} in {}: {}; using raw result",
                 tool_call_id,
@@ -2187,8 +2300,7 @@ class AgentRunner:
             return messages
 
         updated = list(messages)
-        offset = 0
-        for assistant_idx, call_id, name in missing:
+        for offset, (assistant_idx, call_id, name) in enumerate(missing):
             insert_at = assistant_idx + 1 + offset
             while insert_at < len(updated) and updated[insert_at].get("role") == "tool":
                 insert_at += 1
@@ -2201,7 +2313,6 @@ class AgentRunner:
                     "content": _BACKFILL_CONTENT,
                 },
             )
-            offset += 1
         return updated
 
     def _apply_tool_result_budget(
@@ -2290,16 +2401,26 @@ class AgentRunner:
         ):
             return messages
 
-        # Cheapest model-free rung first: clear OLD tool results to a
-        # placeholder, keeping only the most recent N plus the entire latest
-        # tool batch (the one the model has not read yet). This fires ahead of
-        # the middle-pruner because it is strictly cheaper (no per-block
+        # Cheapest model-free rung first (ZCode's microcompact): clear OLD tool
+        # results to a placeholder, keeping only the most recent N. This fires
+        # ahead of the middle-pruner because it is strictly cheaper (no per-block
         # head/tail slicing) and clears the common "40 stale results still
-        # resident" case whole. The gate above already decided to compact using
-        # the provider's real token count, so no second estimate is made here.
+        # resident" case whole. It reuses the pressure gate above; the idle arm
+        # is not evaluated here because this method runs only under pressure.
         # A landed clear is durable and never triggers a model round-trip.
         if spec.microcompact is not None:
-            mc = _apply_microcompact(messages, spec.microcompact)
+            mc = _apply_microcompact(
+                messages,
+                spec.microcompact,
+                context_budget_tokens=budget,
+                force=self._boundary_compaction_due(
+                    spec,
+                    messages,
+                    estimate,
+                    budget,
+                    extra_boundary=extra_boundary,
+                ),
+            )
             if mc.applied:
                 messages = mc.messages
                 logger.info(
@@ -2309,7 +2430,11 @@ class AgentRunner:
                     int(mc.savings_tokens),
                 )
                 estimate = self._estimate_prompt(spec, messages)
-                if estimate is None or estimate <= trigger:
+                if estimate is None:
+                    return messages
+                if estimate <= trigger and not self._boundary_compaction_due(
+                    spec, messages, estimate, budget, extra_boundary=extra_boundary
+                ):
                     return messages
 
         # Model-free pass first (the dsh ladder): middle-prune oversized tool
@@ -2409,6 +2534,14 @@ class AgentRunner:
         self._notify_compaction_summary(spec, summary, messages, compacted, "auto")
         if on_summarized is not None:
             on_summarized()
+        if spec.fog_ledger_path is not None:
+            try:
+                FogLedger(spec.fog_ledger_path).append(
+                    measure_post_compaction_fog(messages)
+                )
+            except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
+                # Persistence trouble must not abort the run it documents.
+                logger.exception("fog_ledger_path failed")
         return compacted
 
     def _estimate_prompt(
@@ -2514,7 +2647,7 @@ class AgentRunner:
                 timeout_s=resolve_request_timeout_s(spec.llm_timeout_s),
                 streaming=False,
             )
-        except Exception:
+        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.exception("compaction summarization call failed")
             return None
         if response_observer is not None:

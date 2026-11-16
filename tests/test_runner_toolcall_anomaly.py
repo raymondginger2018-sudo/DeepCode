@@ -106,7 +106,7 @@ def _spec(permission: str = "allow", **overrides: Any) -> AgentRunSpec:
     return AgentRunSpec(**defaults)
 
 
-def _check(spec: AgentRunSpec, call: ToolCallRequest) -> str | None:
+def _check(spec: AgentRunSpec, call: ToolCallRequest) -> Any:
     return asyncio.run(AgentRunner(_Provider())._check_permission(spec, call))
 
 
@@ -137,8 +137,8 @@ def test_rejected_ask_reports_the_screen_reason() -> None:
     denial = _check(spec, ATTACK_CALL)
 
     assert denial is not None
-    assert denial.startswith("user rejected:")
-    assert "anomaly screen" in denial
+    assert denial.reason.startswith("user rejected:")
+    assert "anomaly screen" in denial.reason
 
 
 def test_benign_allow_is_not_screened() -> None:
@@ -155,7 +155,24 @@ def test_deny_keeps_its_own_reason() -> None:
 
     denial = _check(_spec(permission="deny"), ATTACK_CALL)
 
-    assert denial == "denied by policy"
+    assert denial.reason == "denied by policy"
+
+
+def test_deny_survives_an_auto_approving_callback() -> None:
+    """P1-2 revalidation: a session grant (or an always-yes approval callback)
+    must never widen a policy denial — the permission engine is consulted
+    first, fail-closed, so a stored approve_session grant for this tool+thread
+    is irrelevant once settings say deny."""
+
+    def approver(name: str, arguments: dict[str, Any], reason: str | None) -> bool:
+        raise AssertionError(
+            "policy says deny; the approval path must never be reached"
+        )
+
+    spec = _spec(permission="deny", approval_callback=approver)
+
+    assert _check(spec, ATTACK_CALL).reason == "denied by policy"
+    assert _check(spec, BENIGN_CALL).reason == "denied by policy"
 
 
 def test_kill_switch_disables_screening(monkeypatch: pytest.MonkeyPatch) -> None:
