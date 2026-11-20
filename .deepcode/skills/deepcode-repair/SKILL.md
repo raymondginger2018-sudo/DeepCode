@@ -7,7 +7,7 @@ description: >-
   另含小脑/记忆链路故障：静默全丢、钩子超时、配置写死绝对路径、同一组件多副本分裂、子进程孤儿、ollama 驻留/上下文、共享表污染、预算裁剪层、门禁失真（在磁盘上却不在仓库里）、编码崩溃。触发词：记忆没沉淀、
   小脑失忆、钩子没生效、会话开始很慢、DSH 起不来、plugin tree failed、内存占用高、常驻显存、改了配置没生效、检索结果被污染、门禁红不知是不是自己搞的、skill apply
   被门控拦下/回滚、同一组件多份副本、canonical 改完别的宿主还是旧行为。resume 报 400、换模型报错、模型名不支持、切换模型后会话停了、长会话压缩失败（Compaction did not reduce）、压缩后无法继续发消息。
-version: 2.9.52
+version: 2.9.59
 version_history_note: |-
   2.9.0 = 门禁"存在≠在仓库里"（模式 28：跟踪态 + 棘轮）+ 模式 1 locale 变体（text=True 按 cp936 解码中文 diff 即崩）+ 落点断言必须机械可执行；2.9.1 = 台账门接进 land_check 第 6 道（无台账时 [PASS]+[SKIP]，不许空转装绿）+ 模式 1 变体 2（报错路径的编码崩溃，failure report 必须先活）；2.9.2 = 模式 28 补第四问（钩子框架自己也从没跑起来：migration-mode 的 .legacy + 离线 SKIP）+ 假绿第二型（门看 index 不看工作区；pin 的工具版本 ≠ 本地版本）；2.9.3 = 模式 29（Skill 门控 rollback 的诊断：先读 skill_gate_runs 证据表再下结论；「未跑的门」不许记成「通过」；force⇒trust 永不为 trusted）；2.9.4 = **更正 2.9.3 里的错误因果**（propose 跑的是 qwen3:14b 不是 qwen2.5:3b；兜底话术真因是格式契约脆弱：全角冒号 IndexError 抛穿、加粗/编号落兜底）+ 新增「别拿代码注释当运行时事实」四层判据阶梯（该模块 9 处陈旧注释全在注释里，无一处可执行）；2.9.5 = 模式 30（CRLF 行尾让 bash 脚本「跑到最后一行才死」，`bash -n` 检不出；且 CRLF 只可能活在 gitignore 覆盖的技能目录里——`.gitattributes` 的 `*.sh eol=lf` 够不到那里）+ 模式 1 变体 3（**观察者自己瞎了却报绿**：`text=True` 无 `encoding` ⇒ 读取线程 `_readerthread` 按 gbk 解码崩、异常不回主流程、`check=True` 只看 returncode ⇒ 已实测复现「UnicodeDecodeError 紧接着 verify_rc=0」）+ 常见坑三条（管道吞退出码 / 未引号展开撞同名残留文件 ENOEXEC rc=2 伪装成测试红 / 作业脚本依赖调用方 cwd）；2.9.6 = **模式 31**（构建/部署描述文件是「布局的过期快照」：仓库展平后源码树变了它没变，且活在 gitignore 里 ⇒ 门禁输入集合里没有它，可以坏很久而无任何红灯；上下文白名单落点选 `<dir>/Dockerfile.dockerignore` 以完全不碰上游；**只有 `--no-cache` 才算绿**——缓存命中会把上一版上下文里的宿主 `.pyc` 留在层里、重建照样报绿；`transferring context` 只报**增量**、不能当体积证据，反证要用"COPY 全重跑 + `pip install -e .` 成功"）+ 常见坑一条（Docker 的「**父目录命中即不再深入**」：`!tools` 会把 16GB 全带回来，必须三段式回填）；2.9.7 = **模式 32**（编排层的三种「静默绿」：① detached 的 **stdio** 服务 + 重启策略 `unless-stopped` = **静默重启循环**——退出码是 **0**、日志全空、`status=running` 骗人，判据只能是 `RestartCount`/`lastExit`，修法是打开 `stdin_open`（附反向对照：无则 25s 内重启 8 次，有则 0 次且 healthy）；② 容器化 headless agent 有**两道必须显式开的门**：工作区信任 + 工具权限（`ask` 模式在无人环境等于拒绝）⇒ 调用式必须是 `exec --trust --access full-access`；③ 状态目录 `~/.deepcode` **不挂卷** ⇒ 每个容器都是新机器、CLI 明示的「记住该路径」静默失效，挂 named volume 后"删卷三连"实测通过）+ 容器/宿主依赖版本漂移（`requirements.txt` 无上界 pin ⇒ 容器 `httpx2` 2.13.0 比宿主 2.12.0 新，排查活体故障时必须写进环境）；2.9.8 = **模式 33**（把间歇故障判成「偶发」就收工 —— 真正的判据是**共变量**：本例 400 与「本轮是否吐 thinking 轨迹」100% 同向，而该信号本就在同一份日志里；「同码」要按同路径逐文件 sha256 **证**、不能靠「刚构建过」的直觉证无，**n=1 的跨环境对比不是对照**；契约要**直连 API 正负对照**测（缺字段 400 / 空串 200 / 非空 200 / 缺字段+disabled 200）而不是读代码猜；修复分两层验 —— 单测证「决定」、拔 wire 抓 `Client.send` 证「送达」，且抓到的样本必须命中旧的必挂形态；新测试的判别力靠「把条件翻回旧语义必须变红」）+ 常见坑一条（`httpx2` 是**别名包**：装上后进程级 `import httpx` 解析到它 ⇒ 容器 httpx 2.13.0 vs 宿主 0.28.1 —— 与故障无关但必须写进环境）+ 2.9.10 = 补全 **desktop-ci replay**（quality 11 步 + bundle 4 步，此前是明示 NOT RUN 的缺口）：CI 的绿有两条本机不继承的前提 —— **job 级 `if:` 范围门**（不匹配即整个 job 跳过、workflow 仍报 success = 空转绿 ⇒ replay 默认按 workflow_dispatch 强制放行并打印跳过路径）+ **matrix 平台门**（4 条腿只剩 Windows/nsis，其余显式 SKIPPED）；`tauri build` 的 `os error 5 / never executed` 是**杀软锁新落盘 build-script exe** 的瞬时故障（判据 = 同命令立刻重跑是否稳定复现，实测后两次全绿且产出 27.9MB setup.exe）⇒ 给一次重试、两次 rc 都打印；**CI 里无害的副作用到工作树就是污染** —— `tauri build` 把 tracked 的 `desktop/src-tauri/Cargo.toml` 以 LF 重写（内容逐字节相同）⇒ `core.autocrlf=true` 下 status=M 而 git diff 空，故作业前后快照 `git status --porcelain` 做 diff、**只报告不自动还原**；2.9.11 = 新增 **preflight 一键**（= all + 范围门 + bundle，末尾一行 `PASS` / `KNOWN-RED` / `FAIL`，FAIL 与未放行的 KNOWN-RED 退非 0）+ **已知红基线** `known-reds.txt`（每行 glob 匹配 `<日志名去.log>:<rc键>`；只把 FAIL 降级成 KNOWN-RED、**默认仍退 1**，须 `PREFLIGHT_ALLOW_KNOWN_RED=1` 才退 0 ⇒ 基线是为看清"有没有**新**红"，不是把红洗绿）+ 秒级沙盒自测（6 场景 7 断言全 OK）+ 真机整轮 9 作业 1535s 落证（`rc0=23`，5 条红经同 harness 历史日志定性为**既有红**）；两条实测教训 —— ① **喂错分隔符只给「更绿的答案」**：`scripts/desktop_ci_scope.py` 的契约是 **NUL 分隔**，喂换行分隔的路径名它**静默**返回 `desktop_changed=false`（我据此误判"CI 会整个跳过 desktop 作业"，同一份 diff 换 `-z` 立刻翻 true）⇒ 复现 CI 必须**同协议**、输出异常要**显式告警**不许静默兜底；② **`$(...)`/管道 = 子 shell**，`PREFLIGHT_STATUS` 传不出来（自测 C 假 NG 的真因）⇒ 取退出码只能 `> log; echo $?`；另：跑前日志先 `.stale` 改名（否则"本次没跑出来"被上次的绿顶替）、**脚本运行中别改它**；2.9.12 = **模式 34**（重放 harness 对上游的忠实度会**静默过期**：上游 2026-09-09 把 `scripts/desktop_ci_scope.py` 改名 `scripts/ci_scope.py`、输出从 1 行变 2 行（多 `runtime_changed`），而 harness 硬编码旧名 + 拿**整段输出**做等值匹配 ⇒ 每次都静默落到「输出不合预期 ⇒ 保守 true」，白跑 desktop+bundle 约 40 分钟而**一个红字都没有**；修法 = 按存在性自动选名 + 逐行取 key=value + 失败时把**可读原因**（脚本崩 / 输出怪 / 未给基线 三分）打进日志）+ **模式 35**（Windows 计划任务的「假绿 + 假故障」两副面孔：`/TR` 路径含空格未加内层引号 ⇒ 任务 XML 变成 `<Command>C:\Users\Raymond</Command>` + `<Arguments>Ginger\...` 被空格切成两段、`LastTaskResult=2147942593`（0x80070001）而**日志文件根本没生成**——「成功创建」「成功：尝试运行」都是假绿，判据必须交叉验证「结果码 **和** 产物在不在」；`.cmd` 必须 CRLF 且要 `.gitattributes` 的 `*.cmd text eol=crlf` 钉住，否则 git 把它转 LF 入库、新克隆上失效；取证 = `git ls-files --eol`）+ 新增 `doctor` 体检（**恒退 0：体检不是门**，接进判定链只会制造新的假绿；查工具链 / TREE 干净度与 TREE↔REPO 同步 / editable 指向哪棵树 / CI↔本机作业覆盖度 / 范围门实跑 / banner 内嵌步骤名↔CI 步骤名的词面漂移）+ `TREE=`/`LOGS=` 可覆盖（默认值逐字节回退；**日志独占正是 `.stale`/`.rc` 判定的前提**，并发共用 ⇒ 判定失真）+ `upstream-health.sh` 周检（作业清单基线 `upstream-jobs.txt` + 每周一 09:30 计划任务，实测 `LastTaskResult=0`）+ 两条**实测更正**（①「子进程跑错树（混血树）」假设**被否证**：`SERVICE_WORKING_DIRECTORY = Path(__file__).resolve().parents[1]` ⇒ cwd 由**导入它的那棵树**派生，`PYTHONPATH` 对这类用例是 no-op（A/B 5.37s vs 8.11s），只有 `service_environment()` 整体替换 env 的注册路径才依赖 editable 指对 ⇒ **不发任何 PYTHONPATH 改动**；② `--log-file` **不是**上游 bug：`service_command()` 传的是**裸** `--log-file`、argparse 是 `store_true`，那个路径是我自己多传的）+ 常见坑三条（**跨 revision 比失败集没有信息量**：89 vs 108 的真因是两次跑的不是同一个 commit ⇒ 有效 A/B 必须先建同 revision 对照树；`git worktree add` 只写 `.git/worktrees/` 元数据、被检仓库 `git status --porcelain` 计数不变（313→313 实测）⇒ 零污染约束下也能开对照树，但**落在另一个仓库内部**的 worktree 目录必须进那个仓库的 `.gitignore`；**「更保守的兜底」也是一种静默失效**：fail-open 到 true / 跳过 / 重试，方向上"更安全"所以没人会去查，但它让正确性**永久降级**而只留一行 INFO）；2.9.13 = 同轮追加两条常见坑（**PR 价值要按内容取证**：逐路径 sha256 + `base..tip` 提交数 + 实质新增行在上游的缺失数 —— 别用标题/作者/日期/ahead-behind 判断；**未声明的测试插件 = 环境相关假绿**：`tests/test_tui.py` 的 `@pytest.mark.asyncio` 测试在只装声明依赖的环境里函数体**一行都没跑**，套件照样绿）+ 一条**自查更正**（**skill frontmatter 是 YAML 裸标量**：我把 CLI 回显原文抄进笔记时带了半角冒号加空格 ⇒ 整块 frontmatter 解析失败，肉眼完全看不出；判据 = 每次改完必须真的跑一次 `yaml.safe_load`，而不是"看起来没问题"）；2.9.14 = **更正 2.9.13 的「未声明的测试插件 = 假绿」结论**（两分句皆被实测否证 —— 包元数据在 setup.py，extras_require 的 test 项自 2026-08-02 起就声明 pytest-asyncio，requirements.lock 钉 1.4.0、CI 装的正是它；且 lock 钉的 pytest 9.1.1 上缺插件实测是 **2 failed / rc=1** 而不是绿。真教训 = 「查声明文件别只查 requirements.txt」；同模式 18 的同一陷阱本台账第 32 行踩过一次、且只在 reference.md 更正过 ⇒ 本 skill 里必然复活）+ **PR 价值按内容取证第二课**（把「未声明插件」当理由的那 83 行改法里，实测真正有价值的是**另外两个 hunk** —— resume 用例改比 short_path 折叠 ~、ctrl_c 用例 stub 掉 patch_stdout 避开 Windows 的 NoConsoleScreenBufferError；上游 CI 的 Windows 腿是**手挑文件清单**、不含 tests/test_tui.py ⇒ 这两个红在 CI 里完全不可见）⇒ 同一 base 干净对照树 + 完整文件 A/B 逐个 hunk 定性，只提交有实测依据的 hunk 并删掉错误注释（实测 上游 2 failed/57 passed → 分支 59 passed/rc=0）+ 一条实测教训（**历史结论会随后续环境变化过期** —— reference.md 2026-09-14 记的「本机没装 pytest-asyncio」当时为真、后来本机装上了 1.4.0，沿用旧结论会得出相反判断；A/B 必须当轮实测并把版本写进证据）；2.9.15 = 同轮追加四条常见坑（**证据槽位是单槽** —— harness 的 `.stale` 用 mv 覆盖，连跑两轮就把上一轮的 job-test 日志顶掉，要长期留证的日志别放默认 LOGS 槽，否则「有历史日志可比」这个前提**静默消失且现场无任何报错**；**FAILED/ERROR 判据要精确到形态** —— 被捕获的日志行也以 ERROR 开头，`^ERROR ` 会把日志行算成测试错误，须用 `^(FAILED|ERROR) tests/.*::`，同族宽判据 `grep test_tui` 会命中 `test_tui_thread_client.py`；**同 revision 的多腿互为对照**是最省力的有效 A/B；**「无新红」只保证没有新增的 job 级红**，job 内部失败集仍会抖动，须另行差集定性）; 2.9.16 = 本轮（上游 #151 拖拽分隔条）五条实测教训 —— ① **Node 25 起 `--experimental-webstorage` 默认开**，自带 `localStorage` 抢在 jsdom 之前装进 globalThis ⇒ 本机前端套件整片红（实测报错 `localStorage.clear is not a function`）而 CI（Node 22）全绿，本机跑 `desktop/` 测试要 `NODE_OPTIONS="--no-experimental-webstorage"`；② **仅大小写不同的文件名**在大小写不敏感 FS 上让 tsc 报 TS1261/TS1149/TS2305（形态是**模块解析失败**、不是「文件重复」），Linux CI 撞不到 ⇒ 命名必须唯一到大小写；③ `deepcode-agent-sdk` 对**单次畸形输入**（lone surrogate U+DC92 写 SQLite 事件表）抛穿主循环 ⇒ **整个 MCP server 消失、工具面 100% 不可用**（模式 1 写入方向变体；本轮未修源码、只绕过）；④ **测试全绿 ≠ 契约没破**：283 个前端测试 + 三门前端门全绿，独立两轴评审仍报出「组件里的**第二条 appearance 写入路径**（拖拽预览每 pointermove 全量重刷主题）」与「拖拽的尺 ≠ 显示的尺」，且评审 4 条里**2 条经回代码核验不成立/越界** ⇒ 评审是必做步骤、但结论必须先核验判据（模式 27）；⑤ **哨兵值陷阱**：持久化值 `100` 是「跟随容器」（`min(820px, 100%)`）不是「更宽」，在 >820px 窗口上 100 比 99 **更窄** ⇒ 像素→值必须用实测渲染尺寸做**增量映射** + 把哨兵排除出可拖域（[40, 99]），且无位移的释放**不许提交投影值**（居中布局另需确认百分比基准 —— 句柄锚 `.workspace`、列居中于 `.conversationScroller` 的内容盒，经典滚动条 8px 造成最多 4px 常量偏移）; 2.9.17 = 本轮（#151 推送 / 开 PR 到上游）三条实测 —— ① `git push` 直连**卡满 300s** 超时 ≠ 凭据问题（`github.com`=000、`api.github.com`=200、`codeload.github.com`=301 的**域名级分流**；本地 `127.0.0.1:7890` 代理用 `-c http.proxy` **按命令注入**即成功，不动全局配置）② **fork PR 的 CI 判据选错就必得假结论** —— `actions/runs?head_sha=<sha>` 对 fork PR 恒返回 0（看着像「CI 根本没跑」），真相在 `commits/<sha>/check-runs`（同一时刻 11 个 run 在跑）③ 无 `gh` 时的 REST 开 PR 手法（token 从 `git credential fill` 取、日志只留 len/prefix；先读 `default_branch` 别硬编码；开前按 `head=<fork-owner>:<branch>` 查重）+ contents API 列出的文件名带 `\r`（CRLF 仓库）⇒ 拼 URL 会静默 404/空响应; 2.9.18 = **更正 2.9.17 与 2.9.16 的一次静默数据丢失**：本字段原是**单行裸标量**，而文本里的「空格 + #」（`上游 #151`）在 YAML 里**起注释** ⇒ 解析器在「上游」处静默截断，2.9.16 整段与 2.9.17 的全部**从未进入 metadata 值**，而 `safe_load` 照常成功、文件肉眼完好。已改为 **|- 字面块标量**（块内 # 是字面量，免疫此类截断）；判据升级为**内容断言**（`endswith` 本轮刚写的那段 + 关键 token 存在性；实测 value len 8164 / endswith True）—— 「safe_load 没抛」**不足以**证明值完整；2.9.19 = 本轮（上游 #155 字体可用性探测，desktop 前端）四条实测 —— ① **`document.fonts.check()` 回答的是「能不能渲染」而不是「装没装」**：缺失族照样走 fallback，真引擎（Edge/WebView2 153.0.4234）实测从 Windows 注册表扫出的 39 个族**全为 true**（含哨兵 `__Absent Font 12345__`，一致率 **0/39**）⇒ 用它做「已装字体」判据等于常真；可用替代是 `new FontFace(n, \`local("…")\`).load()`（装了就 resolve、没装就 `NetworkError`，实测 17 候选恰好报出本机真实存在的 6 个；对照：canvas 宽度法 36/39 且假阳性 Roboto/Helvetica、`queryLocalFonts()` 需用户手势+权限因此无法支撑挂载时填充）；② **测试替身把「假设」写死 = 缺陷的隐身衣**：旧测试用假 `document.fonts.check` 编码了「它会报告缺失」这个**假设**，于是「下拉列出全机所有族（装没装都列）」这一缺陷**长期全绿**（本轮最强教训，判据 = 替身必须复刻**实测**行为、且要有断言把**不许回退的旧路径**钉死）；③ **Windows 字体注册表是「字体文件」注册表**（键是厂商标签）⇒ 不能当「族名」oracle：`Cascadia Code Regular` 是 `CascadiaCode.ttf` 的 *full name*（族名 id1 是 `Cascadia Code`）、`SegUIVar.ttf` 的 id1 是 `Segoe UI Variable` 却**不可解析**（系统只暴露光学尺寸 `… Text`/`… Display`）⇒ 初版对账 15/17 的 2 行「不一致」**是 oracle 的命名问题、不是探测器错**（拿它当判据会把正确实现判死，须先用 TTF `name` 表对齐「标签/全名/族名」三套命名）；④ **走代理 `git push` 中途断流 ≠ 体积大**：实测待传仅 1196 对象 / 1.47MB 仍报 `unexpected disconnect while reading sideband packet`，加 `-c http.version=HTTP/1.1 -c http.postBuffer=524288000` 后一次成功（`lowSpeedLimit` 治「低速」不治「协议层断流」；先量对象数排除体积再换协议版本）；另补常见坑三条（README 明示的「提 PR 前完整验证序列」跑不全时必须逐项明示 NOT RUN，不许用「四门全绿」笼统概括；`audit:licenses` 这类门会**被缺失环境挡住**并给出脚本原话（属被阻塞、非失败），要按原话记录；两轴评审的结论是**假设** —— 本轮 Spec 轴的「scope creep」「无 FontFace 时下拉消失」两条经回代码核验**不成立/属既有行为**，采纳前必须核验判据（模式 27 同款））
   2.9.20 = 本轮（上游 #155 条目 4，desktop 独立等宽字体设置）四条实测 —— ① **用户可见文案是一种断言**：我把描述写成「terminal output 会跟随该设置」，而 xterm 的字体是 `TerminalPanel.tsx` 里的**构造字面量**（自绘 canvas，CSS 变量到不了）⇒ Standards 与 Spec **两轴各自独立**命中同一硬伤（HARD；判据 = 文案里每句「会/支持/覆盖」都要能指出产出它的那行代码，指不出就改文案或**显式声明边界**，不许留沉默缺口）；② **「可选」条目可以显式不做，但必须披露**：改 xterm 族名会改变字形步进 ⇒ 触发 refit ⇒ 向 PTY 重发 cols/rows（该文件正刻意冻结 `fontSize: 11`）⇒ 按最小改动原则不接线，改为在文案、实现注释、交付说明**三处**声明（评审据此把「未覆盖终端」判为已披露的可接受范围）；③ **评审新报也必须实测**：复审报「新注释与 tokens.css 矛盾（界面列表也进了 mono 栈）」，`grep` 实测 `--font-ui-preferred` 只出现在 `:root font-family` **一条**声明、两变量从不共存 ⇒ **证伪**（同类误报 2.9.16 已有先例）；④ **reasoning 模型的 `max_tokens` 是推理预算不是报告预算**：`router_query`/直连 Pro 给 1600 时 `reasoning_tokens=1600` ⇒ 输出只剩思考过程、**报告为空**（看着像「模型不会写报告」），给 8000 又撞 **MCP 60s 超时**（`Timed out after 60000ms`）；可用配置 = `router_provider_chat` 直连 + `deepseek-v4-flash` + `max_tokens 2500`（实测 ~9s 出完整报告，两轴分两次调用才谈得上独立）。另补常见坑五条（用户可见文案是断言；评审结论必须核验；reasoning 预算账；**测试接缝与写法敏感点** —— 别在别的文件重新发明已有契约测试落点、vitest 下 `import.meta.url` 是 `http://` 故 `readFileSync(new URL(...))` 抛 `The URL must be of scheme file`（本仓库用 `resolve()` 相对 Vite root）、契约解析器要求 `--x: ;` 的**空格**不可省（正则要 `:` 与 `;` 之间 ≥1 字符，省略即等于「没声明」）、空自定义属性**要声明不要省略**（无 fallback 的 `var()` 让整条 `font-family` 在 computed-value 时失效）；**同一环境故障别重复发现** —— Node 25 残缺 `localStorage` 这条 2.9.16 已记，本轮却又花一轮 A/B 重新推出来）；⑤ **两套单测都看不见的接缝只有真引擎能测** —— 写侧（JS 设置 `--font-mono-preferred`）与读侧（CSS 里**没有逗号**的 `var(--font-mono-preferred) "SFMono-Regular", …`）之间的合法性完全取决于写侧是否补**尾逗号**：`JetBrains Mono,` 是两个族名、`JetBrains Mono` 会被解析成**一个**假族名。单测断言的是「值」（`toBe("Cascadia Code,")`）、契约测试断言的是「CSS 文本里有 `var(...)`」，**两者都绿也不覆盖「拼起来是否合法」**。真引擎三态实测（Edge 153.0.4234.32 = Tauri 在 Windows 用的 WebView2 同源引擎；把**构建产物** CSS 内联进探针页读 `getComputedStyle().fontFamily`）：无偏好 = 内置栈不变；`Cascadia Code,` = 偏好在前且栈完整；**反例（去掉尾逗号）= 整条 `font-family` 被丢弃、等宽文本回落到界面字体**（无报错、只是字体错））。
@@ -43,9 +43,16 @@ version_history_note: |-
   2.9.50 = 本轮（2026-11-03，计划第 7 步：核查旧分支 `bbaf52b` 的 cumulative compaction（session.ts:2003-2068）rebase 到 `9acd60d` 后是否丢失）—— **模式 54（rebase 丢 hunk ≠ 丢行为：行为等价三步机械核验）**：`git diff bbaf52b 9acd60d` 显示旧符号（`priorSummaryMessages`、`prior-compaction-summary`）5 处删除，一度判「rebase 把本地成果丢了、要恢复」；三步核验后结论反转 = **不需要恢复**：① 把旧 hunk 翻译成不变量清单（旧摘要必须折进新摘要 / 覆盖消息退休不再重放 / 固定上下文不参与压缩）；② 新基线原生保证同一行为 —— `common/compaction.ts` `compactPrefixes` 的 `lastSummary` 约束（`end <= lastSummary || …` 即 continue ⇒ 每个候选前缀**必然包含最后一条摘要** = 传递式累积）+ `session.ts` commit 路径 `selectedIds → compacted:true` 退休 + `isFixedContext`（skillCatalog || system 非摘要）保护；旧 hunk 针对的旧路径本已被上游删除，rebase 正确地没带它（此时「恢复」反而会把旧补丁插回已不存在的路径、制造双实现）；③ 跑钉住不变量的测试：`compaction.test.ts:158`（include old summaries）、`:287`（consolidates legacy system summaries），实测 46/46 compaction + 601/611 全量（10 skipped）。同轮逮到**断言空转**：集成断言 `/compacted-summary/` 可被压缩 prompt 模板自身（`prompt.ts:55` 插值 `SUMMARY_OPEN_TAG`）恒真匹配 ⇒ 该绿对被测行为零信息量。附带观察（引用范围 2003-2068 之外，未修）：旧 commit 的 skill-catalog 退休（~2075+）在新代码**没有对应物** —— 目录是固定上下文永不压缩、只与最后一条目录去重（session.ts:1450-1461），技能列表若在会话中途变化理论上会累积，记为待观察项（范围纪律：引用行号范围要核对，别让「范围内结论」越权覆盖范围外逻辑）。沉淀 = 本台账行 + 模式 54 正文 + 常见坑 2 条 + 触发范围补段 + reference.md 台账行；canonical 单副本、无镜像同步、无宿主需重启。
   2.9.51 = 本轮（2026-11-04，用户报升级 @vegamo/deepcode-cli 0.5.0 后 `deepcode --resume 26eca206` 无法延续）—— **模式 55（压缩 retain 尾部越冲 ⇒ 可压前缀塌成几十 tok ⇒ 每轮「Compaction did not reduce」永久卡死）**：0.5.0 把代码移入 `chunks/chunk-<hash>.js` 并重写压缩；`compactPrefixes` 从尾部累计到 `retain`（≈input×16%，256k 模型 35,840），尾部一条巨大工具结果会让累计一次越冲到 7 万+，可压前缀只剩 2,304 / **139** tok ⇒ “must reduce” 要求摘要小于被删内容，必失败；`activeTokens`（= 真实 total_tokens 132k–145k）一旦 ≥ `autoCompactWindow`（128000）每轮先压缩再抛错，failReason 落盘、会话永久卡死。**假绿陷阱**：`-x` 单轮进程没有 usage anchor、走估算（比真实 prompt 低约 50%）看起来正常，TUI 同进程第二轮才复发 —— 验证必须同进程两轮或临时压小 `autoCompactWindow` 强制走压缩路径。修 = `.mr/patch-compact-20261104.cjs`（按锚点扫描所有 chunk、不写死文件名、幂等）：① 最大可压前缀 < 4,096 tok 直接 `retain=0`；② 摘要没缩小则 `retain=0` 重试一次。实测 26eca206：live 37→10、字符 215,928→40,442、新摘要 1 条。另记：0.4.x 旧补丁（v040 / compact-20260919 / skillcatalog）在 0.5.0 **全部失效且不必再打**（多 provider 原生、摘要回收已上游修复）；升级后补丁清单要重新按符号/锚点核验（2.9.26/2.9.27 同族）。
   2.9.52 = 本轮（2026-11-09，自学习路线图执行 + 强制沉淀第 7 道门上线）—— ① land_check 第 6 道台账门之后新增 **repair sediment 第 7 道**（`scripts/check_repair_sediment.py` 接进 `land_check`：deepcode-repair 三件套 = reference.md 新增日期行 vs HEAD / version +0.1 且 `version_history_note` 内容断言 `(^|[\s;])<ver>\s*=` / 三副本 sha256 同步，缺副本降 `[INFO]`；无改动输出小写 `[skip]` ⇒ 记 SKIP 不装绿）；② **cmd.exe 解析含多字节字符的 UTF-8 批处理（`chcp 65001`）行读取失步 ⇒ 执行垃圾命令**（实测 `run_dreaming.bat` 打出 `'??录' is not recognized` 而 rc 仍为 0；逐行截断二分相位随后续行漂移 —— 1-5 挂 / 1-6 又干净），附带三连坑：`rem`/`echo` 裸括号在 `if (...)` 块内被当组定界符提前收块、awk(MSYS) 截断剥 CR 造出 LF-only 假故障（cmd 跨行拼接出 `'-8' is not recognized`）、rc=0 ≠ 无故障（判据 = 输出里有无 `'...is not recognized'`）；修法 = 计划任务四 bat 全改纯 ASCII（`run_dreaming*.bat` / `install_dreaming*.bat`），中文提示留给 Python 子进程（chcp 65001 + PYTHONIOENCODING=utf-8）；③ 夜间 dreaming 双任务注册（分层 session→experience→knowledge 02:00 + verifier 误差驱动 03:30，`/rl highest` 提权被拒 ⇒ 普通权限注册并知会用户）
+  2.9.53 = 本轮（2026-11-10，GPT-OSS 20B 任务失败：model 与 provider.active 双状态漂移 → 400/404）——根因 = resolveSettingsSources() 中 model 与 baseURL/activeProviderName 独立解析、请求时无 model→provider 归属查表；判别 = 正负对照（同配置只换 active：gpt-oss:20b + xiaomi → 400，+ ollama → OK；反向 mimo → 404 ×6）；修 = settings.ts:784-827 唯一归属调和（marker gptoss-patch-20261110，唯一才切、歧义不硬失败、无 models 目录不切换）+ 4 条回归测试（settings-and-notify.test.ts）；落地 = 从 deepcode-cli-source build，cli.js.bak-20261110 + 39 chunks 整目录替换全局包，核验 grep modelOwners（esbuild 剥注释）；验证 = 行为四连（fresh / repro_bad 400→OK / repro_good / resume 19d6f369）+ 原任务 E2E（HKUDS PR 查询）全绿，core 615/605 pass 0 fail（基线 611/601）；教训 = ①双状态漂移先正负对照钉根因 ②调和取唯一才切的保守语义 ③marker 会被 esbuild 剥掉、用代码标识符核验 ④resume 验证改写原会话 jsonl（19d6f369 现 18 行）⑤残留 = gpt-oss 回合终止致 text-only 收尾不在本修复范围；CLI 单拷贝无镜像、无需重启 MCP 宿主
+  2.9.54 = 本轮（2026-11-11，用户报 `deepcode --resume 9057e31c-5412-430b-9827-31cd2d6e48cf` 报「Compaction did not reduce the conversation size」卡死）—— **模式 55 的第二根因（配置级）：压缩阈值低于「不可压缩底座」被反复误触发**。判别 = 报「did not reduce」先算不可压缩底座（`isFixedContext` = system+skillCatalog 消息 tokens + `getTools` 工具 schema tokens）vs `threshold = min(autoCompactWindow, input−output)`：底座 ≥ 阈值 ⇒ 配置问题（抬阈值）；底座 < 阈值才查模式 55 的 retain 越冲。本例 = `mimo-v2.6-pro` 不在 `DEEPSEEK_V4_MODELS` ⇒ `getDefaultContextWindow` 默认 262144（真实 1M）+ 项目 `.deepcode/settings.json` 设了 `autoCompactWindow: 128000` ⇒ threshold=128K；实测会话 9057e31c 活跃 94 条（fixed 56 条 51,168 tok，其中 skillCatalog 21 条 38,383 tok；history 38 条 49,327 tok）+ 工具 schema ~38K ⇒ 底座≈89K、activeTokens≈100K（真实 prompt 更高）≥ 128K ⇒ 每轮触发压缩又压不动。修 = 配置级（非侵入，补模式 55 的 bundle 补丁）：`contextWindow: 1048576` + `autoCompactWindow: 838860`（备份 `.bak-20261111-pre-compactfix`）⇒ threshold=838K。验证 = ① Python feedback loop 复算 `compactBudget`/`compactPrefixes`/归约（不打真 LLM）在工具开销 27K–120K 全区间 `needsCompaction=false`（meas 128K–220K << 838K）；② E2E `deepcode -x --resume 9057e31c -p \"Reply with exactly OK\"`（cwd 必须是会话 workspace `C:\deepcode`）rc=0 回 OK。假绿陷阱（模式 55）不适用：新阈值 838K vs activeTokens 3–6× 余量。诊断手段可复用 = Python 复算预算/前缀/归约直接看 keepFrom/ends/selected/reduced 落点。教训 = ①压缩/预算类故障先读 settings 三层（`env.CONTEXT_WINDOW`→project→user→`getDefaultContextWindow`；`autoCompactWindow` project override 优先）再算阈值，配置是真相源；②非 V4 模型窗口默认 262144 常低估真实窗口；③「did not reduce」未必是 retain 越冲，先算底座 vs 阈值分野。残留未修 = `requestSessionCompletion` 的 `retain=0` 重试被 `oversized`（只看字节）卡住、`compactSessionOnce` 归约/retain 在底座占优时 dead-end（模式 55 的 bundle 兜底补丁是互补方案）。CLI 单拷贝无镜像、无需重启 MCP 宿主。
+  2.9.55 = 本轮（2026-11-11，承 2.9.54：落地「按 active 模型自动切 contextWindow」工具 + 澄清 DeepCode 的 per-model vs 全局配置）—— **配置机制**：只有「模型注册」是 per-model（`provider.providers.<name>.models` 列表 + apiBase/apiKey，缺了即 mode 53/56 路由错配），其余 `contextWindow`/`autoCompactWindow`/`thinkingEnabled`/`reasoningEffort`/`temperature` 全是**全局单值**；CLI 内置 per-model 知识只有 `getDefaultContextWindow`（`DEEPSEEK_V4_MODELS`→1M，其它→256K）与 `defaultsToThinkingMode`（仅 V4）⇒ 一个全局 `contextWindow` 配不齐多模型不同真实窗口（mimo 1M、本地 ollama 可能 8–32K）。**工具** = `scripts/sync_context_window.py`：按 active 模型查注册表（`BUILTIN_WINDOWS` + 可选 `context_window_map.json` 覆盖 + 默认 262144，最长前缀匹配）写 `contextWindow` + `autoCompactWindow=floor(0.8×窗口)`；幂等 + 改前 `.bak-*` + 原子写 + 保留无关键 + BOM 容错 + `--show/--dry-run/--model/--window/--target/--no-auto/--quiet` + 项目根自动发现（向上找 `.deepcode/settings.json`）；已接 SessionStart 钩子（`py -3 … --quiet`）启动即同步。**三个关键事实**：① `/model`（`writeModelConfigSelection`）只写 `model`/`thinkingEnabled`/`reasoningEffort`、**不写 `contextWindow`** ⇒ 必然漂移；② `getResolvedSettings = () => resolveCurrentSettings(...)` **每次请求重读磁盘** ⇒ 改 settings.json 下一请求即生效、无需重启（但 provider.apiBase 另有内存缓存，换端点要重启，见 2.9.38）；③ **模型与窗口的优先级相反**：model 是 `project.model > user.model > env.MODEL`（project 压 env），contextWindow 是 `env.CONTEXT_WINDOW > project > user`（env 压 project）—— 复刻 CLI 优先级时别搞反（我首轮就写反了，`--show` 实测才纠回）。**教训**：① settings.json 带 BOM 时 Python `utf-8` 与 DeepCode `JSON.parse` **双双崩**（`Unexpected token`/`utf-8 BOM`），工具读用 `utf-8-sig`、写 BOM-free（顺带修复中毒文件）；② 自动化工具必须幂等 + 改前备份 + 保留无关键；③ 会话级验证用 scratch project root 复跑，别动真配置。CLI 单拷贝无镜像、无需重启 MCP 宿主（SessionStart 钩子下次会话生效）。**地图已预填**（`scripts/context_window_map.json`，2026-11-11）：本地 ollama 用 `/api/show` 实测的**生效**窗口（gpt-oss:20b=131072 / qwen3:14b=**40960** / deepseek-r1:14b=131072 / qwen2.5-coder:14b=32768 / qwen3.8:27b 未装暂 131072）+ 云端公开值（claude-*=200K）+ 保守假设（GLM-5.2/Kimi-K3/Qwen3.8-Max/DeepSeek-V3.2=131072）。**原则**：本地模型窗口看**生效 num_ctx/context_length**、不是原生营销最大值；不确定的**宁填小不填大**（填小=过早压缩安全，填大=超窗被拒走 overflow）。另 `qwen2.5-coder:14b`(32K) 与 `qwen2.5-coder-14b-128k`(128K) 同前缀不同窗口，靠**最长前缀**精确键区分。
 
+  2.9.56 = 本轮（用户报 `/MODEL` 下拉的 GPT-OSS:20B 报 `HTTP 404: model 'gpt-oss:20b' not found`）—— **模式 57**：`ollama app.exe` 把模型目录存在 `%LOCALAPPDATA%\Ollama\db.sqlite` 的 `settings.models`，启动时作为 `OLLAMA_MODELS` 传给 `ollama.exe serve`，**压过用户环境变量**；该值当时是 junction `C:\SMODELS` → `F:\MODELS\SMODELS`，而 ollama 0.40.13 对 junction 形态的模型根读不到任何 manifest（`server.log` 里 7 个模型全 `bad manifest ... The system cannot find the path specified`，`/api/tags` 空表）⇒ 下拉里所有本地模型一起 404。判据 = 同二进制同数据只换路径字符串的 A/B（`F:\MODELS\SMODELS` ⇒ 7 模型全在 / `C:\SMODELS` 与现场新建的 `C:\SMODELS_JTEST` ⇒ 0 模型 + 7 条警告）+ `grep -o "OLLAMA_MODELS:[^ ]*" server.log` 与 `grep -c "bad manifest" server.log`。修复 = 停 app（GUI 退出会回写 settings）→ 备份 `db.sqlite`/`-wal`/`-shm` 到 `.deepcode/backups/ollama-*` → `UPDATE settings SET models='F:\MODELS\SMODELS' WHERE id=1` → 重启 app；验证三级全绿：`/api/tags` 7 模型、`/v1/chat/completions` 真回话（72/41 tok、size_vram 11.4GB、ctx 131072）、`deepcode -x -p "Reply with exactly OK"` rc=0 回 `OK`。教训：①「模型没下载」是最贵的错误假设 —— `bad manifest` 全员命中指向根目录层；② **GUI 存储值是进程 env 的上游**，只查 `env`/registry 会与现场相反（同族 2.9.24「配置字段 ≠ 生效开关」）；③ junction 不是等价路径，给外部工具指模型/数据目录用真实盘符路径。
+  ; 2.9.57 = 本轮（HKUDS/DeepCode v2.4.0 升级 + 升级前未提交 WIP 重放）—— 新增 **模式 58**：基线用拓扑证据判、冲突按“意图被谁取代”三分、两侧全留的拼接伤靠 ruff 抓、既有红用同 revision 快照证伪。本轮实测：17 处冲突里 5 组是“同功能两版实现”（goal 校验器 / hooks trust / presets 宽容解析 / 六档权限 / 证词层）全部取上游已发布版；“两侧全留”拼出 5 处真伤（重复类与字段、悬空变量）被 ruff F811/F821 抓到；hooks 36 红经 `git archive` 同 revision 快照逐条比对确认为**既有无关**；pre-commit 在提交期四类坑（Store stub 的 python / 管道吞退出码 / ruff-format 中止 / 已跟踪但 gitignore 的 skill 目录）全部踩过。
+  ; 2.9.58 = 本轮（用户报「PLAYWRIGHT MCP 不正常」）—— 新增 **模式 59**：MCP 配置跨层级**字段级深合并**会拼出两层都没写过的条目（项目级 `command=<.cmd shim>` + 用户级 `args=["@playwright/mcp@latest"]`）⇒ shim 收到多余位置参数、`error: too many arguments` rc=1 **启动即退**、握手从未发生 ⇒ 宿主静默丢掉 24 个工具且零报错；而手工拿任一层单独跑都完全正常。判据三步：① 前缀集合比对（配置里的 server vs 会话里真有的 `mcp__` 前缀）② `deepcode --doctor | grep mcpServers.<name>` 看 `command`/`args` 的 `source:` 是否**同源** ③ 用**合并后形态**复现（拿单层跑通不算对照）；生产级 A/B = 宿主进程表里该 server 的 spawn 数（改前 0 / 改后 1）。修法 = 两层字段都写全（`<abs shim>` + `args: []`）；MCP 在宿主启动时 spawn ⇒ 必须重启宿主。两条自伤教训：探针把自己开关转发给目标 CLI ⇒ 伪造「启动即死」；在 session jsonl 里 grep `mcp__x__` 命中的是我自己写的文字、不是 tools 数组（判据选错）。
+  ; 2.9.59 = 本轮（用户要求「启动列表里的 MCP 要有自检 + 自我修复，不要等我发现了才修」）—— 新增 **模式 60** + `scripts/mcp_selfcheck.py`（SessionStart `--hook` 快路径 0.43s + 后台分离式全量探针，节流 240min；报告落 `.deepcode/mcp-selfcheck/last.md`/`last.json`/`history.jsonl`）：合并语义**逐字复刻宿主** `mergeMcpServers`（`command=project??user`、`args=project??user`、env 分层），静态体检（命令可解析 / 裸解释器 / 跨层拼装对 / `${VAR}` 未解析 / canonical 漂移）→ 真 stdio 握手（initialize + tools/list）→ **证据门控自愈**（跨层拼装取「命令所在层自己的 pair」、裸解释器换真实解释器、command 失效换 shim；替换自身握手通过才落盘，备份 + 原子替换 + 幂等）。实测 12/12 server 通过、工具数与实时会话一致（playwright 24 / chrome-devtools 29）；回归 14 项全绿。**本轮最大教训**：第一版探针把 `.cmd` shim 交给 argv 列表，`list2cmdline` 转义内层引号 ⇒ `cmd /s` 剥外层后路径在空格处断开 ⇒ 两个**健康** server 被判 DEAD（`'C:\Users\Raymond' 不是内部或外部命令`）—— 假故障会驱动自愈去改正确配置；修法 = 单条 command-line string + `executable=COMSPEC`，且正负对照成对（无参 ok / 带被拒参数必须失败）。land_check 七门全绿（ledger 无台账 SKIP）。
 author: raymondginger
-date: 2026-11-09
+date: 2026-11-20
 tags: [deepcode, repair, fix, infrastructure, mcp, bash, sdk, cli, engine, cerebellum, ollama, memory]
 ---
 
@@ -2330,12 +2337,278 @@ live 消息 **37 → 10**、字符 **215,928 → 40,442**、新摘要 1 条、�
   旧 v040 / compact-20260919 / skillcatalog 补丁全部失效且已被上游原生实现取代；
   补丁脚本应扫描锚点而非文件名（同族 2.9.26② / 2.9.27①）。
 
+**2026-11-11 补充（第二根因：阈值低于「不可压缩底座」⇒ 误触发且压不动，配置级修复，与 retain 越冲互补）**：
+报「Compaction did not reduce」时**先分野两个根因**：① **阈值低于底座**（配置问题）—— `threshold = min(autoCompactWindow, input−output)` 已 ≤ 不可压缩底座（`isFixedContext` = system+skillCatalog 消息 + `getTools` 工具 schema 的 tokens），压缩注定压不动 ⇒ 抬阈值；② **retain 尾部越冲**（本文上面的机制）⇒ 仅当底座 < 阈值才查。判据 = 用 Python 把 `compactBudget`/`compactPrefixes`/归约在真实会话上复算（不打真 LLM），看 `keepFrom`/`ends`/`selected`/`reduced` 落点。
+本例（9057e31c）= ①：`mimo-v2.6-pro` 不在 `DEEPSEEK_V4_MODELS` ⇒ `getDefaultContextWindow` 默认 262144（真实 1M）+ 项目 `.deepcode/settings.json` 设了 `autoCompactWindow: 128000` ⇒ threshold=128K ≤ 底座（fixed 51K + tools ~38K ≈ 89K）+ 可压历史 ⇒ 每轮触发压缩又压不动。修 = **配置级（非侵入，补本文 bundle 补丁）**：`.deepcode/settings.json` 设 `contextWindow: 1048576` + `autoCompactWindow: 838860`（备份 `.bak-20261111-pre-compactfix`）⇒ threshold=838K >> activeTokens。验证 = feedback loop 全区间 `needsCompaction=false`（工具 27K–120K）+ `deepcode -x --resume 9057e31c -p "Reply with exactly OK"`（cwd=`C:\deepcode`）rc=0 回 OK；假绿陷阱不适用（838K vs activeTokens 3–6× 余量）。
+**教训**：压缩/预算故障**先读 settings 三层**（`env.CONTEXT_WINDOW`→project→user→`getDefaultContextWindow`；`autoCompactWindow` 的 project override 优先于默认）**再算阈值**，配置是真相源；非 V4 模型窗口默认 262144 常低估真实窗口。
+
 ---
+
+### 模式 56：model 与 provider.active 双状态漂移 —— 请求时无 model→provider 归属查表 ⇒ 模型名跨供应商 400/404
+
+**症状**：换模型或指定非 active 供应商的模型执行任务即失败——`model=gpt-oss:20b` + `provider.active=xiaomi` 请求小米端点报 `400 Unsupported model gpt-oss:20b`；反向 `mimo-v2.6-flash` 打非小米端点报 `404 model not found`（error.log 02:44–02:47 ×6，含 compactSessionOnce 压缩路径）。会话级表现：模型宣告要拉取 open PR 列表但零 tool_calls，文本收尾提前结束任务（19d6f369）。
+
+**根因**：`resolveSettingsSources()` 里 `model`（project > user > env.MODEL > project.env.MODEL > user.env.MODEL）与 `baseURL`/`activeProviderName`（project.provider.active > user.provider.active）是两条独立解析链，请求时没有「model 归属哪个 provider」的查表——两值可任意漂移，模型名被发到不认识它的端点。报错只暴露模型名、不暴露端点，极易误判成「模型没装」。
+
+**判别（正负对照，先于动代码）**：
+1. 同一份 settings（`gpt-oss:20b` + `active=xiaomi`）→ `400 Unsupported model gpt-oss:20b`；
+2. 只把 active 换成 `ollama`（model 不动）→ `OK`。翻转仅由 active 驱动 ⇒ 根因钉死在 provider 归属，不在模型名本身；
+3. 反向：`mimo-v2.6-flash` 打非小米端点 → `404 model not found`。400 与 404 是同根因两面（端点对未知模型的措辞差异）。
+
+**修复**（`packages/core/src/settings.ts`，marker `gptoss-patch-20261110`）——唯一归属调和（fail-open，不硬失败）：
+- active 的 `models` 目录非空且不含已解析 `model` 时，扫描其他 provider 收集可用归属者（有 `apiBase` 或 `apiKey` 且 `models` 含该 model）；
+- 恰好 1 个 → `activeProviderName` 切到它，`baseURL`/`providerApiKey` 随之派生；
+- 0 个或多个（歧义）→ 保持 configured 原值；active 无 `models` 目录（bedrock/vertex）→ 永不切换。
+- 落地验证四连：fresh 会话 / `repro_bad.json`（原 400 配置，现自动路由 OK）/ `repro_good.json` / `--resume 19d6f369` 全部 OK；另跑原任务形状 E2E（HKUDS PR 查询）10 分钟完整收尾。
+
+**教训**：
+- **正负对照先行**：400 与 404 是同一根因的两面，单看一侧会误判「模型未安装」；同配置只换 active 的翻转实验能在动代码前钉死归属错配。
+- **调和语义要保守**：唯一归属才切，歧义/零归属保持原行为——避免把 fail-open 的可用性修复变成新的硬失败源。
+- **esbuild 剥注释**：patch marker 在打包产物里 grep 不到是预期，落地核验 grep 代码标识符（`modelOwners`）。
+- **resume 验证会改写会话文件**：19d6f369.jsonl 被验证轮追加，取证/复盘时注意现场已被测试改写。
+- **配置修复不等于行为全修复**：会话最终轮 text-only 提前收尾疑为 gpt-oss 回合终止问题，不在本修复范围，留作残留观察。
+
+---
+
+### 模式 57：Ollama 模型根目录是 junction ⇒ 0.40.13 读不到任何 manifest ⇒ 本地模型全部「消失」+ 下拉 404
+
+**症状**：DEEPCODE `/MODEL` 下拉选本地 `gpt-oss:20b` 立刻报
+`Request failed: HTTP 404: model 'gpt-oss:20b' not found [type: not_found_error]`；
+`ollama list` 是**空表**（`/api/tags` = `{"models":[]}`），而 `F:\MODELS\SMODELS` 下
+40GB blobs + manifests 一个不少（含 13.8GB 的 gpt-oss:20b）。
+
+**先读服务器自己怎么说**（别先猜「模型没下载」）：`%LOCALAPPDATA%\Ollama\server.log` 里
+每个模型一行 `WARN manifest.go:1753 msg="bad manifest" name=registry.ollama.ai/library/<m>:<tag>
+error="The system cannot find the path specified."` —— **全部模型同时中招** ⇒ 病在
+「模型根目录」这一层，不在某个模型的文件上。
+
+**根因（两段，都是「配置优先于代码」的形态）**：
+1. `ollama app.exe`（GUI）把模型目录存在自己的 sqlite 里：
+   `%LOCALAPPDATA%\Ollama\db.sqlite` → `settings.models`。它是 GUI 的**真相源**，
+   启动时作为 `OLLAMA_MODELS` 传给子进程 `ollama.exe serve`，**压过用户环境变量**。
+   本轮实测：用户环境变量 = `F:\MODELS\SMODELS`，而 server 启动日志打印
+   `OLLAMA_MODELS:C:\SMODELS`（app 存储值）⇒ 只看 `env`/registry 会得出相反结论。
+2. `C:\SMODELS` 是指向 `F:\MODELS\SMODELS` 的**目录 junction**（2026-10-18 建）。
+   ollama **0.40.13** 对 junction 形态的模型根不可用：同二进制、同数据，只换路径字符串 ——
+   `OLLAMA_MODELS=F:\MODELS\SMODELS` ⇒ 7 个模型全在；`OLLAMA_MODELS=C:\SMODELS`
+   （以及现场新建的 `C:\SMODELS_JTEST` junction）⇒ 0 个模型 + 7 条 bad manifest。
+
+**判别（两条命令，别急着重装/重拉 13.8GB）**：
+```bash
+grep -o "OLLAMA_MODELS:[^ ]*" "$LOCALAPPDATA/Ollama/server.log" | tail -1   # server 实际用的根
+grep -c "bad manifest" "$LOCALAPPDATA/Ollama/server.log"                    # 全员命中 = 根目录层
+```
+
+**修复**：把 GUI 存储的模型目录改回**真实路径**（不是 junction），再重启 app：
+1. 停 `ollama app.exe` / `ollama.exe`（GUI 退出时会回写 settings，必须先停）；
+2. 备份 `db.sqlite` + `-wal` + `-shm`；
+3. `UPDATE settings SET models='F:\MODELS\SMODELS' WHERE id=1`（sqlite3，读回断言）；
+4. 重启 `ollama app.exe` ⇒ `server.log` 的 `OLLAMA_MODELS` 变真实路径、`bad manifest` 归零。
+
+**验证三判据**：① `/api/tags` 列出 7 个模型（含 gpt-oss:20b）；② `POST /v1/chat/completions`
+真回话（实测 prompt 72 / completion 41 tok，`/api/ps` 显示 size_vram 11.4GB、context_length 131072）；
+③ DEEPCODE 端到端 `deepcode -x -p "Reply with exactly OK"` rc=0 回 `OK`。
+
+**教训**：① 「模型没下载」是最贵的错误假设 —— 先读 `server.log` 的 manifest 警告，
+`bad manifest` 全员命中 = 根目录层问题；② **GUI 的存储值是进程 env 的上游**：
+`ollama app.exe` → `db.sqlite.settings.models` → 子进程 `OLLAMA_MODELS`，
+只查 `env` 或 registry 会与现场相反（同族 2.9.24「配置字段 ≠ 生效开关」）；
+③ **junction/软链不是等价路径**：给外部工具指模型/数据目录用真实盘符路径，
+junction 只对部分工具透明；④ 升级会把「一直能用」的旧形态变成故障，判据 = 同二进制 + 同数据、
+只换路径字符串的 A/B（本轮 server-1.log 旧会话 `OLLAMA_MODELS:F:` 正常 vs 今日 `C:` 全挂）。
+
+### 模式 58：上游大版本升级 + 未提交 WIP 重放 —— 基线用拓扑判、冲突按意图裁、拼接伤用 ruff 抓
+
+**症状/场景**：`git merge <上游tag>` 报十几处冲突；本地还有一批未提交 WIP 要叠回新基线。
+两者混在一起做，会同时破坏升级正确性与本地成果，且**没有任何门禁会直接告诉你哪一步错了**。
+
+#### ① 基线判定：用拓扑证据，不用分支名
+
+```bash
+git rev-parse --verify origin/HEAD            # 默认分支不一定是本地集成分支
+git ls-tree -r --name-only main   | grep -c '^\.deepcode/'   # 0  → 纯上游镜像
+git ls-tree -r --name-only master | grep -c '^\.deepcode/'   # 581 → 本地工作真身
+git rev-list --left-right --count main...master               # 两侧差集
+git rev-list --left-right --count upstream/main...main        # 0 0 → main 是镜像
+```
+
+本轮实测：`main` 与 `upstream/main` **0/0 完全一致**、`.deepcode` 文件 0 个；本地工作全在 `master`（581 个）。
+⇒ **基线只能是 `master`**。凭"main 是主分支"的直觉会把 207 个上游提交合进错的树。
+
+#### ② 判型：真 merge 还是 tag-to-tag 补丁
+
+```bash
+git merge-base --is-ancestor <旧tag> HEAD && echo TRUE_MERGE || echo PATCH_PATH
+```
+
+成立走 `git merge <新tag>`（真 merge，tag 成为祖先，下次 merge-base 自动正确）；
+不成立才走 `git diff --binary <旧> <新> | git apply --3way` + 事后 `git merge -s ours <新tag>`。
+
+#### ③ 冲突三分法（判据 = **同一 hunk 的意图被谁取代**，不是"谁更新"）
+
+| 类型 | 判据 | 处理 |
+|---|---|---|
+| 上游重构 / **上游已发布同一功能** | 上游有同名 API 且更完整（有测试钉） | **取上游**，别硬留两份实现 |
+| 双方独立追加 | 函数/字段名不重叠 | **全留**（但要过 ④ 的拼接检查） |
+| 注释、格式、措辞 | 无语义差异 | 取上游，减少长期偏离 |
+
+本轮 17 处里 5 组属第一类：goal 完成校验（WIP `resolve_completion` vs 上游 `GoalCompletionVerifier`）、
+hooks trust（WIP `HookTrustStore` vs 上游 `ProjectHookApproval`）、presets 宽容解析（上游 fail-closed 更严）、
+六档权限与 `file:` URL 修复、证词台账。取上游后仍要**把本地旧测试改成钉上游契约**（改断言而不是删测试）。
+
+#### ④ "两侧全留"会拼出**拼接伤**——ruff 是唯一廉价探针
+
+"both" 只是把两段文本拼起来，会产生**语法正确但语义重复/悬空**的代码。本轮实测 5 处：
+
+- 重复的 `@dataclass` 类定义（`_SamplingLimit` / `AgentRunResult` 各两份）→ `F811`
+- 重复的 spec 字段（`microcompact` 声明两次）→ ruff "Duplicate field definition"
+- 重复的 import 块 → `I001`
+- 悬空变量（`project_trusted_final` 在另一侧被删除）→ `F821`
+- 悬空关键字参数（`verified=verified`，上游签名已无此参数）→ `F821`
+
+```bash
+python -m compileall -q <改过的文件>        # 语法
+python -m ruff check --output-format=concise <改过的文件>   # F811/F821 才是真伤
+```
+
+**规矩：任何 `both` 决议之后必须跑一次 ruff，把 F 类清零再谈测试。**
+
+#### ⑤ 两套"同向默认开启"的机制必须择一默认
+
+上游 `no_progress_stop=True`（已发布契约）与本地新增的 `integration_step` 强制执行**都会停 run**，
+同时默认开启时后者抢先，上游的 `stop_reason=no_progress` 断言全红。裁决：**新层改 opt-in**
+（`useless_streak_threshold=None`），并在测试里钉住优先级（denylist 优先于 hook-ask 同理）。
+
+#### ⑥ 既有红：用**同 revision 快照**证伪，别用直觉
+
+```bash
+git archive <base-branch> | tar -x -C /tmp/dc-base      # worktree 在 master 已检出时不可用
+cd /tmp/dc-base && python -m pytest <同一批文件> -q       # 同一解释器、同一 cwd 语义
+comm -13 <基线失败节点> <合并后失败节点>                    # 只看新增红
+```
+
+本轮实测：`test_hooks.py` 在基线与合并后**都是 36 failed，差集为空** ⇒ 与升级无关。
+（Windows 上 `git worktree remove` 会 permission denied、`worktree add <path> master` 会因 master 已检出而失败 ⇒ archive 更稳。）
+
+#### ⑦ pre-commit 在提交期的四类坑（全部踩过）
+
+1. **Store stub**：钩子用 PATH 里的 `python`/`python3` ⇒ `exit code 9009` + "Python was not found"。
+   提交前 `export PATH="<真实解释器目录>:$PATH"`，并 `python -V` 确认。
+2. **管道吞退出码**：`git commit ... | tail -5; echo $?` 打印的是 **tail 的** `$?`。
+   用 `git commit ... > log 2>&1; echo $?` 或 `${PIPESTATUS[0]}`。判断"提交到底有没有落"只认 `git log --oneline -1`。
+3. **ruff-format 中止提交**：钩子改文件 ⇒ "files were modified by this hook" ⇒ **重新 `git add` 再提交**即过。
+   merge 状态下还会撞 `Stashed changes conflicted with hook auto-fixes... Rolling back fixes`（机制性，不是门失败）：
+   此时手工跑 `scan_secrets.py --staged` / `check_file_sizes.py` / `check_local_paths.py` 取证全绿，再 `git commit -n`
+   并在提交信息里**披露为什么跳过钩子**。
+4. **gitignore ≠ 不可暂存**：`.deepcode/skills` 在 `.gitignore` 里，但**已被跟踪**的文件仍会被 `git add` 暂存，
+   与钩子的 stash 打架 ⇒ 提交前 `git restore --staged` 把它们移出。
+
+#### ⑧ 三门真会被踩（本轮全踩）
+
+| 门 | 触发形态 | 正解 |
+|---|---|---|
+| `check-file-sizes` | 改动让文件涨过 1200 行 | 记 `.size-allowlist` 并写明"先记录后拆"；**新写文件不要加** |
+| `check-local-paths` | 取证文档里写了本机 worktree 路径 | 按既有惯例把**该文档**加入 `.local-paths-allowlist`（路径是它的主题） |
+| `skill-audit` | "6 new violation(s)" | 别急着记 baseline：`--help` 一看是 6 个 skill **没登记 `INDEX.md`** ⇒ 登记它们才是正解 |
+
+#### ⑨ lint 清账分两类，且 noqa 要"合并"不要"跳过"
+
+- 机械项真改（`ValueError→TypeError`、`enumerate`、字典字面量、嵌套 `if` 合并、`check=False`）；
+- 防御性宽泛捕获按仓库既有惯例（已 126 处）写 `# noqa: BLE001 - <理由>`；
+- **陷阱**：该行可能已有 `# noqa: S110`，此时 ruff 仍报 `BLE001`——判断条件不能是"这行有 noqa 吗"，
+  而是"noqa 列表里有没有这个 code"，否则会静默漏掉（本轮 8 处正是这么漏的）。
+
+#### ⑩ 升级与 WIP 重放**必须拆两步**
+
+先让升级**干净落地**（`stash` + 备份 patch 双兜底 + 提交），再单独重放 WIP。
+本轮 WIP 与合并结果有 **53 处冲突 / 15 个文件**，靠"一次性合完"会同时破坏两边；
+拆开后每步都能独立验证（本轮 WIP 重放后 207 passed，唯一红是与升级无关的既有项）。
+
+#### ⑪ 测试形态漂移：ruff 不报，pytest 报
+
+返回值形状变了（`str` → `_Refusal` 数据类）时，类型注解与断言不会自动跟随；
+ruff 全绿但 3 个测试红。判据：**改公共返回形状时，先 grep 它的测试辅助函数**（本轮 `_check` 的返回注解 + 3 处比较）。
+
+### 模式 59：跨层级 MCP 配置按**字段**深合并 —— 拼出「A 的命令 + B 的参数」的 Frankenstein 条目 ⇒ server 启动即退、宿主静默少一整片工具
+
+**症状**：某个 MCP server 的工具有**整片消失**（会话里完全没有 `mcp__<name>__*`），而同一份配置里其它 server 全部正常；宿主**零报错**（工具面只是少了一块，模型自己都不知道）。手工用该 server 的 command 直接跑却完全正常 —— 于是极易误判成「这个 MCP 有问题」或「浏览器没装」。
+
+**根因（三层，全部静默）**：
+1. 配置分两层：`~/.deepcode/settings.json`（用户级）+ `./.deepcode/settings.json`（项目级）；宿主对 `mcpServers.<name>` 是**按字段深合并**，**不是**「项目级整条覆盖用户级」。
+2. 本例：项目级只有 `command: <abs .cmd shim>`（无 args），用户级是 `command: npx` + `args: ["@playwright/mcp@latest"]` ⇒ 合并结果 = **项目级的 command + 用户级的 args**（两层都没写过这个组合）。
+3. `.cmd` shim 只接受 0 个位置参数 ⇒ `error: too many arguments. Expected 0 arguments but got 1: @playwright/mcp@latest.` **rc=1 立即退出**，MCP 握手从未发生 ⇒ 宿主拿不到 `tools/list`，把这 24 个工具静默丢掉。
+
+**判据（四步，机械可跑）**：
+```bash
+# ① 集合比对：配置里写了几个 server vs 会话里真有哪几个 mcp__ 前缀 —— 差集就是故障 server
+#    （config: python -c "json.load(...)['mcpServers'].keys()"；session: 看工具清单/客户端可见前缀）
+# ② 合并溯源：哪个字段来自哪一层
+deepcode --doctor | grep "mcpServers.<name>"
+#    PASS mcpServers.playwright.command: ... source: <项目级>
+#    PASS mcpServers.playwright.args:    ... source: <用户级>   ← command/args 不同源 = 头号嫌疑
+# ③ 用「合并后的形态」复现（不是用任一层单独的形态）
+py -3 -c "...subprocess.run([shim, *args])..."   # 期望 rc!=0 + 参数错误原文
+# ④ 生产级判据：宿主到底有没有 spawn 出它（同一观测方法做 A/B）
+powershell -c "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | ? CommandLine -like '*playwright*'"
+```
+**⚠️ 第 ③ 步最容易自欺**：拿「项目级那一层单独的形态」跑通就宣布没事 = 正负对照做错。必须复刻**合并结果**。
+
+**修法**：让两层**字段级一致**（不是只改一层）：`command` 与 `args` 在两层都写全（本例统一为 `<abs shim>` + `args: []`）。这样无论合并取哪一层、还是按字段拼，结果都合法。改前按既有惯例留 `.bak-<ts>-pre-<fix>`。
+
+**验证（三层，缺一不算修好）**：
+- 配置层：`deepcode --doctor` 该 server 的 `command`/`args` 都 PASS 且**同源**；JSON 可解析（用 `utf-8-sig` 读，防 BOM）。
+- 协议层：手工 stdio 探针 `initialize` → `tools/list` → **真调一个工具**（本例 `browser_navigate` 拿到 `Page Title: Example Domain`），只握手不调工具等于只验了半个契约。
+- 生产层：全新 CLI 进程跑一次，进程表里出现该 server 的 spawn（本例改前 **0** → 改后 **1**，**同一观测方法**）。
+
+**落地**：MCP 链路在宿主**启动时 spawn 一次** ⇒ 改完必须**重启宿主/会话**；活会话里工具不会中途出现（模式 22 同款链路）。
+
+**教训**：
+1. **「某个 MCP server 工具全没了」先做前缀集合比对**，把「配置没写」「写了没合并对」「合并对了但进程起不来」「起来了但工具名不对」四层分开，别一上来读代码。
+2. **两层配置的字段级合并会创造出两层都没写过的条目** —— 排查必须看「合并后」，`--doctor` 打印的 `source:` 就是现成的合并溯源器。
+3. **「同一份配置里其它 server 都正常」不是「配置没问题」的证据**，恰恰是最好的共变量（本例唯一差异 = args 有无 + 跨层同源）。
+4. 修这类问题**把两层都写全**，别指望合并语义；否则下次有人只改一层又复发。
+5. 探针纪律两条：`Popen` 必须线程排空 stderr（2.9.21①），且**探针自己的开关不许转发给目标 CLI**（本轮第一版把 `--tools-only` 转发给 playwright-mcp，得到「启动即死」的假故障）。
+
+- **某个 MCP server 的工具整片消失（其它都在）⇒ 先对账 `command`/`args` 的合并来源**（2026-11-20，模式 59）：`deepcode --doctor | grep mcpServers.<name>` 会打出每个字段的 `source:`；`command` 来自项目级而 `args` 来自用户级 = 拼出 Frankenstein 条目（本例 `.cmd` shim + `["@playwright/mcp@latest"]` ⇒ `error: too many arguments` rc=1），server 启动即退、宿主静默少 24 个工具。判据必须用**合并后的形态**复现，拿单层跑通不算对照；MCP 启动时 spawn ⇒ 改完要重启宿主。
+
+### 模式 60：自检器自己先坏 —— 探针用错了宿主的启动形态，把两个健康 server 判成 DEAD
+
+**症状**：给启动列表加 MCP 自检后，第一版全量探针报 `playwright` / `chrome-devtools` **DEAD**
+（`'C:\Users\Raymond' 不是内部或外部命令` / `系统找不到指定的路径`），而同一时刻会话里
+这两个 server 的工具（24 + 29 个）全在、宿主进程表也在跑。**假故障比漏报更贵**：它会让"自愈"去改
+一份本来正确的配置，把观察者的 bug 写进生产。
+
+**根因**：探针把 `.cmd` shim 交给 `Popen([...])` 的 **argv 列表**。Python 的 `list2cmdline` 会把内层
+引号转义成 `\"`，`cmd /s` 再剥掉最外层引号 ⇒ 路径在空格处被切断。宿主真实形态是**单条命令行字符串**
+（拿进程表逐字对照可见）：
+
+```
+"C:\WINDOWS\system32\cmd.exe" /d /s /c ""C:\...\playwright-mcp.cmd""
+```
+
+**判据/修法**：
+- 探针**复刻宿主形态**：`.cmd/.bat` → raw command-line string + `executable=<COMSPEC>`；其余 → argv 直接
+  spawn。**正负对照成对**：同一 shim 无参 → `ok`；带目标 server 会拒绝的参数 → 必须 `!= ok`。只有正向的
+  探针无法证明它能看见故障类（同族 2.9.27 marker 计数 ≠ 接线验证）。
+- 探针**自证**：结果要与**生产观测**对账（实测工具数 24/29 与实时会话一致），不能只信自己的绿色。
+- **自愈必须证据门控**：替代形态自己握手通过才落盘；否则"修复"动作只会在配置里固化观察者的错。
+
+**教训**：给基础设施写观察者，先证明**观察者与被观察者的调用形态一致**——否则你测的是自己的实现，不是生产。
+同族：2.9.5（观察者自己瞎了却报绿）、模式 27/28（判据选错）。
 
 ## 常见坑
 
 
 
+- **MCP 自检把两个健康 server 判成 DEAD ⇒ 先查探针的 spawn 形态**（2026-11-20，模式 60）：`.cmd`/`.bat` 走 `Popen([...])` 的 **argv 列表**时，Python 的 `list2cmdline` 会把内层引号转义成 `\"`，`cmd /s` 再剥掉最外层 ⇒ 含空格的路径被切断（实测 `'C:\Users\Raymond' 不是内部或外部命令`），而生产会话里那两个 server 的工具（24/29）全在。判据 = 探针结果必须与**生产观测**对账；修法 = 宿主同款**单条命令行字符串** `"<COMSPEC>" /d /s /c ""<shim>" <args>"` + `executable=COMSPEC`，并做**正负对照**（无参通过 / 带被拒参数必须失败），否则探针看不见它该看见的故障类。
+- **`ollama list` 空表 / 本地模型全部 404 ⇒ 先看 `server.log` 的 `bad manifest`，再对账模型根目录**（2026-11-14，模式 57）：
+  `ollama app.exe` 把模型目录存在 `%LOCALAPPDATA%\Ollama\db.sqlite` 的 `settings.models`，启动时作为
+  `OLLAMA_MODELS` 传给 `ollama.exe serve` 并**压过用户环境变量**；该值是 **junction** 时（本例
+  `C:\SMODELS` → `F:\MODELS\SMODELS`），ollama 0.40.13 对所有 manifest 报
+  `The system cannot find the path specified` ⇒ `/api/tags` 空、下拉 404。判据 =
+  `grep -o "OLLAMA_MODELS:[^ ]*" server.log` + `grep -c "bad manifest" server.log`；
+  修复 = 停 app → 备份 db → 改 `settings.models` 为真实路径 → 重启，验证 `/api/tags` + 真补全 +
+  `deepcode -x -p` 三级。**别急着重装或重拉模型**。
 - **detached 启动（`DETACHED_PROCESS`）的进程没有 console ⇒ 后代每次 spawn 都弹一个新终端窗**
   （2026-10-18，模式 46）：venv `python.exe` 拉真实解释器等任何 console 子进程都拿不到可继承 console ⇒
   Windows 分配新可见 console（Win11 = WT 弹窗，harness tests 腿一轮 59 次）。修 = 根进程改 `CREATE_NO_WINDOW`
@@ -2829,7 +3102,11 @@ live 消息 **37 → 10**、字符 **215,928 → 40,442**、新摘要 1 条、�
   skillcatalog 补丁**全部失效**且已被上游原生实现取代（多 provider、摘要回收）。
   正确姿势 = **按锚点扫描所有 chunk**（脚本内遍历 `chunk-*.js`、命中数 ≠ 1 即 abort），
   并先在 vanilla 里数「被补的符号还在不在」，而不是无脑重跑历史清单（2.9.26② / 2.9.27① 同族）。
+- **换模型/指定非 active 供应商模型报 400 Unsupported model 或 404 model not found**（2026-11-10，模式 56）→ 先做「同配置只换 active」的正负对照：400↔OK 翻转即钉死 provider 归属错配（model 与 baseURL/activeProviderName 独立解析、请求时无归属查表），修 settings.ts 唯一归属调和（唯一才切、歧义不硬失败、无 models 目录不切换）；esbuild 剥注释，落地核验 grep modelOwners。
+- **报「Compaction did not reduce」就默认是模式 55 的 retain 越冲、直接打 bundle 补丁**（2026-11-11）→ 先算**不可压缩底座**（`isFixedContext` + 工具 schema tokens）vs `threshold=min(autoCompactWindow, input−output)`：底座 ≥ 阈值 = **配置问题**（抬 `contextWindow`/`autoCompactWindow`），底座 < 阈值才是 retain 越冲（模式 55）。非 V4 模型（如 mimo）`getDefaultContextWindow` 默认 262144 常低估真实窗口。
 ---
+另含 **某个 MCP server 静默不加载/工具整片消失**（模式 59：`mcpServers.<name>` 在不同配置层被**按字段深合并**，拼出「A 的命令 + B 的参数」的非法条目 ⇒ 进程启动即退、握手从未发生、宿主零报错地少掉一整片工具）：当用户说 "playwright MCP 不正常"/"MCP 工具不见了"/"某个 MCP 没加载"/"工具列表里没有 xxx"/"MCP 明明配了却没有工具" 时使用。
+
 
 ## 相关技能
 
@@ -2911,3 +3188,4 @@ process"，POSIX 建议锁下 Linux CI 全绿）：当用户说 "being run by an
 "rebase 后功能没了"/"升级后补丁没了"/"核对旧分支改动还在不在"/"cumulative compaction 丢了没"/
 "帮我恢复被 rebase 丢掉的代码"/"diff 里符号没了" 时使用。
 另含 **长会话升级后压缩失败、resume 再也发不出消息**（模式 55：0.5.0 压缩 `retain`尾部越冲 ⇒ 可压前缀塌成几十 tok ⇒ “must reduce” 恒失败、每轮先压缩再抛错；`-x` 单轮无 usage anchor走估算所以假绿，TUI 同进程第二轮才复发）：当用户说 "Compaction did not reduce"/"压缩失败"/"会话无法延续"/"压缩后发不出消息"/"resume 卡死"/"上下文压缩出了故障" 时使用。
+另含 **换模型/指定非 active 供应商的模型报 400 Unsupported model 或 404 model not found**（模式 56：model 与 provider.active 双状态漂移——请求时无 model→provider 归属查表，模型名被发到不认识它的端点；正负对照 = 同配置只换 active，400↔OK 翻转即钉死；修复 = settings.ts 唯一归属调和 fail-open）：当用户说 "Unsupported model"、"model not found"、"换模型报错"、"gpt-oss 报 400"、"指定模型后 404" 时使用。

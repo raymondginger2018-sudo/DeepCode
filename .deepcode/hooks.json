@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 .deepcode/hooks/cerebellum_dispatch.py pre_compact",
+            "command": "py .deepcode/hooks/cerebellum_dispatch.py pre_compact",
             "timeout": 5
           }
         ]
@@ -19,8 +19,18 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 .deepcode/hooks/cerebellum_dispatch.py session_start",
+            "command": "py .deepcode/hooks/cerebellum_dispatch.py session_start",
             "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "py scripts/cerebellum_watchdog.py",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "py scripts/mcp_selfcheck.py --hook",
+            "timeout": 15
           }
         ]
       }
@@ -31,7 +41,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 .deepcode/hooks/cerebellum_dispatch.py session_end",
+            "command": "py .deepcode/hooks/cerebellum_dispatch.py session_end",
             "timeout": 5
           }
         ]
@@ -43,7 +53,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 .deepcode/hooks/cerebellum_failure_signal.py",
+            "command": "py .deepcode/hooks/cerebellum_failure_signal.py",
             "timeout": 10
           }
         ]
