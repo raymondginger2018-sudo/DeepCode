@@ -8,16 +8,18 @@ on resume.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Mapping
 from copy import deepcopy
-from typing import Any
+from typing import Any, Iterable, Mapping
 
 from core.agent_runtime.context import EnvironmentContext
-from core.domain.message_provenance import TurnInputSource
+from core.agent_runtime.helpers import CONTEXT_NOTE_KEY, named_tool_calls
+from core.domain.message_provenance import TurnInputSource, goal_prompt
 from core.sessions.continuation import session_message_history_entry
 from core.sessions.models import SessionMessage
 
 COMPACTION_META = "compaction"
+# A user-role record the runtime wrote, when no note sink recorded it as one.
+CONTEXT_NOTE_META = "contextNote"
 TOOL_CALLS_META = "toolCalls"
 TOOL_CALL_ID_META = "toolCallId"
 TOOL_NAME_META = "name"
@@ -31,29 +33,6 @@ def _as_text(content: Any) -> str:
     return str(content)
 
 
-def _named_tool_calls(tool_calls: Any) -> list[dict[str, Any]]:
-    """Keep the calls that name the function to run.
-
-    A call whose ``function.name`` is missing or blank names nothing: the
-    model API refuses the whole request that carries one (400/422 missing
-    field name), and records round-trip verbatim, so one such entry saved
-    poisons the session on every resume. A parser glitch that turns raw
-    tool-call text into a ``tool_calls`` entry while dropping the name is
-    enough to make one. The record boundary drops it here, on save and on
-    rebuild, which also heals a session that already holds one.
-    """
-    if not isinstance(tool_calls, (list, tuple)):
-        return []
-    return [
-        call
-        for call in tool_calls
-        if isinstance(call, dict)
-        and isinstance(call.get("function"), dict)
-        and isinstance(call["function"].get("name"), str)
-        and call["function"]["name"].strip()
-    ]
-
-
 def kernel_message_to_record(message: Mapping[str, Any]) -> SessionMessage | None:
     """Project one kernel history dict into a store record, or skip it."""
     role = message.get("role")
@@ -64,7 +43,7 @@ def kernel_message_to_record(message: Mapping[str, Any]) -> SessionMessage | Non
     if EnvironmentContext.is_history_message(message):
         return None
     content = _as_text(message.get("content"))
-    tool_calls = _named_tool_calls(message.get("tool_calls"))
+    tool_calls = named_tool_calls(message.get("tool_calls"))
     if role == "assistant" and not content and not tool_calls:
         return None
     if role == "user" and not content:
@@ -81,6 +60,10 @@ def kernel_message_to_record(message: Mapping[str, Any]) -> SessionMessage | Non
         summary = message.get("reasoning_summary")
         if isinstance(summary, str) and summary.strip():
             metadata["reasoningSummary"] = summary.strip()
+    if role == "user":
+        note = message.get(CONTEXT_NOTE_KEY)
+        if isinstance(note, str) and note:
+            metadata[CONTEXT_NOTE_META] = note
     if role == "tool":
         call_id = message.get("tool_call_id")
         if call_id:
@@ -140,7 +123,7 @@ def record_fingerprint(message: SessionMessage) -> tuple[Any, ...]:
         "" if message.role == "tool" and call_id else message.content,
         tuple(
             str(call.get("id", ""))
-            for call in _named_tool_calls(metadata.get(TOOL_CALLS_META))
+            for call in named_tool_calls(metadata.get(TOOL_CALLS_META))
         ),
         call_id,
     )
@@ -159,15 +142,22 @@ def session_message_to_kernel(message: SessionMessage) -> dict[str, Any] | None:
         return None
     metadata = message.metadata or {}
     tool_calls = (
-        _named_tool_calls(metadata.get(TOOL_CALLS_META))
+        named_tool_calls(metadata.get(TOOL_CALLS_META))
         if message.role == "assistant"
         else []
     )
     if message.role in {"user", "assistant"} and not message.content and not tool_calls:
         return None
     entry = session_message_history_entry(message)
-    if message.role == "assistant" and tool_calls:
-        entry["tool_calls"] = deepcopy(tool_calls)
+    if message.role == "user":
+        note = _context_note_source(message)
+        if note:
+            # The live history marks what the runtime wrote; a resumed one must
+            # say the same, or a compaction would quote it as the user's words.
+            entry[CONTEXT_NOTE_KEY] = note
+    if message.role == "assistant":
+        if tool_calls:
+            entry["tool_calls"] = deepcopy(tool_calls)
     if message.role == "tool":
         call_id = metadata.get(TOOL_CALL_ID_META)
         if call_id:
@@ -179,6 +169,19 @@ def session_message_to_kernel(message: SessionMessage) -> dict[str, Any] | None:
     if isinstance(compaction, dict) and compaction:
         entry["compaction"] = dict(compaction)
     return entry
+
+
+def _context_note_source(message: SessionMessage) -> str | None:
+    """Who wrote a user-role record, when it was not the user."""
+    metadata = message.metadata or {}
+    note = metadata.get(CONTEXT_NOTE_META)
+    if isinstance(note, str) and note:
+        return note
+    if is_context_note(message):
+        return str(metadata.get("source") or "note")
+    if goal_prompt(metadata) is not None:
+        return TurnInputSource.GOAL_CONTINUATION.value
+    return None
 
 
 def _latest_reset(records: list[SessionMessage]) -> tuple[int, int] | None:
@@ -246,7 +249,9 @@ def new_records_from_history(
             retain = _retained_window(items[index + 1 :], unmatched, [*records, *added])
             record.metadata = {
                 **(record.metadata or {}),
-                COMPACTION_META: {"reset": True, "retain": retain},
+                # Keep what the strategy recorded (the quotes it carried);
+                # only the retained window is the file's to decide.
+                COMPACTION_META: {**marker, "reset": True, "retain": retain},
             }
         added.append(record)
     return added

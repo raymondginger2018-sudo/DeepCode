@@ -9,13 +9,14 @@ loop.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
-from core.agent_runtime.helpers import find_legal_message_start
+from core.agent_runtime.helpers import (
+    find_legal_message_start,
+    is_context_note_message,
+)
 
 COMPACT_TRIGGER_FRACTION = 0.9
-COMPACT_KEEP_USER_CHARS = 60_000
 # The estimator's own char/token ratio, reused so the window share and
 # the conversation share are measured in the same unit.
 _CHARS_PER_TOKEN = 4
@@ -50,12 +51,27 @@ SUMMARY_PREFIX = (
     "messages it replaced, not as a report from someone else. Do not repeat "
     "work it says is done. Summary:"
 )
-# Labeled block appended to the checkpoint AFTER the summary: the session's
-# original task, verbatim. Appended after the prefix (never before) so
-# ``SUMMARY_PREFIX`` keeps offset 0 and the ``content[:200]`` anchor window
-# of compact_governance is untouched.
-TASK_BLOCK_LABEL = "ORIGINAL TASK (preserved verbatim):"
-_TASK_BLOCK_MARK = f"\n\n{TASK_BLOCK_LABEL}\n"
+# Heading for the block appended to the checkpoint AFTER the summary: the
+# user's own earlier messages, newest first, quoted verbatim. Not labelled as
+# "the original task" — in a multi-turn session the first message is often no
+# longer the work in hand, and a permanent label pulls the model back to it.
+# Appended after the prefix (never before) so ``SUMMARY_PREFIX`` keeps offset 0.
+EARLIER_USER_LABEL = "Earlier messages from the user (most recent first):"
+_EARLIER_USER_MARK = f"\n\n{EARLIER_USER_LABEL}\n"
+# How much of the user's own earlier wording to carry. A few thousand
+# characters: enough to keep the request that started the work, small enough
+# that compaction still shrinks the history — the convergence rule refuses a
+# "compaction" that does not.
+EARLIER_USER_CHARS = 4_000
+# Below this much room a quote is a fragment that can say the opposite of the
+# whole ("Delete the old files" without "only after I confirm"): carry none.
+_EARLIER_USER_MIN_CHARS = 400
+# Ends a message shortened to fit, so a cut quote never reads as complete.
+_CUT_MARK = " [… rest cut]"
+_QUOTE_SEPARATOR = "\n\n"
+# Where a checkpoint keeps the quotes it carried, word for word, so the next
+# compaction re-reads them from data rather than from the checkpoint's text.
+USER_WORDS_KEY = "user_words"
 
 
 class CompactionStrategy(Protocol):
@@ -99,25 +115,77 @@ def _unit_start(messages: list[dict[str, Any]], end: int) -> int:
     return index
 
 
-def _original_task(non_system: list[dict[str, Any]]) -> str:
-    """Recover the session's original task text for re-embedding.
+def _earlier_user_messages(
+    non_system: list[dict[str, Any]], budget: int = EARLIER_USER_CHARS
+) -> list[str]:
+    """The user's own earlier messages, newest first, within ``budget`` chars.
 
-    Scans user messages in order. The first user message WITHOUT a
-    compaction marker is the original task. If the first user message is a
-    checkpoint, the task lives in its labeled task block — ``rfind`` because
-    a re-summarized checkpoint may echo the label. Old checkpoints that
-    predate the block yield ``""``: re-compaction then behaves exactly as it
-    did before the block existed.
+    Deliberately not "the original task". In a real session the first user
+    message is the environment slot (``env_context``), and in a multi-turn
+    session the first thing the user said is often not what is being worked on
+    any more — a Goal may have been set or updated since. Keeping the NEWEST
+    earlier messages under a small budget preserves the words that still point
+    at the current work; a permanent "original task" label would pull the model
+    back to old work instead.
+
+    Skipped: the environment slot, empty content, and every user-role message
+    the runtime wrote rather than the user — runner notes and Goal continuation
+    prompts, marked ``context_note`` both in the live history and when a
+    session is rebuilt from disk. A checkpoint from an earlier round
+    contributes the quotes it carried (``USER_WORDS_KEY``), word for word.
+
+    ``non_system`` is the part of the history the checkpoint replaces: the
+    retained tail already carries its own user messages word for word.
+
+    The budget counts the separators between quotes. When the newest quote
+    does not fit, it is shortened and marked as cut; one that is not the
+    newest is left out whole rather than cut, and so is everything older.
+    With less than ``_EARLIER_USER_MIN_CHARS`` of room nothing is carried.
     """
-    for item in non_system:
+    if budget < _EARLIER_USER_MIN_CHARS:
+        return []
+    candidates: list[str] = []
+    for item in reversed(non_system):
         if item.get("role") != "user":
             continue
-        content = str(item.get("content") or "")
-        if not item.get("compaction"):
-            return content
-        at = content.rfind(_TASK_BLOCK_MARK)
-        return content[at + len(_TASK_BLOCK_MARK) :] if at >= 0 else ""
-    return ""
+        if item.get("env_context") or is_context_note_message(item):
+            continue
+        marker = item.get("compaction")
+        if marker:
+            carried = marker.get(USER_WORDS_KEY) if isinstance(marker, dict) else None
+            if isinstance(carried, list):
+                candidates.extend(
+                    text for text in carried if isinstance(text, str) and text.strip()
+                )
+            continue
+        text = str(item.get("content") or "").strip("\r\n")
+        if text.strip():
+            candidates.append(text)
+
+    picked: list[str] = []
+    used = 0
+    for text in candidates:
+        if text in picked:
+            continue
+        separator = len(_QUOTE_SEPARATOR) if picked else 0
+        room = budget - used - separator
+        if len(text) <= room:
+            picked.append(text)
+            used += separator + len(text)
+            continue
+        if not picked:
+            picked.append(_cut_to(text, room))
+        break
+    return picked
+
+
+def _cut_to(text: str, room: int) -> str:
+    """``text`` shortened to ``room`` chars at a word boundary, marked as cut."""
+    head = text[: max(room - len(_CUT_MARK), 0)]
+    space = head.rfind(" ")
+    if space >= len(head) // 2:
+        head = head[:space]
+    return head.rstrip() + _CUT_MARK
 
 
 class TailRetainingCompactionStrategy:
@@ -156,8 +224,16 @@ class TailRetainingCompactionStrategy:
         summary: str,
         *,
         context_window_tokens: int | None = None,
+        reserve_chars: int = 0,
         **_: Any,
     ) -> list[dict[str, Any]]:
+        """``reserve_chars`` is room the caller needs from the reduction afterwards.
+
+        The runner re-injects a PreCompact hook's context after the checkpoint,
+        bounded by how much the compaction shrank the history: the quoted block
+        must leave it that room, so context the user configured to survive a
+        compaction is never squeezed out by quotes.
+        """
         system = [dict(item) for item in messages if item.get("role") == "system"]
         non_system = [dict(item) for item in messages if item.get("role") != "system"]
         budget = self._budget(non_system, context_window_tokens)
@@ -181,24 +257,42 @@ class TailRetainingCompactionStrategy:
             kept = chunk + kept
             used += chunk_chars
             index = start - 1
-        # Embed the session's original task verbatim in the checkpoint. The
-        # summary is lossy by design; the task is the one piece of ground
-        # truth that must survive every round of compaction. Skipped when the
-        # tail already ends with it (nothing to preserve) and when the first
-        # user is a pre-block checkpoint (legacy behavior).
+        # Carry the user's own earlier wording across the checkpoint. The
+        # summary is lossy by design, and the one thing it should not be allowed
+        # to paraphrase away is what the user actually asked for. Newest first
+        # and bounded: see :func:`_earlier_user_messages`.
         checkpoint_content = f"{SUMMARY_PREFIX}\n{summary}"
-        task = _original_task(non_system)
-        if task and not any(
-            str(item.get("content") or "").endswith(task) for item in kept
-        ):
-            task_block = f"{_TASK_BLOCK_MARK}{task[:COMPACT_KEEP_USER_CHARS]}"
-            if len(task) > COMPACT_KEEP_USER_CHARS:
-                task_block += "\n[original task truncated]"
-            checkpoint_content += task_block
+        # Only within the space the summary actually freed, less the room the
+        # caller reserves (``reserve_chars``) and the one character by which the
+        # runner's convergence rule needs the history to shrink. A history that
+        # does not shrink enough carries nothing, which is what main does.
+        before = sum(message_chars(item) for item in messages)
+        base_after = (
+            sum(message_chars(item) for item in system)
+            + len(checkpoint_content)
+            + sum(message_chars(item) for item in kept)
+        )
+        headroom = (
+            before - base_after - len(_EARLIER_USER_MARK) - max(reserve_chars, 0) - 1
+        )
+        # Only the replaced range is read: the tail keeps its own user messages
+        # verbatim, and letting them into the budget first would crowd out the
+        # older words this block exists for (or quote a truncated copy of a
+        # message the tail already holds in full).
+        replaced = non_system[: len(non_system) - len(kept)]
+        earlier = _earlier_user_messages(
+            replaced, budget=min(EARLIER_USER_CHARS, headroom)
+        )
+        kept_texts = {str(item.get("content") or "").strip() for item in kept}
+        earlier = [text for text in earlier if text.strip() not in kept_texts]
+        marker: dict[str, Any] = {"reset": True, "retain": len(kept)}
+        if earlier:
+            checkpoint_content += _EARLIER_USER_MARK + _QUOTE_SEPARATOR.join(earlier)
+            marker[USER_WORDS_KEY] = earlier
         checkpoint = {
             "role": "user",
             "content": checkpoint_content,
-            "compaction": {"reset": True, "retain": len(kept)},
+            "compaction": marker,
         }
         return system + [checkpoint] + kept
 

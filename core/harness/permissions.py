@@ -290,16 +290,21 @@ def is_sensitive_path(raw: str, cwd: str | None = None) -> bool:
         candidates = {normalized, os.path.realpath(normalized)}
     except (OSError, ValueError):
         candidates = {normalized}
-    probes: set[str] = set()
-    for candidate in candidates:
-        probe = candidate.replace(os.sep, "/").casefold()
-        probes.add(probe)
-        # Keep "." and ".." components intact (rstrip would blank them).
-        probes.add("/".join(p.rstrip(" .") or p for p in probe.split("/")))
-    for probe in probes:
-        name = probe.rsplit("/", 1)[-1]
+    return any(_names_sensitive_path(candidate) for candidate in candidates)
+
+
+def _names_sensitive_path(path: str) -> bool:
+    """Whether the absolute ``path``, as given, matches a protected pattern.
+
+    Case is ignored, and a variant with trailing dots and spaces stripped from
+    each component is tried too (see :func:`is_sensitive_path`).
+    """
+    probe = path.replace(os.sep, "/").casefold()
+    # Keep "." and ".." components intact (rstrip would blank them).
+    for variant in {probe, "/".join(p.rstrip(" .") or p for p in probe.split("/"))}:
+        name = variant.rsplit("/", 1)[-1]
         for pattern in SENSITIVE_PATH_PATTERNS:
-            if fnmatch.fnmatchcase(probe, pattern) or fnmatch.fnmatchcase(
+            if fnmatch.fnmatchcase(variant, pattern) or fnmatch.fnmatchcase(
                 name, pattern
             ):
                 return True
@@ -424,6 +429,152 @@ def _is_shell_tool(tool_name: str) -> bool:
     return tool_name in _SHELL_TOOL_NAMES or any(
         tool_name.endswith(f"_{name}") for name in _SHELL_TOOL_NAMES
     )
+
+
+# Shell operators are split off the words around them. A newline ends a
+# command as ``;`` does, so a second line or a here-document body is read too.
+_SHELL_OPERATORS = "();<>|&\n"
+_SHELL_OPERATOR_CHARS = frozenset(_SHELL_OPERATORS)
+# shlex slows down sharply on very long words; past this, split by pattern.
+_SHLEX_MAX_CHARS = 20_000
+_SHELL_WORD_RE = re.compile(r"[();<>|&\n]+|[^\s();<>|&]+")
+# Command text inside a word (``bash -c '…'``, ``"$(…)"``) is read this deep.
+_NESTED_COMMAND_DEPTH = 2
+
+
+def _shell_words(command: str) -> list[str]:
+    """Split a command into words, with shell operators as words of their own.
+
+    ``echo x >out`` and ``echo x>out`` both yield ``[..., ">", "out"]``, so a
+    redirection target is a word like any other operand. ``#`` is an ordinary
+    character, as it is for bash anywhere but the start of a word. Unbalanced
+    quotes and very long commands are split by a pattern instead.
+    """
+    if len(command) <= _SHLEX_MAX_CHARS:
+        try:
+            lexer = shlex.shlex(command, posix=True, punctuation_chars=_SHELL_OPERATORS)
+            lexer.whitespace = " \t\r"
+            lexer.whitespace_split = True
+            lexer.commenters = ""
+            return list(lexer)
+        except ValueError:
+            pass
+    return _SHELL_WORD_RE.findall(command)
+
+
+def _shell_operands(command: str, depth: int = 0) -> Iterable[str]:
+    """The words of ``command`` that may name a file, as written.
+
+    ``argv[0]`` is the program, not an operand. ``--opt=value``, ``if=value``
+    and curl's ``@file`` name a file by their value. A word that itself holds
+    command text is read again, so ``bash -c 'cat video.mp4'`` and
+    ``"$(cat video.mp4)"`` reach ``video.mp4``.
+    """
+    words = _shell_words(command)
+    for index, word in enumerate(words):
+        if not word or set(word) <= _SHELL_OPERATOR_CHARS:
+            continue
+        if depth < _NESTED_COMMAND_DEPTH and (
+            "$(" in word or "`" in word or any(ch.isspace() for ch in word)
+        ):
+            nested = word.replace("$(", " ( ").replace("`", " ")
+            yield from _shell_operands(nested, depth + 1)
+        if word.startswith("-"):
+            values = [word.partition("=")[2]]
+        elif "=" in word:
+            values = [word, word.partition("=")[2]]
+        else:
+            values = [word]
+        for value in values:
+            # Strip shell punctuation that wraps a path (``a.mp4;``, ``(x)``).
+            cleaned = value.strip("'\"`").rstrip(";,&|)").lstrip("@")
+            if not cleaned:
+                continue
+            if (
+                index == 0
+                and value is word
+                and "/" not in cleaned
+                and "\\" not in cleaned
+            ):
+                continue
+            yield cleaned
+
+
+def shell_command_symlink_alias(
+    command: str, cwd: str | None = None
+) -> tuple[str, str] | None:
+    """Return ``(alias, target)`` when a command word reaches a secret through a link.
+
+    A shell tool carries its operands inside the command string, under a key no
+    path rule names, so ``_path_values`` never sees them. Screening every word
+    would make ordinary commands impossible to approve, though: ``cp
+    .env.example .env``, ``source .env`` and ``git add .env.example`` would all
+    become denials that no rule can override, and builds legitimately read
+    files with those names.
+
+    The shape that actually hides a target from the approval prompt is narrower:
+    a word whose own path says nothing, but which resolves through a symlink --
+    the file itself or a directory on the way (``data/credentials`` with
+    ``data`` linked to ``~/.aws``) -- to a protected path. The prompt then shows
+    ``video.mp4`` while the write lands on ``.env``. Only that shape is
+    returned here.
+
+    A word that reaches no link is left alone: a plain ``.env`` is already
+    governed by the sandbox, which keeps shell commands away from the home
+    credential stores. A word whose own path is already sensitive is also left
+    to the ordinary path check, so this helper never weakens it.
+
+    Redirections count as operands: ``echo x >video.mp4`` and ``cat
+    <video.mp4`` touch the link as surely as ``cp video.mp4 out/``. A word-based
+    reading cannot follow ``cd`` or expand globs and variables; the sandbox
+    remains the boundary.
+    """
+    try:
+        base = os.path.abspath(cwd) if cwd else os.getcwd()
+        real_base = os.path.realpath(base)
+    except (OSError, ValueError):
+        return None
+    # Directories resolve once per scan: most words share a directory, and a
+    # word that is no link then costs one lstat.
+    real_dirs: dict[str, str] = {}
+    seen: set[str] = set()
+    for word in _shell_operands(command):
+        if word in seen:
+            continue
+        seen.add(word)
+        try:
+            expanded = os.path.expanduser(_strip_file_scheme(word))
+            relative = not os.path.isabs(expanded)
+            joined = os.path.join(base, expanded) if relative else expanded
+            parent, name = os.path.split(joined)
+            real_parent = real_dirs.get(parent)
+            if real_parent is None:
+                # ``..`` is resolved after the link before it, as the OS does.
+                real_parent = real_dirs[parent] = os.path.realpath(parent)
+            reached = os.path.join(real_parent, name)
+            # A Windows directory junction is a link too, though not to islink().
+            target = (
+                os.path.realpath(reached)
+                if os.path.islink(reached) or os.path.isjunction(reached)
+                else os.path.normpath(reached)
+            )
+        except (OSError, ValueError):
+            continue
+        # The workspace's own location is the user's choice, not a disguise: a
+        # relative word is measured from the workspace's resolved path.
+        expected = os.path.normpath(
+            os.path.join(real_base, expanded) if relative else expanded
+        )
+        if target == expected:
+            continue  # no link on the way
+        # "Own path" is judged without resolving the link, by the same rules
+        # as the target; is_sensitive_path() would resolve it and answer for
+        # the TARGET, skipping the one shape this helper exists to report.
+        if _names_sensitive_path(os.path.normpath(joined)):
+            continue
+        if _names_sensitive_path(target):
+            return word, target
+    return None
 
 
 def is_shell_tool(tool_name: str) -> bool:
@@ -571,6 +722,34 @@ class PermissionEngine:
                 return raw
         return None
 
+    def shell_symlink_alias(
+        self, tool_name: str, arguments: Mapping[str, object]
+    ) -> tuple[str, str] | None:
+        """Return ``(alias, target)`` for a shell word that links to a secret.
+
+        Shell operands live inside the command string, so no path-keyed rule
+        sees them; the aliasing shape is described on
+        :func:`shell_command_symlink_alias`. Kept separate from
+        :meth:`hits_sensitive_path` because the two answer different questions:
+        that one is a non-overridable deny, this one is a named confirmation.
+        """
+        if not tool_name or not _is_shell_tool(tool_name):
+            return None
+        for key in ("command", "cmd", "commands", "script"):
+            value = arguments.get(key)
+            if isinstance(value, str):
+                found = shell_command_symlink_alias(value, self.cwd)
+                if found is not None:
+                    return found
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    if not isinstance(item, str):
+                        continue
+                    found = shell_command_symlink_alias(item, self.cwd)
+                    if found is not None:
+                        return found
+        return None
+
     def hits_hook_config_path(self, arguments: Mapping[str, object]) -> str | None:
         """Return the raw path if any argument targets a hook-discovery file."""
         for raw in self._candidate_paths(arguments):
@@ -675,6 +854,16 @@ class PermissionEngine:
                 ),
             )
 
+        # A shell word that is a link to a secret hides its target from the
+        # approval prompt: the operator reads ``video.mp4`` and the write lands
+        # on ``.env``. This is a named confirmation, not a deny -- the denylist
+        # above stays reserved for paths that are secret by their own name.
+        symlink_alias = (
+            self.shell_symlink_alias(tool_name, arguments)
+            if self.protect_sensitive_paths
+            else None
+        )
+
         read_only = (
             self.is_read_only(tool_name)
             if read_only_override is None
@@ -705,6 +894,16 @@ class PermissionEngine:
             if rule.matches(tool_name, argument):
                 matched = rule
         if matched is not None:
+            if (
+                matched.action is not PermissionDecision.DENY
+                and symlink_alias is not None
+            ):
+                # An allow rule must not let the link through unasked, and an
+                # ask rule's own reason would hide the target it reaches.
+                return self._apply_approval_policy(
+                    PermissionDecision.ASK,
+                    self._alias_reason(symlink_alias),
+                )
             if matched.action is PermissionDecision.ALLOW and hook_config is not None:
                 return self._apply_approval_policy(
                     PermissionDecision.ASK,
@@ -728,6 +927,7 @@ class PermissionEngine:
                     tool_name,
                     arguments,
                     "plan mode: read-only tool allowed",
+                    symlink_alias=symlink_alias,
                 )
             return (
                 PermissionDecision.DENY,
@@ -740,6 +940,11 @@ class PermissionEngine:
             # Deny rules and the boundaries above already ran; nothing asks here.
             return PermissionDecision.ALLOW, "bypass mode: no implicit gate"
         if self.mode is PermissionMode.FULL_AUTO:
+            if symlink_alias is not None:
+                return self._apply_approval_policy(
+                    PermissionDecision.ASK,
+                    self._alias_reason(symlink_alias),
+                )
             if hook_config is not None:
                 return self._apply_approval_policy(
                     PermissionDecision.ASK,
@@ -792,7 +997,18 @@ class PermissionEngine:
         # DEFAULT
         if read_only:
             return self._mode_default_allow(
-                tool_name, arguments, "default mode: read-only tool allowed"
+                tool_name,
+                arguments,
+                "default mode: read-only tool allowed",
+                symlink_alias=symlink_alias,
+            )
+        # Ask mode is where the prompt is shown, so it is where a hidden
+        # target must be named: otherwise the operator approves "cp video.mp4"
+        # without ever seeing that the write lands on .env.
+        if symlink_alias is not None:
+            return self._apply_approval_policy(
+                PermissionDecision.ASK,
+                self._alias_reason(symlink_alias),
             )
         return self._apply_approval_policy(
             PermissionDecision.ASK,
@@ -804,6 +1020,8 @@ class PermissionEngine:
         tool_name: str,
         arguments: Mapping[str, object],
         reason: str,
+        *,
+        symlink_alias: tuple[str, str] | None = None,
     ) -> tuple[PermissionDecision, str]:
         """Return the mode-default ``allow``, after an optional risk second look.
 
@@ -820,6 +1038,12 @@ class PermissionEngine:
         feature.
         """
 
+        if symlink_alias is not None:
+            return self._apply_approval_policy(
+                PermissionDecision.ASK,
+                self._alias_reason(symlink_alias),
+            )
+
         if self.risk_evaluator is None:
             return PermissionDecision.ALLOW, reason
 
@@ -829,6 +1053,14 @@ class PermissionEngine:
         return self._apply_approval_policy(
             PermissionDecision.ASK,
             f"risk evaluator flagged this call: {risk_reason}",
+        )
+
+    @staticmethod
+    def _alias_reason(symlink_alias: tuple[str, str]) -> str:
+        """Name both ends of the link: the visible word and the real target."""
+        alias, target = symlink_alias
+        return (
+            f"'{alias}' links to '{target}', a protected path; confirm before this runs"
         )
 
     def _risk_opinion(

