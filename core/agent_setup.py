@@ -640,6 +640,7 @@ def build_agent_session(
     from core.agent_runtime.injections import compose_injection_callbacks
     from core.harness.collaboration import collaboration_preamble
     from core.harness.memory import system_preamble
+    from core.harness.plan_mode import PlanModeController
     from core.skills.runtime import SkillRuntime
 
     if skill_runtime is None:
@@ -681,6 +682,7 @@ def build_agent_session(
         ]
     else:
         full_system_prompt = stable_text or dynamic_text
+    plan_mode_controller = PlanModeController(engine)
 
     # Delegation: one AgentControl per top-level session drives spawn_agent /
     # wait_agent and feeds sub-agent results back through the injection seam.
@@ -745,6 +747,7 @@ def build_agent_session(
         process_observer=process_observer,
         checkpoint_capture=checkpoint_capture,
         additional_directories=resolved_additional_directories,
+        plan_mode_controller=plan_mode_controller,
     )
     if not read_only_workspace:
         from core.harness.tools.session_summary import SessionSummaryTool

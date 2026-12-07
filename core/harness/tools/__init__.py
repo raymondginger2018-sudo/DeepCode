@@ -13,6 +13,8 @@ These are pure mechanism: file I/O + the permission/sandbox seams from P1.
 :class:`~core.events.session.AgentSession` can consume.
 """
 
+from typing import Any
+
 from core.domain.execution_security import (
     ExecutionAccessPreset,
     ExecutionSecurityProfile,
@@ -28,6 +30,7 @@ from core.harness.tools.files import EditTool, ReadTool, WriteTool
 from core.harness.tools.lsp import LSPTool
 from core.harness.tools.notebook import NotebookEditTool
 from core.harness.tools.patch import ApplyPatchTool, PatchError, parse_patch
+from core.harness.tools.plan_mode import EnterPlanModeTool, ExitPlanModeTool
 from core.harness.tools.powershell import PowerShellTool
 from core.harness.tools.recall import RecallToolResultTool
 from core.harness.tools.replace import (
@@ -55,6 +58,8 @@ __all__ = [
     "BashTool",
     "DisproportionateMatchError",
     "EditTool",
+    "EnterPlanModeTool",
+    "ExitPlanModeTool",
     "GlobTool",
     "GrepTool",
     "LSPTool",
@@ -92,6 +97,7 @@ def default_coding_tools(
     process_observer=None,
     checkpoint_capture=None,
     additional_directories: tuple[str, ...] = (),
+    plan_mode_controller: Any | None = None,
 ):
     """Build a :class:`ToolRegistry` with the native coding tool set.
 
@@ -125,6 +131,10 @@ def default_coding_tools(
     notebook_edit fence accepts (Claude Code ``permissions.additionalDirectories``
     or ``--add-dir``). They widen the fence only for writes; reads are already
     unrestricted.
+    ``plan_mode_controller``: when given, the ``enter_plan_mode`` and
+    ``exit_plan_mode`` tools are registered so the model can ask for the
+    read-only planning posture and leave it again. The permission engine
+    enforces the posture; the tools only flip the session controller. The session registers optional composed tools after applying its policy.
     """
     from core.agent_runtime.tools.registry import ToolRegistry
     from core.harness.memory import MemoryTool
@@ -247,6 +257,13 @@ def default_coding_tools(
     tools.append(PowerShellTool(workspace, read_only_workspace=read_only_workspace))
     # Standalone fallback is workspace-hermetic (no ambient ~/.claude scan);
     # build_agent_session passes the full project+user set via `skills`.
+    if plan_mode_controller is not None:
+        tools.extend(
+            (
+                EnterPlanModeTool(plan_mode_controller),
+                ExitPlanModeTool(plan_mode_controller),
+            )
+        )
     if skill_runtime is not None:
         # Always register the dynamic tool: a Skill added after Session startup
         # must become available on the next Turn without rebuilding the Agent.
