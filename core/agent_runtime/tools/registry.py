@@ -173,8 +173,8 @@ class ToolRegistry:
             if isinstance(result, str) and result.startswith("Error"):
                 return result + ERROR_HINT
             return result
-        except Exception as e:
-            return f"Error executing {name}: {str(e)}" + ERROR_HINT
+        except Exception as e:  # noqa: BLE001 - every tool failure is reported
+            return f"Error executing {name}: {e!s}" + ERROR_HINT
 
     @property
     def tool_names(self) -> list[str]:
@@ -194,6 +194,15 @@ class ToolRegistry:
     def attach_server_stack(self, server_name: str, stack: AsyncExitStack) -> None:
         """Track a per-MCP-server :class:`AsyncExitStack` so :meth:`aclose` can drain it."""
         self._owned_server_stacks[server_name] = stack
+
+    def on_close(self, callback: Any) -> None:
+        """Register an async cleanup callback, run by :meth:`aclose`.
+
+        ``AsyncExitStack`` unwinds in reverse registration order, so the tool
+        registered last is closed first — the order a Session expects when it
+        shuts down subprocess-owning tools such as a language server.
+        """
+        self._exit_stack.push_async_callback(callback)
 
     @staticmethod
     def _close_timeout_s() -> float:

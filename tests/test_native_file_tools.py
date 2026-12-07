@@ -288,6 +288,7 @@ def test_default_coding_tools_registry(tmp_path):
         "update_plan",
         "web_fetch",
         "web_search",
+        "lsp",
         "recall_tool_result",
         "sleep",
         "task_create",

@@ -25,6 +25,7 @@ from core.harness.tools.background import (
     get_background_shells,
 )
 from core.harness.tools.files import EditTool, ReadTool, WriteTool
+from core.harness.tools.lsp import LSPTool
 from core.harness.tools.notebook import NotebookEditTool
 from core.harness.tools.patch import ApplyPatchTool, PatchError, parse_patch
 from core.harness.tools.powershell import PowerShellTool
@@ -38,9 +39,6 @@ from core.harness.tools.replace import (
 from core.harness.tools.run_steps import RunStepsTool
 from core.harness.tools.search import GlobTool, GrepTool
 from core.harness.tools.shell import BashTool
-from core.harness.tools.web import WebFetchTool
-from core.harness.tools.web_search import WebSearchTool
-from core.harness.tasks import TaskStore
 from core.harness.tools.tasks import (
     TaskCreateTool,
     TaskGetTool,
@@ -59,6 +57,7 @@ __all__ = [
     "EditTool",
     "GlobTool",
     "GrepTool",
+    "LSPTool",
     "MultipleMatchesError",
     "NotFoundError",
     "NotebookEditTool",
@@ -67,9 +66,6 @@ __all__ = [
     "ReadTool",
     "RecallToolResultTool",
     "RunStepsTool",
-    "WriteTool",
-    "WebFetchTool",
-    "WebSearchTool",
     "TaskCreateTool",
     "TaskGetTool",
     "TaskListTool",
@@ -100,7 +96,7 @@ def default_coding_tools(
     """Build a :class:`ToolRegistry` with the native coding tool set.
 
     read / write / edit / apply_patch / notebook_edit / bash / grep / glob /
-    web_fetch / web_search / memory / update_plan over ``workspace``;
+    lsp / web_fetch / web_search / memory / update_plan over ``workspace``;
     ``bash_output`` and ``bash_kill`` manage shells started with
     ``bash run_in_background``. ``workspace`` is the root the tools resolve relative
     paths against and, unless an explicit Full Access profile is supplied, the
@@ -195,6 +191,8 @@ def default_coding_tools(
         background_shells=background_shells,
     )
     task_store = TaskStore(workspace)
+    lsp = LSPTool(workspace)
+    registry.on_close(lsp.aclose)
     tools = [
         ReadTool(workspace),
         RecallToolResultTool(workspace),
@@ -230,6 +228,7 @@ def default_coding_tools(
         BashKillTool(background_shells),
         GrepTool(workspace, protect_sensitive_paths=protect_sensitive_paths),
         GlobTool(workspace, protect_sensitive_paths=protect_sensitive_paths),
+        lsp,
         MemoryTool(workspace),
         UpdatePlanTool(),  # the agent's self-driven TODO plan
         TaskCreateTool(task_store),

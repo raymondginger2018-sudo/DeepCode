@@ -116,6 +116,12 @@ _DEFAULT_TOOL_PARAMETERS = {
         "query": ("string", True),
         "max_results": ("integer", False),
     },
+    "lsp": {
+        "action": ("string", True),
+        "file_path": ("string", True),
+        "line": ("integer", False),
+        "character": ("integer", False),
+    },
 }
 
 
