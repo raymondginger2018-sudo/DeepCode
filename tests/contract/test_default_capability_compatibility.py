@@ -96,11 +96,25 @@ _DEFAULT_TOOL_PARAMETERS = {
         "pattern": ("string", True),
         "path": ("string", False),
     },
+    "sleep": {
+        "duration_s": ("number", False),
+        "reason": ("string", False),
+    },
+    "tool_search": {
+        "query": ("string", True),
+        "max_results": ("integer", False),
+    },
     "recall_tool_result": {
         "path": ("string", True),
         "offset": ("integer", False),
         "limit": ("integer", False),
         "max_chars": ("integer", False),
+    },
+    "lsp": {
+        "action": ("string", True),
+        "file_path": ("string", True),
+        "line": ("integer", False),
+        "character": ("integer", False),
     },
     "memory": {
         "action": ("string", True),
@@ -115,12 +129,6 @@ _DEFAULT_TOOL_PARAMETERS = {
     "web_search": {
         "query": ("string", True),
         "max_results": ("integer", False),
-    },
-    "lsp": {
-        "action": ("string", True),
-        "file_path": ("string", True),
-        "line": ("integer", False),
-        "character": ("integer", False),
     },
 }
 

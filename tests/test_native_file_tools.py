@@ -283,6 +283,7 @@ def test_default_coding_tools_registry(tmp_path):
         "run_steps",
         "grep",
         "glob",
+        "lsp",
         "memory",
         "skill",
         "update_plan",
