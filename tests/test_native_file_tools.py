@@ -285,6 +285,12 @@ def test_default_coding_tools_registry(tmp_path):
         "web_fetch",
         "web_search",
         "recall_tool_result",
+        "sleep",
+        "task_create",
+        "task_get",
+        "task_list",
+        "task_update",
+        "tool_search",
     }
     assert set(reg.tool_names) == expected
     # schemas self-generate from the tool classes (single source of truth)
