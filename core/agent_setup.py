@@ -633,6 +633,10 @@ def build_agent_session(
         read_only_workspace=read_only_workspace,
         plan_mode_controller=plan_mode_controller,
     )
+    if not read_only_workspace:
+        from core.harness.tools.session_summary import SessionSummaryTool
+
+        tool_registry.register(SessionSummaryTool(workspace))
     for extra_tool in extra_tools:
         tool_registry.register(extra_tool)
     if not read_only_workspace:
