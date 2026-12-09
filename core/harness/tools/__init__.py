@@ -26,6 +26,7 @@ from core.harness.tools.background import (
     BackgroundShells,
 )
 from core.harness.tools.files import EditTool, ReadTool, WriteTool
+from core.harness.tools.lsp import LSPTool
 from core.harness.tools.notebook import NotebookEditTool
 from core.harness.tools.patch import ApplyPatchTool, PatchError, parse_patch
 from core.harness.tools.replace import (
@@ -57,6 +58,7 @@ __all__ = [
     "EditTool",
     "GlobTool",
     "GrepTool",
+    "LSPTool",
     "MultipleMatchesError",
     "NotebookEditTool",
     "NotFoundError",
@@ -91,7 +93,7 @@ def default_coding_tools(
     """Build a :class:`ToolRegistry` with the native coding tool set.
 
     read / write / edit / apply_patch / notebook_edit / bash / grep / glob /
-    web_fetch / web_search / memory / update_plan over ``workspace``;
+    lsp / web_fetch / web_search / memory / update_plan over ``workspace``;
     ``bash_output`` and ``bash_kill`` manage shells started with
     ``bash run_in_background``. ``workspace`` is the root the tools resolve relative
     paths against and, unless an explicit Full Access profile is supplied, the
@@ -166,6 +168,8 @@ def default_coding_tools(
     task_store = TaskStore(workspace)
     background_shells = BackgroundShells()
     registry.on_close(background_shells.aclose)
+    lsp = LSPTool(workspace)
+    registry.on_close(lsp.aclose)
     tools = [
         ReadTool(workspace),
         WriteTool(
@@ -191,6 +195,7 @@ def default_coding_tools(
         ),
         GrepTool(workspace, protect_sensitive_paths=protect_sensitive_paths),
         GlobTool(workspace, protect_sensitive_paths=protect_sensitive_paths),
+        lsp,
         MemoryTool(workspace),
         UpdatePlanTool(),  # the agent's self-driven TODO plan
         TaskCreateTool(task_store),

@@ -87,6 +87,12 @@ _DEFAULT_TOOL_PARAMETERS = {
         "pattern": ("string", True),
         "path": ("string", False),
     },
+    "lsp": {
+        "action": ("string", True),
+        "file_path": ("string", True),
+        "line": ("integer", False),
+        "character": ("integer", False),
+    },
     "memory": {
         "action": ("string", True),
         "name": ("string", False),
