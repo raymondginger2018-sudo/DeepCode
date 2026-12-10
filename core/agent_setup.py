@@ -656,7 +656,10 @@ def build_agent_session(
     collab_text = collaboration_preamble(
         engine.mode, unattended=bool(security_posture["unattended"])
     )
-    dynamic_text = system_preamble(workspace)
+    dynamic_text = system_preamble(
+        workspace,
+        context_window_tokens=getattr(resolved_execution, "context_window", None)
+    )
     stable_parts = [p for p in (system_prompt, collab_text) if p]
     if allow_spawn:
         # Advertise delegation in the stable (cacheable) prompt block. The
