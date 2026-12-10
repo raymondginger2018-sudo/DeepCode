@@ -46,7 +46,10 @@ def _set_trust(workspace: Path, trusted: bool) -> None:
 @pytest.fixture
 def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("DEEPCODE_HOME", str(tmp_path / "home"))
+    # ``Path.home()`` reads HOME on POSIX and USERPROFILE on Windows; set both
+    # so a developer's real user-level hooks never join this discovery.
     monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "user-home"))
     folder = tmp_path / "project"
     folder.mkdir()
     return folder

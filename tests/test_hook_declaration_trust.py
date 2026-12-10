@@ -174,13 +174,18 @@ def test_gate_skips_unapproved_project_hooks_with_one_warning(
         {"hooks": {"Stop": [{"hooks": [{"command": "echo user"}]}]}},
     )
 
-    ungated = discover_hooks(str(workspace), home=str(home))
+    # Trust is a separate gate with its own tests; hold it open here so this
+    # test measures the approval gate alone.
+    ungated = discover_hooks(str(workspace), home=str(home), project_trusted=True)
     assert sorted(h.source for h in ungated.handlers) == ["project", "user"]
     assert ungated.warnings == []
 
     for approval in (ProjectHookApproval(None), ProjectHookApproval("0" * 64)):
         gated = discover_hooks(
-            str(workspace), home=str(home), project_hook_approval=approval
+            str(workspace),
+            home=str(home),
+            project_trusted=True,
+            project_hook_approval=approval,
         )
         # The user's own hooks are never gated.
         assert [h.source for h in gated.handlers] == ["user"]
@@ -192,6 +197,7 @@ def test_gate_skips_unapproved_project_hooks_with_one_warning(
     approved = discover_hooks(
         str(workspace),
         home=str(home),
+        project_trusted=True,
         project_hook_approval=ProjectHookApproval(ungated.project_digest),
     )
     assert sorted(h.source for h in approved.handlers) == ["project", "user"]

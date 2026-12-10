@@ -193,6 +193,9 @@ def test_shutdown_does_not_wait_for_a_slow_request(tmp_path, monkeypatch):
                 desktop.send(3, "shutdown")
 
                 answer = await asyncio.to_thread(desktop.response)
+                # Time the reply itself: the relay's own teardown legitimately
+                # outlives it while the held request is still in flight.
+                answered_after = time.monotonic() - started
                 await asyncio.to_thread(desktop.relay.join, 5)
 
                 assert answer == {
@@ -200,7 +203,7 @@ def test_shutdown_does_not_wait_for_a_slow_request(tmp_path, monkeypatch):
                     "id": 3,
                     "result": {"accepted": True},
                 }
-                assert time.monotonic() - started < 3.0
+                assert answered_after < 3.0
                 assert not desktop.relay.is_alive()
             finally:
                 released.set()

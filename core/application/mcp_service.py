@@ -119,6 +119,8 @@ class McpServerInfo:
     tool_count: int
     resource_count: int
     prompt_count: int
+    # Model-visible tool names from the last successful connection.
+    tool_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -158,6 +160,7 @@ class _RuntimeSnapshot:
     tool_count: int = 0
     resource_count: int = 0
     prompt_count: int = 0
+    tool_names: tuple[str, ...] = ()
 
 
 class McpService:
@@ -440,6 +443,7 @@ class McpService:
                     state,
                     status.error or state.replace("_", " ").title(),
                     status.tool_count,
+                    tool_names=tuple(getattr(status, "tool_names", ())),
                 ),
                 publish=False,
             )
@@ -602,6 +606,7 @@ class McpService:
             tool_count=snapshot.tool_count,
             resource_count=snapshot.resource_count,
             prompt_count=snapshot.prompt_count,
+            tool_names=snapshot.tool_names,
         )
 
     def _preset_info(self, preset: McpPreset, *, configured: bool) -> McpPresetInfo:

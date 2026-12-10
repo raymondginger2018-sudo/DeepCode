@@ -17,7 +17,10 @@ command that runs confined to a set of writable roots. Three backends:
   ``JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`` provides process-tree isolation and
   lifetime management (no orphaned descendants survive the wrapper). The
   inner command is launched through ``core.harness.windows_sandbox``, the
-  same wrapper pattern as the other backends.
+  same wrapper pattern as the other backends. When the policy denies the
+  network (or filters it by domain) an :class:`~core.harness.network_sandbox.EgressProxy`
+  is started in the parent and handed to the child through the proxy
+  environment variables.
 
 Honest boundary: the reference agent adds seccomp-bpf + Landlock on Linux;
 those are kernel facilities Python cannot install from userspace, so DeepCode
@@ -25,7 +28,9 @@ relies on bubblewrap's namespaces (a real, standard isolation primitive) rather
 than faking an equivalent. On Windows, a userspace write-fence (like seatbelt's
 or bubblewrap's) needs disk quotas or an AppContainer/SILO; the Job Object
 backend intentionally does not fake it — it provides process-tree isolation and
-leaves write restriction to explicit approval.
+leaves write restriction to explicit approval. The Windows network gate is a
+loopback filtering proxy: it confines clients that honour the proxy variables,
+not raw sockets (see :mod:`core.harness.network_sandbox`).
 
 If no backend is available :func:`sandbox_backend` returns ``"none"`` and
 :func:`wrap_shell_command` returns the command unchanged — callers must decide
@@ -33,8 +38,9 @@ whether to degrade to approval-first. This module never raises for an
 unsupported platform; it degrades.
 
 Network is denied by default (``allow_network=False``) on the seatbelt and
-bwrap backends; the Windows Job Object backend does not gate the network
-(honest boundary above).
+bwrap backends. The Windows Job Object backend gates it through the loopback
+proxy in :mod:`core.harness.network_sandbox` (best effort: proxy-aware clients
+only — raw sockets bypass it).
 
 Command *strings* are run through :func:`default_shell`, which resolves a real
 interpreter instead of assuming a POSIX layout (``/bin/bash`` cannot be spawned
@@ -50,11 +56,11 @@ import shutil
 import threading
 import time
 from dataclasses import dataclass, field
-from functools import lru_cache
 from pathlib import Path
 
 from loguru import logger
 
+from core.harness.network_sandbox import EgressProxy, NetworkPolicy
 from core.harness.permissions import (
     public_files_in_sensitive_locations,
     sensitive_locations,
@@ -89,9 +95,13 @@ def _is_wsl_launcher(path: str) -> bool:
     )
 
 
-@lru_cache(maxsize=1)
 def _probe_shell() -> str:
-    """Best executable shell for this platform, probed once per process."""
+    """Best executable shell for this platform.
+
+    Not cached: PATH can change between commands, and a cached *missing*
+    answer would keep failing after the user installs Git for Windows. The
+    probe is two ``which`` calls.
+    """
     if os.name != "nt":
         return _POSIX_SHELL
     # Prefer the bash that ships beside Git for Windows' cmd directory: it is
@@ -107,10 +117,13 @@ def _probe_shell() -> str:
         found = shutil.which(candidate)
         if found and not _is_wsl_launcher(found):
             return found
-    # Nothing usable found. Keep the POSIX default rather than silently
-    # substituting a different shell language: the failure then surfaces at the
-    # spawn site with the offending path in the message.
-    return _POSIX_SHELL
+    # Nothing usable found. Raise rather than silently substituting a
+    # different shell language: BashTool turns this into an actionable error
+    # that names Git for Windows instead of a bare WinError.
+    raise FileNotFoundError(
+        "Git for Windows bash not found; install Git for Windows "
+        "(https://git-scm.com/download/win) to run shell commands"
+    )
 
 
 def default_shell() -> str:
@@ -142,25 +155,41 @@ class SandboxPolicy:
 
     writable_roots: tuple[str, ...] = ()
     allow_network: bool = False
+    #: Hosts the Windows egress proxy may reach when ``allow_network`` is true;
+    #: empty means "any host". ``denied_domains`` always wins.
+    allowed_domains: tuple[str, ...] = ()
+    denied_domains: tuple[str, ...] = ()
     unreadable: tuple[str, ...] = ()
     readable: tuple[str, ...] = ()
     read_only_roots: tuple[str, ...] = ()
 
     @classmethod
     def for_workspace(
-        cls, workspace: str | os.PathLike[str], *, allow_network: bool = False
+        cls,
+        workspace: str | os.PathLike[str],
+        *,
+        allow_network: bool = False,
+        allowed_domains: tuple[str, ...] = (),
+        denied_domains: tuple[str, ...] = (),
     ) -> SandboxPolicy:
         root = os.path.abspath(str(workspace))
         return cls(
             writable_roots=(root,),
             allow_network=allow_network,
+            allowed_domains=tuple(allowed_domains),
+            denied_domains=tuple(denied_domains),
             unreadable=sensitive_locations(),
             readable=public_files_in_sensitive_locations(),
         )
 
     @classmethod
     def read_only_workspace(
-        cls, workspace: str | os.PathLike[str], *, allow_network: bool = False
+        cls,
+        workspace: str | os.PathLike[str],
+        *,
+        allow_network: bool = False,
+        allowed_domains: tuple[str, ...] = (),
+        denied_domains: tuple[str, ...] = (),
     ) -> SandboxPolicy:
         """A command that may inspect ``workspace`` but not change it.
 
@@ -169,6 +198,8 @@ class SandboxPolicy:
         """
         return cls(
             allow_network=allow_network,
+            allowed_domains=tuple(allowed_domains),
+            denied_domains=tuple(denied_domains),
             unreadable=sensitive_locations(),
             readable=public_files_in_sensitive_locations(),
             read_only_roots=(os.path.abspath(str(workspace)),),
@@ -528,8 +559,11 @@ class WrappedCommand:
     ``placeholders`` are the empty directories holding bwrap's mounts.
     ``watched`` is a project config file that did not exist: one that does
     after the command was made by it (bwrap could not stop that), and is set
-    aside before DeepCode would load it. Callers run :meth:`cleanup` after
-    the command.
+    aside before DeepCode would load it. ``extra_env`` is the sandbox's
+    contribution to the child environment (the Windows egress proxy);
+    callers must merge it *after* their own scrubbing. ``proxy`` is the live
+    egress proxy the Windows backend started for this command; cleanup stops
+    it. Callers run :meth:`cleanup` after the command.
     """
 
     argv: list[str]
@@ -537,6 +571,7 @@ class WrappedCommand:
     extra_env: dict[str, str] = field(default_factory=dict)
     placeholders: list[str] = field(default_factory=list)
     watched: list[str] = field(default_factory=list)
+    proxy: EgressProxy | None = field(default=None, repr=False)
 
     def cleanup(self) -> None:
         for path in self.placeholders:
@@ -553,6 +588,24 @@ class WrappedCommand:
                     "A sandboxed command created {}; set aside as {}", path, aside
                 )
         self.watched = []
+        proxy, self.proxy = self.proxy, None
+        if proxy is not None:
+            proxy.stop()
+        self.extra_env = {}
+
+
+def _windows_network_gate_needed(policy: SandboxPolicy) -> bool:
+    """Whether the Job Object backend must start the egress proxy.
+
+    An open network with no domain rules needs no gate; anything else (deny
+    network, allow-list, deny-list) is enforced through the proxy.
+    """
+
+    return (
+        not policy.allow_network
+        or bool(policy.allowed_domains)
+        or bool(policy.denied_domains)
+    )
 
 
 def wrap_argv_command(
@@ -639,10 +692,43 @@ def wrap_argv_command(
         # 2026-09-27, the ``-m`` form died with
         # ``ModuleNotFoundError: No module named 'core'`` from any cwd outside
         # the checkout; the absolute path resolves from anywhere.
+        #
+        # Windows has no in-kernel network fence here (a Job Object does not
+        # gate sockets). When the policy denies or filters egress, start the
+        # loopback filtering proxy and hand it to the child through the proxy
+        # variables. If it cannot start, fail closed: running the command
+        # unfenced would silently discard the policy.
+        proxy: EgressProxy | None = None
+        extra_env: dict[str, str] = {}
+        if _windows_network_gate_needed(policy):
+            proxy = EgressProxy(
+                NetworkPolicy(
+                    allow_network=policy.allow_network,
+                    allowed_domains=policy.allowed_domains,
+                    denied_domains=policy.denied_domains,
+                )
+            )
+            try:
+                proxy.start()
+            except OSError as exc:
+                raise OSError(
+                    "Windows network sandbox could not start its egress filter "
+                    f"({exc}); refusing to run with the network unfenced"
+                ) from exc
+            extra_env = proxy.environment()
         argv = [*script_command(_WINDOWS_JOB_LAUNCHER), "--", *inner_argv]
-        return WrappedCommand(argv=argv, backend=backend)
+        return WrappedCommand(
+            argv=argv, backend=backend, extra_env=extra_env, proxy=proxy
+        )
 
     return WrappedCommand(argv=list(inner_argv), backend="none")
+
+
+def _shell_command_argv(command: str, shell: str) -> list[str]:
+    """Build the shell argv, using cmd.exe's slash switch on Windows."""
+
+    switch = "/c" if Path(shell).name.lower() in {"cmd", "cmd.exe"} else "-c"
+    return [shell, switch, command]
 
 
 def wrap_shell_command(
@@ -662,7 +748,10 @@ def wrap_shell_command(
     specific interpreter (the sandbox design notes say the shell path is part of
     the argv contract, so tests and non-POSIX callers may want it explicit).
     """
-    return wrap_argv_command([shell or default_shell(), "-c", command], policy)
+    return wrap_argv_command(
+        _shell_command_argv(command, shell or default_shell()),
+        policy,
+    )
 
 
 def sandbox_available() -> bool:
@@ -696,6 +785,22 @@ def sandbox_enabled(configured: bool | None = None) -> bool:
 #: `2026-11-15-embracethered-automode-study.md` (P1-3).
 SANDBOX_NO_NETWORK_ENV_VAR = "DEEPCODE_SANDBOX_NO_NETWORK"
 
+#: Windows-only domain rules for the loopback egress proxy, comma or semicolon
+#: separated. ``ALLOWED`` is an allow-list (empty = any host); ``DENIED`` always
+#: wins. Malformed entries are ignored by the hostname matcher (they can only
+#: deny, never widen).
+SANDBOX_ALLOW_DOMAINS_ENV_VAR = "DEEPCODE_SANDBOX_ALLOWED_DOMAINS"
+SANDBOX_DENY_DOMAINS_ENV_VAR = "DEEPCODE_SANDBOX_DENIED_DOMAINS"
+
+
+def _env_domains(name: str) -> tuple[str, ...]:
+    raw = os.environ.get(name, "")
+    if not raw.strip():
+        return ()
+    return tuple(
+        part for part in (item.strip() for item in raw.replace(";", ",").split(",")) if part
+    )
+
 
 def sandbox_network_allowed() -> bool:
     """Resolve the egress default for sandboxed commands.
@@ -715,6 +820,8 @@ def build_exec_command(
     argv: list[str] | None = None,
     workspace: str | os.PathLike[str],
     allow_network: bool | None = None,
+    allowed_domains: tuple[str, ...] | None = None,
+    denied_domains: tuple[str, ...] | None = None,
     shell: str | None = None,
     enabled: bool | None = None,
     read_only: bool = False,
@@ -733,6 +840,12 @@ def build_exec_command(
     ready-position switch for operators who want egress closed — and an
     explicit ``True``/``False`` still wins over both.
 
+    ``allowed_domains`` / ``denied_domains`` feed the Windows loopback egress
+    proxy (deny wins; an empty allow-list admits any host when the network is
+    open). Left as ``None`` they come from
+    ``DEEPCODE_SANDBOX_ALLOWED_DOMAINS`` / ``DEEPCODE_SANDBOX_DENIED_DOMAINS``.
+    Other backends have no domain-level control and ignore them.
+
     ``shell`` defaults to :func:`default_shell` — resolved rather than assumed,
     because a hard-coded ``/bin/bash`` cannot be spawned by native Windows
     Python (see the module-level note). It is resolved once here so both the
@@ -748,11 +861,25 @@ def build_exec_command(
 
     resolved_shell = shell or default_shell()
 
+    resolved_allowed = (
+        _env_domains(SANDBOX_ALLOW_DOMAINS_ENV_VAR)
+        if allowed_domains is None
+        else tuple(allowed_domains)
+    )
+    resolved_denied = (
+        _env_domains(SANDBOX_DENY_DOMAINS_ENV_VAR)
+        if denied_domains is None
+        else tuple(denied_domains)
+    )
+
     if read_only:
         if not fences_writes():
             raise OSError("no sandbox here can keep the workspace read-only")
         policy = SandboxPolicy.read_only_workspace(
-            workspace, allow_network=allow_network
+            workspace,
+            allow_network=allow_network,
+            allowed_domains=resolved_allowed,
+            denied_domains=resolved_denied,
         )
         if command is not None:
             return wrap_shell_command(command, policy, shell=resolved_shell)
@@ -764,7 +891,9 @@ def build_exec_command(
     effective_enabled = sandbox_enabled() if enabled is None else enabled
     if not effective_enabled:
         bare = (
-            [resolved_shell, "-c", command] if command is not None else list(argv or [])
+            _shell_command_argv(command, resolved_shell)
+            if command is not None
+            else list(argv or [])
         )
         return WrappedCommand(argv=bare, backend="disabled")
 
@@ -773,7 +902,12 @@ def build_exec_command(
     effective_network = (
         sandbox_network_allowed() if allow_network is None else allow_network
     )
-    policy = SandboxPolicy.for_workspace(workspace, allow_network=effective_network)
+    policy = SandboxPolicy.for_workspace(
+        workspace,
+        allow_network=effective_network,
+        allowed_domains=resolved_allowed,
+        denied_domains=resolved_denied,
+    )
     if command is not None:
         return wrap_shell_command(command, policy, shell=resolved_shell)
     return wrap_argv_command(list(argv or []), policy)
@@ -803,6 +937,7 @@ def describe_backend() -> str:
     return {
         "seatbelt": "macOS seatbelt (sandbox-exec)",
         "bwrap": "Linux bubblewrap (bwrap)",
-        "job": "Windows Job Object (process-tree isolation)",
+        "job": "Windows Job Object (process-tree isolation; loopback egress "
+        "proxy when the network is off or filtered)",
         "none": "no sandbox (degraded: approval-first)",
     }[backend]

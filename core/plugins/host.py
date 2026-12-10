@@ -19,11 +19,13 @@ from core.plugins.domain import (
     PluginSnapshot,
     PluginValidationError,
 )
+from core.plugins.claude_mcp import load_claude_plugin_mcp
 from core.plugins.formats.agent_plugins_v1 import (
     MCP_RESOURCE,
     PLUGIN_MANIFEST_RESOURCE,
     SKILLS_RESOURCE,
 )
+from core.plugins.formats.claude_plugin import CLAUDE_PLUGIN_SCHEMA
 from core.plugins.mcp import (
     load_agent_plugin_mcp,
     plugin_policy_key,
@@ -131,10 +133,13 @@ class LocalPluginHost:
             component = plugin.package.component(PluginComponentKind.MCP)
             if component is None or component.status is not PluginComponentStatus.READY:
                 continue
-            parsed = load_agent_plugin_mcp(
-                plugin.root,
-                plugin_schema=plugin.package.schema,
-            )
+            if plugin.package.schema == CLAUDE_PLUGIN_SCHEMA:
+                parsed = load_claude_plugin_mcp(plugin.root)
+            else:
+                parsed = load_agent_plugin_mcp(
+                    plugin.root,
+                    plugin_schema=plugin.package.schema,
+                )
             if parsed.fatal:
                 logger.warning(
                     "Plugin '%s' MCP component changed after discovery; skipped",
@@ -299,17 +304,12 @@ class LocalPluginHost:
             registrations = self.registry.list()
         except ValueError as exc:
             return (registry_token, type(exc).__name__, str(exc))
-        fixed_resources = (
-            PLUGIN_MANIFEST_RESOURCE,
-            SKILLS_RESOURCE,
-            MCP_RESOURCE,
-        )
         packages = tuple(
             (
                 registration.installation_id,
                 tuple(
-                    _stat_token(registration.source.path / resource.value)
-                    for resource in fixed_resources
+                    _stat_token(registration.source.path / resource)
+                    for resource in _watch_resources(registration.source.path)
                 ),
             )
             for registration in registrations
@@ -322,6 +322,23 @@ class LocalPluginHost:
                 self.poll_once()
             except Exception:
                 logger.warning("Unable to refresh local Plugins", exc_info=True)
+
+
+def _watch_resources(root: Path) -> tuple[str, ...]:
+    if (root / ".claude-plugin" / "plugin.json").exists():
+        return (
+            ".claude-plugin/plugin.json",
+            "commands",
+            "agents",
+            "skills",
+            "hooks/hooks.json",
+            ".mcp.json",
+        )
+    return (
+        PLUGIN_MANIFEST_RESOURCE.value,
+        SKILLS_RESOURCE.value,
+        MCP_RESOURCE.value,
+    )
 
 
 def _stat_token(path: Path) -> tuple[str, int | None, int | None]:

@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from core.application import DeepCodeApplication
-from core.application.errors import ConflictError
+from core.application.errors import ConflictError, InvalidArgumentError
 from core.application.turn_service import (
     TurnTransactionContext,
     TurnTransactionContribution,
@@ -1593,3 +1593,37 @@ def test_application_close_drains_running_and_queued_turns(tmp_path: Path) -> No
         assert "turn.recovered" not in event_types
     finally:
         reopened.close()
+
+
+def test_image_turn_is_refused_at_admission_when_model_is_text_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A text-only model must not be sent an image and then retried blind.
+
+    The provider used to accept the request, 400 on the image, strip it and
+    retry — a doomed round-trip the user pays for. Admission now refuses the
+    turn before it is persisted, naming the model and the remedy.
+    """
+    application, thread_id = _application(tmp_path, ScriptedFactory())
+    llm = application.turns.llm_configuration
+    original_resolve = llm.resolve
+
+    def text_only_resolve(workspace, selection):
+        profile = original_resolve(workspace, selection)
+        return replace(
+            profile,
+            model_id="deepseek-v4-pro",
+            input_modalities=("text",),
+        )
+
+    monkeypatch.setattr(llm, "resolve", text_only_resolve)
+    try:
+        with pytest.raises(InvalidArgumentError, match="does not accept image input"):
+            application.turns.start(
+                thread_id,
+                prompt="what is in this picture?",
+                images=("data:image/png;base64,AAAA",),
+            )
+        assert application.turns.list_for_thread(thread_id) == ()
+    finally:
+        application.close()

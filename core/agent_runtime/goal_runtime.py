@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
@@ -180,6 +181,10 @@ class GoalRuntimeRouter:
         # retrying the same claim; cleared on success, auto-block, and every
         # (re)configuration. Process memory only: a restart starts over.
         self._rejections: dict[str, _Rejections] = {}
+        # Replayable pins of judged completion claims; None = do not record.
+        # A pin is a digest, never the reviewer's prose (see
+        # ``core.agent_runtime.evidence_pin``).
+        self._pin_ledger: Any | None = None
 
     def configure(self, handler: GoalRuntimeHandler) -> None:
         with self._lock:
@@ -217,6 +222,25 @@ class GoalRuntimeRouter:
 
         with self._lock:
             self._running_work = count
+
+    def configure_evidence_pins(self, path: str | Path | None) -> None:
+        """Record a replayable pin for every judged completion claim.
+
+        ``None`` disables the ledger (the default for a router nobody
+        configured). Writing a pin is best effort: a broken or unwritable
+        ledger must never change a Goal decision, so failures are logged and
+        the review still stands.
+        """
+
+        if path is None:
+            with self._lock:
+                self._pin_ledger = None
+            return
+        from core.agent_runtime.evidence_pin import PinLedger
+
+        ledger = PinLedger(path)
+        with self._lock:
+            self._pin_ledger = ledger
 
     def activate(self, context: GoalRuntimeContext) -> None:
         with self._lock:
@@ -284,6 +308,7 @@ class GoalRuntimeRouter:
                 }
 
         verdict = None
+        claim: GoalCompletionRequest | None = None
         if status == "complete" and verifier is not None:
             from core.agent_runtime.goal_verifier import (
                 GoalVerdict,
@@ -345,6 +370,7 @@ class GoalRuntimeRouter:
                         verdict=verdict,
                     ),
                 )
+                self._pin(context, claim, verdict)
             if not verdict.confirmed:
                 # Charged first, so the rejection can say when the review
                 # used up the budget.
@@ -415,6 +441,46 @@ class GoalRuntimeRouter:
             handler.record_verification_tokens(context, tokens)
         except Exception:
             logger.exception("completion review tokens were not charged")
+
+    def _pin(
+        self,
+        context: GoalRuntimeContext,
+        claim: GoalCompletionRequest | None,
+        verdict: GoalVerdict,
+    ) -> None:
+        """Keep a replayable digest of a judged claim; never hides the decision."""
+
+        with self._lock:
+            ledger = self._pin_ledger
+        if ledger is None or claim is None:
+            return
+        try:
+            from core.agent_runtime.evidence_pin import (
+                EvidenceSubject,
+                pin_completion,
+            )
+
+            runs = verdict.check_runs or claim.check_runs
+            subject = EvidenceSubject(
+                objective=claim.objective,
+                requirements=tuple(
+                    (entry.requirement, entry.finding) for entry in verdict.requirements
+                ),
+                checks=tuple(
+                    (run.command, run.exit_code) for run in runs if run.command
+                ),
+            )
+            ledger.append(
+                pin_completion(
+                    goal_id=context.goal_id,
+                    subject=subject,
+                    confirmed=verdict.confirmed,
+                    stage=verdict.stage,
+                    thread_id=context.thread_id,
+                )
+            )
+        except Exception:
+            logger.exception("a completion evidence pin was not kept")
 
     def _goal_still_open(
         self,

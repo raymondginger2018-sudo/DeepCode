@@ -40,6 +40,8 @@ class _FoldedOutcome:
     block_reason: str | None = None
     additional_contexts: list[str] = field(default_factory=list)
     updated_input: dict[str, Any] | None = None
+    ask: bool = False
+    ask_reason: str | None = None
     system_messages: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -53,6 +55,10 @@ class PreToolUseOutcome:
     block_reason: str | None = None
     additional_contexts: list[str] = field(default_factory=list)
     updated_input: dict[str, Any] | None = None
+    # A hook requested human confirmation. The runner forces its ordinary
+    # approval path to ``ask`` so an engine ``allow`` cannot skip it.
+    ask: bool = False
+    ask_reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -104,6 +110,12 @@ class HooksEngine:
         self._session_id = session_id
         self._model = model
         self._permission_mode = permission_mode
+        # Set by the session once its provider is available: model-backed
+        # ``prompt`` / ``agent`` handlers run through this callable.
+        self._prompt_runner: Any | None = None
+        # Fire-and-forget hook tasks (``"async": true``). Held so the event loop
+        # never garbage-collects a running task; discarded on completion.
+        self._background_tasks: set[asyncio.Task[Any]] = set()
 
     @classmethod
     def discover(
@@ -148,6 +160,10 @@ class HooksEngine:
         )
         return engine, result.warnings
 
+    def set_prompt_runner(self, runner: Any | None) -> None:
+        """Attach the session's model callable for ``prompt``/``agent`` hooks."""
+        self._prompt_runner = runner
+
     def has_event(self, event_name: str) -> bool:
         return any(h.event_name == event_name for h in self._handlers)
 
@@ -168,6 +184,8 @@ class HooksEngine:
             block_reason=folded.block_reason,
             additional_contexts=folded.additional_contexts,
             updated_input=None if folded.block else folded.updated_input,
+            ask=folded.ask and not folded.block,
+            ask_reason=folded.ask_reason,
         )
 
     async def run_post_tool_use(
@@ -230,6 +248,28 @@ class HooksEngine:
         payload = {"hook_event_name": "Stop", "stop_hook_active": stop_hook_active}
         folded = await self._dispatch("Stop", None, payload)
         return StopOutcome(block=folded.block, block_reason=folded.block_reason)
+
+    async def run_notification(
+        self,
+        message: str,
+        *,
+        title: str = "",
+        notification_type: str = "general",
+    ) -> ContextOutcome:
+        """Fire-and-observe notification hook (approval waiting, idle, …).
+
+        The notification type doubles as the matcher input, matching Claude's
+        ``permission_prompt`` / ``idle_prompt`` matchers. A notification hook
+        cannot block anything; context is surfaced only for parity.
+        """
+        payload = {
+            "hook_event_name": "Notification",
+            "message": message,
+            "title": title,
+            "notification_type": notification_type,
+        }
+        folded = await self._dispatch("Notification", notification_type, payload)
+        return ContextOutcome(additional_contexts=folded.additional_contexts)
 
     async def run_pre_compact(self, trigger: str = "auto") -> ContextOutcome:
         """Before a summarization pass. A ``block`` (continue:false) asks to skip
@@ -344,8 +384,34 @@ class HooksEngine:
         payload_json = json.dumps(payload)
         completions: list[tuple[tuple[int, int], HandlerDecision]] = []
 
+        # Async handlers never participate in the fold: their verdict would
+        # arrive after the event was already decided. Start them and move on —
+        # this is what keeps an observational hook (index writers, telemetry)
+        # off the tool-call critical path.
+        sync_selected = [h for h in selected if not h.async_]
+        for handler in selected:
+            if handler.async_:
+                self._start_background(handler, payload_json)
+
         async def _run_one(handler: Handler) -> None:
-            result = await run_command(handler, payload_json, self._cwd)
+            if handler.handler_type == "command":
+                result = await run_command(handler, payload_json, self._cwd)
+            elif self._prompt_runner is None:
+                completions.append(
+                    (
+                        (-handler.priority, handler.display_order),
+                        HandlerDecision(
+                            status="failed",
+                            error=(
+                                f"{handler.handler_type} hook has no model runner "
+                                "attached in this session"
+                            ),
+                        ),
+                    )
+                )
+                return
+            else:
+                result = await self._prompt_runner(handler, payload_json)
             if os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
                 "1",
                 "true",
@@ -375,17 +441,76 @@ class HooksEngine:
             "on",
         }
         _t0 = time.monotonic() if _perf_enabled else 0.0
-        await asyncio.gather(*(_run_one(h) for h in selected))
+        await asyncio.gather(*(_run_one(h) for h in sync_selected))
         if _perf_enabled:
             from loguru import logger as _perf_logger
 
             _perf_logger.info(
                 "perf-hook-event event={} handlers={} total_s={}",
                 event_name,
-                len(selected),
+                len(sync_selected),
                 round(time.monotonic() - _t0, 3),
             )
         return completions
+
+    def _start_background(self, handler: Handler, payload_json: str) -> None:
+        task = asyncio.create_task(self._run_background(handler, payload_json))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _run_background(self, handler: Handler, payload_json: str) -> None:
+        """Run one fire-and-forget hook; failures are logged, never raised."""
+        try:
+            if handler.handler_type == "command":
+                result = await run_command(handler, payload_json, self._cwd)
+            elif self._prompt_runner is not None:
+                result = await self._prompt_runner(handler, payload_json)
+            else:
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - a hook must not crash the session
+            from loguru import logger as _logger
+
+            _logger.warning(
+                "async hook failed: event={} command={} error={}",
+                handler.event_name,
+                handler.command,
+                exc,
+            )
+            return
+        if os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            from loguru import logger as _perf_logger
+
+            _perf_logger.info(
+                "perf-hook-async event={} order={} command={} duration_ms={}",
+                handler.event_name,
+                handler.display_order,
+                handler.command,
+                result.duration_ms,
+            )
+
+    async def wait_for_background(self, timeout: float | None = None) -> None:
+        """Wait for in-flight async hooks (clean shutdown and tests).
+
+        Best-effort: with ``timeout`` set, remaining tasks are abandoned rather
+        than delaying shutdown indefinitely.
+        """
+        if not self._background_tasks:
+            return
+        pending = asyncio.gather(*self._background_tasks, return_exceptions=True)
+        if timeout is None:
+            await pending
+            return
+        try:
+            await asyncio.wait_for(pending, timeout)
+        except asyncio.TimeoutError:
+            pass
 
     async def _dispatch(
         self, event_name: str, matcher_input: str | None, payload_fields: dict
@@ -416,6 +541,9 @@ class HooksEngine:
                 continue
             if decision.additional_context:
                 folded.additional_contexts.append(decision.additional_context)
+            if decision.ask and not folded.ask:
+                folded.ask = True
+                folded.ask_reason = decision.ask_reason
             if decision.block and not folded.block:
                 folded.block = True
                 folded.block_reason = decision.block_reason

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import threading
+import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from enum import StrEnum
@@ -30,11 +31,12 @@ from core.skills.provider import (
     SkillListQuery,
     SkillReadRequest,
     SkillReadResult,
-    SkillSearchRequest,
     SkillSearchMatch,
+    SkillSearchRequest,
     SkillSearchResult,
 )
 from core.skills.roots import discover_skill_roots
+from core.unicode_guard import strip_instruction_chars
 
 SKILL_FILENAME = "SKILL.md"
 MAX_SKILL_BYTES = 64 * 1024
@@ -44,6 +46,11 @@ MAX_AGENT_SKILL_COMPATIBILITY_CHARS = 500
 MAX_ALLOWED_TOOLS = 128
 MAX_CATALOG_WARNINGS = 100
 MAX_CATALOG_ENTRIES = 256
+# How long a verified catalog may be reused without re-walking the Skill tree.
+# The application monitor re-checks the change token on its own cadence (0.5s)
+# and invalidates on a real change, so a Turn normally finds a fresh token and
+# skips the walk; this window bounds staleness when no monitor is running.
+_CATALOG_RECHECK_SECONDS = 0.75
 
 _FRONTMATTER_RE = re.compile(r"^---[ \t]*\r?\n(.*?)\r?\n---[ \t]*\r?\n", re.DOTALL)
 _TEXT_MENTION_RE = re.compile(
@@ -327,9 +334,25 @@ class LocalSkillProvider:
         self._lock = threading.RLock()
         self._signature: tuple[Any, ...] | None = None
         self._catalog: SkillCatalog | None = None
+        self._verified_at: float | None = None
 
     def list(self, query: SkillListQuery) -> SkillCatalog:
         disabled = self.disabled_loader()
+        with self._lock:
+            # ``_verified_at`` is only advanced by the application monitor's
+            # change-token poll (see ``skill_change_token``): that poll walks
+            # the tree itself, so a Turn that arrives right after one may trust
+            # the catalog it just confirmed. Without a monitor this window
+            # never opens and every ``list`` keeps its original walk-and-check
+            # semantics (an edit applies to the very next Turn).
+            if (
+                not query.force
+                and self._catalog is not None
+                and self._signature is not None
+                and self._verified_at is not None
+                and time.monotonic() - self._verified_at < _CATALOG_RECHECK_SECONDS
+            ):
+                return self._catalog
         signature = (*self._filesystem_signature(), tuple(sorted(disabled)))
         with self._lock:
             if (
@@ -447,14 +470,23 @@ class LocalSkillProvider:
     def invalidate(self) -> None:
         with self._lock:
             self._signature = None
+            self._verified_at = None
 
     def skill_change_token(self) -> object:
         """Return the catalog-affecting filesystem and policy fingerprint."""
 
-        return (
+        token = (
             *self._filesystem_signature(),
             tuple(sorted(self.disabled_loader())),
         )
+        with self._lock:
+            # The monitor polls this token on its own cadence, which re-walks
+            # the tree anyway. When its fresh scan matches the signature the
+            # cached catalog was built from, mark the catalog verified so
+            # Turns can reuse it without walking the tree themselves.
+            if self._signature is not None and token == self._signature:
+                self._verified_at = time.monotonic()
+        return token
 
     def _filesystem_signature(self) -> tuple[Any, ...]:
         values: list[Any] = []
@@ -579,6 +611,11 @@ def read_skill_candidate(
             revision_payload += b"\0agents/openai.yaml\0" + metadata_payload
         revision = f"sha256:{hashlib.sha256(revision_payload).hexdigest()}"
         text = payload.decode("utf-8")
+        # A Skill is model-visible input: strip invisible instruction carriers
+        # (Unicode Tag block, bidi controls) before the text becomes
+        # instructions. The revision still hashes the raw bytes, so a tampered
+        # file remains distinguishable even after sanitization.
+        text, stripped = strip_instruction_chars(text)
         name, description, instructions, allowed_tools, tool_warnings = _parse_text(
             text,
             fallback_name=fallback_name,
@@ -603,7 +640,21 @@ def read_skill_candidate(
             byte_size=byte_size,
             metadata=replace(
                 metadata,
-                warnings=(*metadata.warnings, *tool_warnings),
+                warnings=(
+                    *metadata.warnings,
+                    *tool_warnings,
+                    *(
+                        (
+                            (
+                                "SKILL.md contained "
+                                f"{stripped} invisible instruction code point(s) "
+                                "(Unicode Tag/bidi); removed before use"
+                            ),
+                        )
+                        if stripped
+                        else ()
+                    ),
+                ),
             ),
         )
     except (OSError, ValueError) as exc:

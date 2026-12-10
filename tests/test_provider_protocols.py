@@ -491,10 +491,15 @@ async def test_anthropic_wire_keeps_selected_key_and_capability_overrides(
             headers = {
                 name.lower(): value for name, value in seen[0]["headers"].items()
             }
+            # The explicit key wins over the ambient ANTHROPIC_AUTH_TOKEN. Newer
+            # SDKs send an API key as ``Authorization: Bearer``; older ones send
+            # ``x-api-key``. Either wire form is fine, but the ambient token must
+            # never appear.
             assert (
-                headers["x-api-key"] == "selected-key"
-                and "authorization" not in headers
+                headers.get("x-api-key") == "selected-key"
+                or headers.get("authorization") == "Bearer selected-key"
             )
+            assert "ambient-must-not-be-used" not in str(headers)
             assert "thinking" not in seen[0]["body"]
             assert ("temperature" in seen[0]["body"]) == (
                 temperature_override is not False
@@ -681,5 +686,105 @@ async def test_auto_reasoning_temperature_compatibility(
         assert reply.content == "OK"
         assert len(bodies) == 1
         assert ("temperature" in bodies[0]) is has_temperature
+    finally:
+        await provider._client.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_announces_tool_call_before_response_finishes(monkeypatch):
+    """The runner may start a read-only call as soon as its args parse."""
+
+    class ToolStream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            chunks = [
+                {
+                    "id": "c",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "plain",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "slow_read",
+                                            "arguments": "",
+                                        },
+                                    }
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                {
+                    "id": "c",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "plain",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [
+                                    {
+                                        "index": 0,
+                                        "function": {"arguments": '{"x":1}'},
+                                    }
+                                ]
+                            },
+                            "finish_reason": None,
+                        }
+                    ],
+                },
+                {
+                    "id": "c",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "plain",
+                    "choices": [
+                        {"index": 0, "delta": {}, "finish_reason": "tool_calls"}
+                    ],
+                },
+            ]
+            for chunk in chunks:
+                yield f"data: {json.dumps(chunk)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+        async def aclose(self):
+            return None
+
+    def handler(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=ToolStream(),
+        )
+
+    mock_sdk(monkeypatch, handler)
+    provider = OpenAICompatProvider(
+        api_key="test-key",
+        api_base="https://gateway.example/v1",
+        default_model="plain",
+        protocol="openai_chat",
+    )
+    announced = []
+
+    async def ready(call):
+        announced.append((call.id, call.name, call.arguments))
+
+    try:
+        result = await provider.chat_stream_with_retry(
+            [{"role": "user", "content": "go"}], on_tool_call_ready=ready
+        )
+        assert announced == [("call_1", "slow_read", {"x": 1})]
+        assert [(call.id, call.name, call.arguments) for call in result.tool_calls] == [
+            ("call_1", "slow_read", {"x": 1})
+        ]
     finally:
         await provider._client.close()

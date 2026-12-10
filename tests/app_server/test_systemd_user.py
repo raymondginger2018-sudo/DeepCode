@@ -35,7 +35,9 @@ def test_systemd_registration_escapes_values_and_preserves_manual_lifetime(
     assert not any(args and args[0] == "start" for args in calls)
     assert "ExecStart=:" in manager.path.read_text()
     assert "Restart=on-failure" in manager.path.read_text()
-    assert manager.path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        # POSIX permission bits only: Windows has no 0o600 file mode.
+        assert manager.path.stat().st_mode & 0o777 == 0o600
     manager.start(port=3081)
     assert ("start", manager.label) in calls
     assert not any("--system" in args for args in calls)

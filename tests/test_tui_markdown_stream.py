@@ -278,11 +278,18 @@ def test_a_wrapped_list_item_or_quote_hangs_under_its_text():
 def test_headings_and_rules_keep_the_terminal_width():
     renderer, output = _renderer(width=40)
     _stream(renderer, "# Title\n\n---\n\n> ## Quoted heading\n")
-    title, rule, quoted = [line for line in _lines(output) if line]
-    # Rich centres a title and draws a rule across the width it is given.
-    assert title == "Title".center(40).rstrip()
+    top, title, bottom, rule, bar, quoted = [
+        line for line in _lines(output) if line
+    ]
+    # Rich 13 frames a level-1 heading in a full-width panel and centres the
+    # quoted heading in the room left by its bar; both fill the width the
+    # renderer gives them.
+    assert top == "┌" + "─" * 38 + "┐"
+    assert title == "│" + "Title".center(38) + "│"
+    assert bottom == "└" + "─" * 38 + "┘"
     assert len(rule) == 40 and set(rule) <= {"-", "─"}
-    assert quoted == "▌ Quoted heading"
+    assert bar == "▌"
+    assert quoted == "▌" + "Quoted heading".center(38).rstrip()
 
 
 def test_the_line_being_written_wraps_by_the_same_rule():

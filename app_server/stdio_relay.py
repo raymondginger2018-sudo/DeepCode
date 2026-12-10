@@ -92,7 +92,12 @@ def serve_relay(files: ServiceFiles, source: BinaryIO, sink: BinaryIO) -> int:
             client.connect(params, start=True), loop
         )
         try:
-            return future.result(timeout=40)
+            # `start=True` may have to boot the service first: cold start walks
+            # the sessions tree and re-applies Windows ACLs (25-90s measured,
+            # cli.service_cli._START_READY_TIMEOUT allows up to 240s). A short
+            # cap here made INK fail with "Service connection timed out" when
+            # launched while the kernel was still starting.
+            return future.result(timeout=250)
         except concurrent.futures.TimeoutError:
             future.cancel()
             raise RpcError(

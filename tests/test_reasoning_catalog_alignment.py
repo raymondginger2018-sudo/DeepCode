@@ -123,6 +123,27 @@ def test_capabilities_travel_with_the_rest_of_the_model_row() -> None:
 
 
 @pytest.mark.parametrize(
+    "model_id", ["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"]
+)
+def test_deepseek_v4_publishes_its_documented_effort_ladder(model_id: str) -> None:
+    """V4 documents low/high/max (Thinking Mode guide), unlike V3's toggle.
+
+    Letting V4 stay a binary switch left the TUI's reasoning step empty, so
+    the one vendor ladder DeepSeek publishes was unselectable.
+    """
+
+    capabilities = infer_reasoning_capabilities(model_id)
+    assert capabilities is not None
+    assert capabilities.supported_efforts == ("low", "high", "max")
+    assert capabilities.default_effort == "high"
+    assert capabilities.mandatory is False
+
+    # V3 keeps the Auto/Off surface.
+    v3 = infer_reasoning_capabilities("deepseek-v3")
+    assert v3 is not None and v3.supported_efforts == ()
+
+
+@pytest.mark.parametrize(
     ("model_id", "context_window"),
     [
         # docs.z.ai/guides/llm/glm-4.6 — 200K in, 128K out.

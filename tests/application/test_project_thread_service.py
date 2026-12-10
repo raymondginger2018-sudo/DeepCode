@@ -32,6 +32,26 @@ def test_project_and_thread_survive_application_restart(tmp_path: Path) -> None:
     assert second.threads.list(project.id) == [thread]
 
 
+def test_thread_start_persists_additional_directories(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    project = application.projects.add(str(workspace), trust_state=TrustState.TRUSTED)
+
+    thread = application.threads.start(
+        project.id,
+        title="Add dirs",
+        additional_directories=(str(shared), "../shared"),
+    )
+
+    session = application.session_store.get_session(thread.id)
+    assert session is not None
+    # Absolute and relative spellings of the same directory collapse to one.
+    assert session.metadata["additional_directories"] == [str(shared.resolve())]
+
+
 def test_adding_same_canonical_project_is_idempotent(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()

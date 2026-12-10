@@ -66,6 +66,8 @@ class AgentSessionFactory(Protocol):
         runtime_input_sink: TurnInputSink | None = None,
         goal_runtime: GoalRuntimeRouter | None = None,
         skill_runtime: SkillRuntime | None = None,
+        session_id: str | None = None,
+        additional_directories: tuple[str, ...] | None = None,
     ) -> AgentSessionPort: ...
 
 
@@ -78,15 +80,29 @@ class ConfiguredAgentSessionFactory:
         default_permission_mode: PermissionMode,
         streaming: bool,
         max_iterations: int | None = None,
+        additional_directories: tuple[str, ...] = (),
     ) -> None:
         self.default_permission_mode = default_permission_mode
         self.streaming = streaming
         self.max_iterations = max_iterations
+        # Process-wide extra write roots (``--add-dir`` in a non-service
+        # client). Per-session values from the canonical Session metadata are
+        # merged on top in ``create``.
+        self.additional_directories = tuple(additional_directories)
         self._plugin_mcp_provider: (
             Callable[[Path], tuple[ResolvedMcpServer, ...]] | None
         ) = None
         self._plugin_revision_provider: Callable[[], str] | None = None
         self._mcp_status_observer: Callable[[str, tuple[Any, ...]], None] | None = None
+        self._user_input_ask_provider: (
+            Callable[[str, str | None, str, list[str] | None], Any] | None
+        ) = None
+        self._process_observer_provider: (
+            Callable[[str, str | None], Callable[..., Any]] | None
+        ) = None
+        self._checkpoint_capture_provider: (
+            Callable[[str, str | None], Callable[[str], None]] | None
+        ) = None
 
     def configure_plugin_mcp(
         self,
@@ -104,6 +120,27 @@ class ConfiguredAgentSessionFactory:
         observer: Callable[[str, tuple[Any, ...]], None],
     ) -> None:
         self._mcp_status_observer = observer
+
+    def configure_user_input_ask(
+        self,
+        provider: Callable[[str, str | None, str, list[str] | None], Any],
+    ) -> None:
+        """Attach the interactive ask channel: (session, turn, question, options)."""
+        self._user_input_ask_provider = provider
+
+    def configure_process_observer(
+        self,
+        provider: Callable[[str, str | None], Callable[..., Any]],
+    ) -> None:
+        """Attach the live bash-process registry: (session, turn) -> start()."""
+        self._process_observer_provider = provider
+
+    def configure_checkpoint_capture(
+        self,
+        provider: Callable[[str, str | None], Callable[[str], None]],
+    ) -> None:
+        """Attach per-turn file capture: (session, turn) -> capture(path)."""
+        self._checkpoint_capture_provider = provider
 
     def create(
         self,
@@ -124,7 +161,13 @@ class ConfiguredAgentSessionFactory:
         skill_runtime: SkillRuntime | None = None,
         agent_preset: AgentPresetSnapshot | None = None,
         project_hook_approval: ProjectHookApproval | None = None,
+        session_id: str | None = None,
+        additional_directories: tuple[str, ...] | None = None,
     ) -> AgentSessionPort:
+        merged_directories: list[str] = []
+        for value in (*self.additional_directories, *(additional_directories or ())):
+            if value not in merged_directories:
+                merged_directories.append(value)
         options: dict[str, Any] = {}
         if self.max_iterations is not None:
             options["max_iterations"] = self.max_iterations
@@ -149,12 +192,75 @@ class ConfiguredAgentSessionFactory:
             if self._plugin_mcp_provider is not None
             else ()
         )
+        ask_user_callback: Any | None = None
+        if self._user_input_ask_provider is not None and session_id is not None:
+            provider = self._user_input_ask_provider
+
+            def _ask_user(
+                question: str, options: list[str] | None = None
+            ) -> Any:
+                turn_id = (
+                    active_turn_id_provider()
+                    if active_turn_id_provider is not None
+                    else None
+                )
+                return provider(session_id, turn_id, question, options)
+
+            ask_user_callback = _ask_user
+
+        process_observer = None
+        if self._process_observer_provider is not None and session_id is not None:
+            process_provider = self._process_observer_provider
+
+            def _process_observer(
+                pid: int, command: str, timeout_seconds: float
+            ) -> Any:
+                turn_id = (
+                    active_turn_id_provider()
+                    if active_turn_id_provider is not None
+                    else None
+                )
+                return process_provider(session_id, turn_id)(
+                    pid, command, timeout_seconds
+                )
+
+            process_observer = _process_observer
+
+        checkpoint_capture = None
+        if self._checkpoint_capture_provider is not None and session_id is not None:
+            capture_provider = self._checkpoint_capture_provider
+            # ``capture_for`` keeps the FIRST snapshot per path, but only within
+            # one closure. Reuse one closure per Turn: a second write to the
+            # same file then cannot append an intermediate state that would be
+            # restored AFTER the original (making undo order-dependent), and a
+            # sub-agent's writes share the parent Turn's snapshots.
+            cached: tuple[str | None, Callable[[str], None]] = (
+                None,
+                lambda _path: None,
+            )
+
+            def _capture_file(path: str) -> None:
+                nonlocal cached
+                turn_id = (
+                    active_turn_id_provider()
+                    if active_turn_id_provider is not None
+                    else None
+                )
+                if cached[0] != turn_id:
+                    cached = (turn_id, capture_provider(session_id, turn_id))
+                cached[1](path)
+
+            checkpoint_capture = _capture_file
+
         session, _resolved_model, _engine = build_agent_session(
             workspace=workspace,
             model=model,
             execution_profile=execution_profile,
             execution_security_profile=execution_security_profile,
             approval_callback=approval_callback,
+            ask_user_callback=ask_user_callback,
+            process_observer=process_observer,
+            checkpoint_capture=checkpoint_capture,
             injection_callback=injection_callback,
             context_note_sink=context_note_sink,
             history_sink=history_sink,
@@ -174,6 +280,7 @@ class ConfiguredAgentSessionFactory:
             provider_cleanup=runtime.aclose,
             project_trusted=True,
             project_hook_approval=project_hook_approval,
+            additional_directories=tuple(merged_directories),
             plugin_mcp_servers=plugin_mcp_servers,
             mcp_status_observer=self._mcp_status_observer,
             **options,
@@ -253,8 +360,9 @@ def _mcp_oauth_signature() -> tuple[str, int, int] | tuple[str, None, None]:
 class DefaultAgentSessionFactory(ConfiguredAgentSessionFactory):
     """Desktop/App Server factory with approval-first behavior when unconfigured."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, additional_directories: tuple[str, ...] = ()) -> None:
         super().__init__(
             default_permission_mode=PermissionMode.DEFAULT,
             streaming=True,
+            additional_directories=additional_directories,
         )

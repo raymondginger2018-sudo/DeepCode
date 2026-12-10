@@ -34,6 +34,9 @@ from core.skills.models import SkillInvocation, SkillSelection
 class UserInput:
     text: str
     skills: tuple[SkillSelection, ...] = ()
+    # Image URLs (data: or http:) attached to this prompt. Delivered to the
+    # model as OpenAI-style image_url content parts beside ``text``.
+    images: tuple[str, ...] = ()
     # Set when the runtime, not a person, wrote ``text`` (a Goal continuation
     # prompt). The history entry carries it as ``context_note`` so nothing
     # downstream quotes the prompt as the user's own words.

@@ -18,9 +18,11 @@ import socket
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import core.schedule.monitor as monitor_module
 from core.network.safe_http import PublicResolver
 from core.schedule.monitor import (
     MAX_DIFF_CHARS,
@@ -98,6 +100,34 @@ def test_script_failure_is_error_not_change() -> None:
     assert outcome.changed is False
     assert outcome.error != ""
     assert "exit code 1" in outcome.error
+
+
+def test_monitor_script_uses_the_platform_sandbox_wrapper(monkeypatch) -> None:
+    observed = {}
+
+    def fake_build(**kwargs):
+        observed.update(kwargs)
+        return SimpleNamespace(
+            argv=["sandboxed-shell", "-c", kwargs["command"]],
+            extra_env={},
+            cleanup=lambda: None,
+        )
+
+    def fake_run(argv, **kwargs):
+        observed["argv"] = argv
+        observed["shell"] = kwargs.get("shell")
+        return SimpleNamespace(returncode=0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(monitor_module, "build_exec_command", fake_build)
+    monkeypatch.setattr(monitor_module.subprocess, "run", fake_run)
+
+    output, error = monitor_module._run_monitor_script("echo ok")
+
+    assert (output, error) == ("ok\n", "")
+    assert observed["enabled"] is True
+    assert observed["allow_network"] is False
+    assert observed["argv"] == ["sandboxed-shell", "-c", "echo ok"]
+    assert observed["shell"] is False
 
 
 def test_missing_source_is_error() -> None:

@@ -25,9 +25,11 @@ None of this is the security boundary. The sandbox is.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import os
 import re
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +41,7 @@ from core.agent_runtime.tools.base import Tool, ToolResult, tool_parameters
 from core.harness.command_guard import python_isolation_hint, screen_all
 from core.harness.env_sanitize import child_env
 from core.harness.sandbox import build_exec_command
+from core.harness.tools.background import get_background_shells
 
 _MAX_OUTPUT_CHARS = 30_000
 _DEFAULT_TIMEOUT = 120
@@ -54,6 +57,77 @@ _INTERACTIVE_SCAFFOLDS: tuple[tuple[str, tuple[str, ...], str], ...] = (
     ("create-react-app", ("--template",), "specify --template to avoid prompts"),
     ("vue create", ("--default", "-d"), "use `vue create -d`"),
 )
+
+
+async def _pump_stdout(proc: asyncio.subprocess.Process, chunks: list[str], handle: Any) -> None:
+    """Read merged stdout/stderr incrementally, notifying the live observer."""
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    stream = proc.stdout
+    if stream is None:
+        return
+    while True:
+        chunk = await stream.read(4096)
+        if not chunk:
+            break
+        text = decoder.decode(chunk)
+        if text:
+            chunks.append(text)
+            if handle is not None:
+                handle.output(text)
+    tail = decoder.decode(b"", final=True)
+    if tail:
+        chunks.append(tail)
+        if handle is not None:
+            handle.output(tail)
+
+
+async def _wait_for_exit(reader: asyncio.Task[None], handle: Any, timeout: float) -> str:
+    """Wait for stdout EOF, the deadline, or a Ctrl+B promotion.
+
+    Returns ``"exit"``, ``"timeout"`` or ``"background"``. With an observer the
+    deadline is mutable: extending it sets ``handle.wake`` and this loop
+    recomputes the remaining time instead of timing out.
+    """
+    if handle is None:
+        done, _ = await asyncio.wait({reader}, timeout=timeout)
+        return "exit" if reader in done else "timeout"
+    while not reader.done():
+        if getattr(handle, "background_requested", False):
+            return "background"
+        remaining = handle.remaining_seconds()
+        if remaining <= 0:
+            return "timeout"
+        waiter = asyncio.ensure_future(handle.wake.wait())
+        background = getattr(handle, "background_event", None)
+        bg_waiter = (
+            asyncio.ensure_future(background.wait())
+            if background is not None
+            else None
+        )
+        try:
+            waiters = {reader, waiter}
+            if bg_waiter is not None:
+                waiters.add(bg_waiter)
+            done, _ = await asyncio.wait(
+                waiters,
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        finally:
+            waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await waiter
+            if bg_waiter is not None:
+                bg_waiter.cancel()
+                with suppress(asyncio.CancelledError):
+                    await bg_waiter
+        if reader in done:
+            return "exit"
+        if bg_waiter is not None and bg_waiter in done:
+            return "background"
+        if waiter in done:
+            handle.wake.clear()
+    return "exit"
 
 
 def _preflight(command: str) -> str | None:
@@ -138,6 +212,15 @@ def _read_manifest(path: Path) -> str:
                 "type": "integer",
                 "description": f"Timeout in seconds (default {_DEFAULT_TIMEOUT}).",
             },
+            "run_in_background": {
+                "type": "boolean",
+                "description": (
+                    "Start the command as a background shell and return its "
+                    "shell_id immediately instead of waiting. Use bash_output to "
+                    "read its output and bash_kill to stop it. Use it for dev "
+                    "servers, watchers, and long builds."
+                ),
+            },
         },
         "required": ["command"],
     }
@@ -151,13 +234,19 @@ class BashTool(Tool):
         *,
         sandbox_enabled: bool | None = None,
         read_only_workspace: bool = False,
+        process_observer: Any | None = None,
+        background_shells: Any | None = None,
     ):
         """``read_only_workspace``: commands may read the workspace but never
         write it, and get no network. Only offer such a tool where
-        ``fences_writes()`` holds."""
+        ``fences_writes()`` holds. ``background_shells`` is the workspace's
+        registry for ``run_in_background`` shells; looked up lazily when
+        omitted."""
         self._workspace = str(workspace)
         self._sandbox_enabled = sandbox_enabled
         self._read_only_workspace = read_only_workspace
+        self._process_observer = process_observer
+        self._background_shells = background_shells
         self._declared_packages: frozenset[str] | None = None
 
     def _known_packages(self) -> frozenset[str]:
@@ -170,6 +259,13 @@ class BashTool(Tool):
     @property
     def name(self) -> str:
         return "bash"
+
+    @property
+    def cancels_siblings_on_error(self) -> bool:
+        # A shell batch usually encodes a dependency chain; a failed command
+        # makes the rest of the batch pointless, and leaving the subprocesses
+        # running wastes the user's machine.
+        return True
 
     @property
     def description(self) -> str:
@@ -185,12 +281,91 @@ class BashTool(Tool):
             return (
                 "Run a bash command with the command sandbox disabled by the "
                 "current Full Access profile. Prefer non-interactive flags; "
-                "large output is truncated with the full output saved to a file."
+                "large output is truncated with the full output saved to a file. "
+                "Set run_in_background to start servers or watchers without "
+                "waiting; read them with bash_output and stop them with "
+                "bash_kill."
             )
         return (
             "Run a bash command in the workspace (sandboxed: writes are fenced "
             "to the workspace). Prefer non-interactive flags; large output is "
-            "truncated with the full output saved to a file."
+            "truncated with the full output saved to a file. Set "
+            "run_in_background to start servers or watchers without waiting; "
+            "read them with bash_output and stop them with bash_kill."
+        )
+
+    async def _promote_to_background(
+        self,
+        *,
+        command: str,
+        proc: asyncio.subprocess.Process,
+        wrapped: Any,
+        reader: asyncio.Task[None],
+        chunks: list[str],
+        handle: Any,
+    ) -> tuple[Any | None, str | None]:
+        """Hand a live foreground process to the background registry.
+
+        Ctrl+B calls this from the tool loop: the foreground reader is
+        stopped, output consumed so far is written to the shell log, and the
+        registry takes ownership of the still-running process. Returns
+        ``(shell, None)`` on success or ``(None, error)`` after terminating
+        the process when the hand-off fails.
+        """
+
+        reader.cancel()
+        with suppress(asyncio.CancelledError):
+            await reader
+        shells = self._background_shells or get_background_shells(self._workspace)
+        try:
+            shell = await shells.adopt(
+                command=command,
+                process=proc,
+                wrapped=wrapped,
+                prefix="".join(chunks),
+            )
+        except (OSError, RuntimeError) as exc:
+            await terminate_process_tree(proc)
+            try:
+                wrapped.cleanup()
+            except Exception:  # noqa: BLE001 - best effort on the failure path
+                pass
+            if handle is not None:
+                handle.finish(None, timed_out=True)
+            return None, f"Error: could not move command to the background: {exc}"
+        if handle is not None:
+            handle.finish(None, timed_out=False)
+        return shell, None
+
+    async def _start_background(self, command: str, wrapped: Any) -> Any:
+        """Hand ``wrapped`` to the workspace registry and return its shell id.
+
+        The registry owns ``wrapped`` from here: it runs ``cleanup`` when the
+        process exits, so the foreground ``finally`` must not see it.
+        """
+        if self._read_only_workspace:
+            wrapped.cleanup()
+            return "Error: a read-only workspace cannot run background shells."
+        shells = self._background_shells or get_background_shells(self._workspace)
+        try:
+            shell = await shells.start(
+                command=command,
+                argv=list(wrapped.argv),
+                cwd=self._workspace,
+                # The registry keeps ``wrapped`` (and with it the Windows
+                # egress proxy) alive until the background process exits.
+                env=child_env(dict(wrapped.extra_env)),
+                wrapped=wrapped,
+            )
+        except (OSError, RuntimeError) as exc:
+            wrapped.cleanup()
+            return f"Error: could not start background shell: {exc}"
+        return ToolResult(
+            f"Started background shell {shell.id} (pid {shell.process.pid}).\n"
+            f"Log: {shell.log_path}\n"
+            f'Read new output with bash_output(shell_id="{shell.id}"); '
+            f'stop it with bash_kill(shell_id="{shell.id}").',
+            metadata={"shell_id": shell.id, "pid": shell.process.pid},
         )
 
     async def execute(self, **kwargs: Any) -> Any:
@@ -229,39 +404,107 @@ class BashTool(Tool):
                 workspace=self._workspace,
                 enabled=self._sandbox_enabled,
                 read_only=self._read_only_workspace,
-                # Read-only also means no remote side effects.
-                allow_network=not self._read_only_workspace,
+                # Read-only also means no remote side effects. Otherwise leave
+                # it to the sandbox default so DEEPCODE_SANDBOX_NO_NETWORK (and
+                # the Windows egress proxy) actually applies to bash.
+                allow_network=False if self._read_only_workspace else None,
             )
         except OSError as exc:  # no bash to run it in (Windows without Git)
             return f"Error: could not run command: {exc}"
+        if kwargs.get("run_in_background"):
+            return await self._start_background(command, wrapped)
         try:
             proc = await start_process_group(
                 *wrapped.argv,
                 cwd=self._workspace,
                 # Never DeepCode's own model keys or PYTHONPATH; with
                 # DEEPCODE_BASH_SCRUB_ENV=1 no credential-shaped variable
-                # either (see env_sanitize.child_env).
+                # either (see env_sanitize.child_env). The sandbox's own
+                # variables (the Windows egress proxy) merge last.
                 env=child_env(
-                    # A read-only run cannot write bytecode beside the source.
-                    {"PYTHONDONTWRITEBYTECODE": "1"}
-                    if self._read_only_workspace
-                    else None
+                    {
+                        # A read-only run cannot write bytecode beside the source.
+                        **(
+                            {"PYTHONDONTWRITEBYTECODE": "1"}
+                            if self._read_only_workspace
+                            else {}
+                        ),
+                        **wrapped.extra_env,
+                    }
                 ),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
+            handle = None
+            if self._process_observer is not None:
+                try:
+                    handle = self._process_observer(
+                        proc.pid, command, float(timeout)
+                    )
+                except Exception:  # noqa: BLE001 - observation is best effort
+                    handle = None
+            chunks: list[str] = []
+            reader = asyncio.create_task(
+                _pump_stdout(proc, chunks, handle)
+            )
+            timed_out = False
             try:
-                out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            except TimeoutError:
-                await terminate_process_tree(proc)
-                return f"Error: command timed out after {timeout}s: {command}"
+                outcome = await _wait_for_exit(reader, handle, float(timeout))
+                if outcome == "background":
+                    shell, error = await self._promote_to_background(
+                        command=command,
+                        proc=proc,
+                        wrapped=wrapped,
+                        reader=reader,
+                        chunks=chunks,
+                        handle=handle,
+                    )
+                    # The registry owns ``wrapped`` from here; the outer
+                    # ``finally`` must not clean it up a second time.
+                    wrapped = None
+                    if error is not None:
+                        return error
+                    assert shell is not None
+                    return ToolResult(
+                        f"Command running in background with ID {shell.id}.\n"
+                        f"Log: {shell.log_path}\n"
+                        f'Read new output with bash_output(shell_id="{shell.id}"); '
+                        f'stop it with bash_kill(shell_id="{shell.id}").',
+                        metadata={"shell_id": shell.id, "pid": shell.process.pid},
+                    )
+                timed_out = outcome == "timeout"
+                if timed_out:
+                    await terminate_process_tree(proc)
+                try:
+                    await asyncio.wait_for(asyncio.shield(reader), timeout=5)
+                except asyncio.TimeoutError:
+                    reader.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await reader
+                try:
+                    rc = (
+                        await asyncio.wait_for(proc.wait(), timeout=5)
+                        if proc.returncode is None
+                        else proc.returncode
+                    )
+                except asyncio.TimeoutError:
+                    rc = None
             except asyncio.CancelledError:
+                reader.cancel()
                 await terminate_process_tree(proc)
+                if handle is not None:
+                    handle.finish(None, timed_out=True)
                 raise
+            if handle is not None:
+                handle.finish(None if timed_out else int(rc or 0), timed_out=timed_out)
+            if timed_out:
+                return f"Error: command timed out after {timeout}s: {command}"
+            out = "".join(chunks).encode("utf-8", errors="replace")
         except OSError as exc:
             return f"Error: could not run command: {exc}"
         finally:
-            wrapped.cleanup()
+            if wrapped is not None:
+                wrapped.cleanup()
 
         text = out.decode("utf-8", errors="replace")
         rc = proc.returncode

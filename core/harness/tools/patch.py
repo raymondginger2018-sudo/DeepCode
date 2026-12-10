@@ -255,10 +255,14 @@ class ApplyPatchTool(Tool):
         diagnostics=run_diagnostics,
         *,
         allow_outside_workspace: bool = False,
+        additional_directories: tuple[str, ...] = (),
+        checkpoint_capture=None,
     ):
         self._workspace = str(workspace)
         self._diagnostics = diagnostics
         self._allow_outside_workspace = allow_outside_workspace
+        self._extra_roots = tuple(additional_directories)
+        self._checkpoint_capture = checkpoint_capture
 
     @property
     def name(self) -> str:
@@ -300,7 +304,7 @@ class ApplyPatchTool(Tool):
         for op in ops:
             target = _resolve(self._workspace, op.path)
             if not self._allow_outside_workspace and not _within(
-                self._workspace, target
+                self._workspace, target, self._extra_roots
             ):
                 return (
                     f"Error: refusing to touch a path outside the workspace: {op.path}."
@@ -345,7 +349,7 @@ class ApplyPatchTool(Tool):
             if op.move_to:
                 dest = _resolve(self._workspace, op.move_to)
                 if not self._allow_outside_workspace and not _within(
-                    self._workspace, dest
+                    self._workspace, dest, self._extra_roots
                 ):
                     return (
                         f"Error: refusing to move {op.path} outside the "
@@ -362,6 +366,9 @@ class ApplyPatchTool(Tool):
 
         # -- Phase 2: commit, remembering what each file held so a failure --
         # -- part way can put everything back.                              --
+        if self._checkpoint_capture is not None:
+            for target in planned:
+                self._checkpoint_capture(str(target))
         done: list[tuple[Path, bytes | None]] = []
         touched: list[str] = []
         try:

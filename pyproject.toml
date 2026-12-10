@@ -21,6 +21,7 @@ dynamic = [
     "dependencies",
     "optional-dependencies",
     "entry-points",
+    "scripts",
 ]
 
 [tool.pytest.ini_options]

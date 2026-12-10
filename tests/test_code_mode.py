@@ -232,8 +232,11 @@ def test_frozen_build_runs_code_mode_through_its_own_executable(monkeypatch):
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(code_mode_module, "build_exec_command", capture_build)
     tool = CodeModeTool(tempfile.mkdtemp(), lambda *_args: None, _API)
-    with pytest.raises(OSError):
-        asyncio.run(tool.execute(code="print('ok')\n"))
+    # A sandbox that cannot start (for example the Windows egress proxy
+    # refusing to run unfenced) is reported as a tool error, not a crash.
+    out = asyncio.run(tool.execute(code="print('ok')\n"))
+    assert "could not start code-mode runtime" in out
+    assert "stop before spawning" in out
 
     assert captured == [[sys.executable, "--run-script", code_mode_module._RUNNER]]
 

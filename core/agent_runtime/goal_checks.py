@@ -158,12 +158,17 @@ async def _run_one(
         )
     except OSError as exc:
         return unfinished(f"could not start: {exc}")
+    child_env = env
+    if wrapped.extra_env:
+        # The sandbox's own variables (the Windows egress proxy) merge last;
+        # ``None`` means "inherit", so build from the ambient environment.
+        child_env = {**(env if env is not None else os.environ), **wrapped.extra_env}
     try:
         try:
             process = await start_process_group(
                 *wrapped.argv,
                 cwd=cwd,
-                env=env,
+                env=child_env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,

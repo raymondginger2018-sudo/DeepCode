@@ -161,6 +161,11 @@ def main() -> int:
         [sys.executable, "scripts/skill_audit.py"],
         "Gate 3/7  skill audit (hygiene; mirrors/pins warn only)",
     )
+    playbook_ok, _ = _run(
+        [sys.executable, "scripts/lint_playbooks.py"],
+        "Gate 3b/7  playbook contract (frontmatter + evidence gate + boundary)",
+    )
+    ok = ok and playbook_ok
     results.append(("skill-audit", ok))
 
     ruff_bin = shutil.which("ruff")

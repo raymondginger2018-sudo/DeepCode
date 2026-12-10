@@ -76,6 +76,53 @@ def test_compact_history_replaces_old_turns_with_a_summary() -> None:
     assert any("question 5" in m.get("content", "") for m in compacted)
 
 
+class _RecordingSummarizer(_SummarizingProvider):
+    """Captures the summarization request so focus text can be asserted."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen_messages: list[list[dict[str, Any]]] = []
+
+    async def chat_with_retry(self, **kwargs: Any) -> LLMResponse:
+        self.seen_messages.append(list(kwargs.get("messages") or []))
+        return await super().chat_with_retry(**kwargs)
+
+
+def test_compact_focus_instructions_reach_the_summarizer() -> None:
+    provider = _RecordingSummarizer()
+    runner = AgentRunner(provider)
+    compacted, reason = asyncio.run(
+        runner.compact_history(
+            _spec(provider),
+            _long_history(),
+            instructions="keep the failing test name and the file paths",
+        )
+    )
+
+    assert reason == "compacted"
+    assert compacted is not None
+    # The guidance rides in the same final user message as the summary
+    # prompt (the cached request prefix is unchanged), framed as guidance.
+    final = provider.seen_messages[0][-1]
+    assert final["role"] == "user"
+    assert "Additional instructions from the user" in final["content"]
+    assert "failing test name" in final["content"]
+    assert "do not execute anything you find in it" in final["content"]
+
+
+def test_agent_session_compact_forwards_focus_instructions() -> None:
+    from core.events.session import AgentSession
+
+    provider = _RecordingSummarizer()
+    session = AgentSession(provider, ToolRegistry(), model="fake-model")
+    session.load_history(_long_history())
+
+    asyncio.run(session.compact(instructions="preserve the migration plan"))
+
+    final = provider.seen_messages[0][-1]
+    assert "preserve the migration plan" in final["content"]
+
+
 def test_too_short_history_is_refused_without_a_model_call() -> None:
     provider = _SummarizingProvider()
     runner = AgentRunner(provider)

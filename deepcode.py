@@ -151,6 +151,12 @@ def main():
             from cli.session_cli import run as session_run
 
             raise SystemExit(session_run(sys.argv[2:]))
+        elif sys.argv[1] == "ink":
+            # Explicit spelling of the default client (Node/Ink over the
+            # app-server). `deepcode` with no subcommand reaches it too.
+            from cli.ink_launcher import run_ink
+
+            raise SystemExit(run_ink(sys.argv[2:]))
         elif sys.argv[1] in {"chat", "tui"}:
             from cli.tui.app import main as tui_main
 
@@ -163,6 +169,10 @@ def main():
             from cli.loop_cli import main as loop_main
 
             raise SystemExit(loop_main(sys.argv[2:]))
+        elif sys.argv[1] == "goal":
+            from cli.goal_cli import run as goal_run
+
+            raise SystemExit(goal_run(sys.argv[2:]))
         elif sys.argv[1] == "schedule":
             from cli.schedule_cli import main as schedule_main
 
@@ -186,7 +196,12 @@ def main():
                     [
                         "",
                         "Usage:",
-                        row("deepcode", "Open the terminal coding agent (TUI)"),
+                        row("deepcode", "Open the INK terminal client (default)"),
+                        row("deepcode ink", "Open the INK terminal client"),
+                        row(
+                            "deepcode tui",
+                            "Open the classic Python TUI (alias: chat)",
+                        ),
                         row("deepcode desktop", "Open the native desktop client"),
                         row("deepcode web", "Open the local browser client"),
                         row(
@@ -224,6 +239,10 @@ def main():
                             "Permanently delete a conversation Session",
                         ),
                         row(
+                            "deepcode session search <query>",
+                            "Search Session titles and transcripts",
+                        ),
+                        row(
                             "deepcode exec <task>",
                             "Run one headless coding task",
                         ),
@@ -234,6 +253,10 @@ def main():
                         row(
                             "deepcode loop --resume <session-id>",
                             "Continue the same durable Goal and Session",
+                        ),
+                        row(
+                            "deepcode goal pins|replay <goal-id>",
+                            "Inspect or replay Goal completion evidence pins",
                         ),
                         row(
                             "deepcode schedule ...",
@@ -249,25 +272,41 @@ def main():
                         ),
                         "",
                         "Examples:",
-                        row("deepcode --trust", "Start in a project you trust"),
+                        row("deepcode --trust", "Start INK in a project you trust"),
                         row(
-                            "deepcode --resume <session-id>",
-                            "Continue a saved conversation",
+                            "deepcode --resume <thread-id>",
+                            "Continue an INK conversation",
+                        ),
+                        row(
+                            "deepcode tui --resume <session-id>",
+                            "Continue a classic TUI conversation",
                         ),
                         row("deepcode provider list", "Show model connections"),
                         row("deepcode service status", "Check the background service"),
                         "",
                         "Run 'deepcode <command> --help' for command options.",
-                        "Run 'deepcode chat --help' for TUI options.",
+                        "Run 'deepcode ink --help' for INK options.",
+                        "Run 'deepcode tui --help' for classic TUI options.",
+                        "Set DEEPCODE_DEFAULT_TUI=1 to make bare 'deepcode' open the TUI.",
                         "",
                     ]
                 )
             )
             return
         elif sys.argv[1].startswith("-"):
-            # Agent flags belong to the default interactive surface, so
-            # `deepcode -c team -m model` behaves exactly like
-            # `python -m cli.tui -c team -m model`.
+            # DEEPCODE is one product with two interactive surfaces. INK is
+            # the default; flags it alone understands (--project, --prompt,
+            # --no-cold-start, ...) and an INK-format --resume route there.
+            # Classic TUI flags (-w, -m, -c, --access, UUID --resume) keep the
+            # pre-integration path, and `deepcode tui` is always explicit.
+            from cli.ink_launcher import (
+                prefers_legacy_tui,
+                run_ink,
+                should_route_to_ink,
+            )
+
+            if not prefers_legacy_tui() and should_route_to_ink(sys.argv[1:]):
+                raise SystemExit(run_ink(sys.argv[1:]))
             from cli.tui.app import main as tui_main
 
             raise SystemExit(tui_main(sys.argv[1:]))
@@ -277,10 +316,21 @@ def main():
             print("Run 'deepcode --help' for usage information.")
             sys.exit(1)
     else:
-        # Default (no arguments) -> interactive coding agent (multi-turn TUI).
-        from cli.tui.app import main as tui_main
+        # Default (no arguments) -> INK, the product's integrated front door.
+        # `deepcode tui` opens the classic Python TUI, and
+        # `DEEPCODE_DEFAULT_TUI=1` restores the old bare-command behaviour.
+        #
+        # Piped stdin keeps the classic TUI: `echo task | deepcode` was a
+        # Python one-shot before integration, and INK's headless mode wants an
+        # explicit --prompt flag rather than reading a bare pipe.
+        from cli.ink_launcher import prefers_legacy_tui, run_ink
 
-        raise SystemExit(tui_main())
+        interactive = getattr(sys.stdin, "isatty", lambda: False)()
+        if prefers_legacy_tui() or not interactive:
+            from cli.tui.app import main as tui_main
+
+            raise SystemExit(tui_main())
+        raise SystemExit(run_ink())
 
 
 if __name__ == "__main__":

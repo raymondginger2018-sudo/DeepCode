@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import stat
 from pathlib import Path
 
@@ -56,7 +57,9 @@ def test_connection_write_separates_and_never_projects_secret(
         == "openrouter"
     )
     assert credentials.get("router-personal") == secret
-    assert stat.S_IMODE(credentials.path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        # POSIX permission bits only: Windows has no 0o600 file mode.
+        assert stat.S_IMODE(credentials.path.stat().st_mode) == 0o600
     assert secret not in repr(result)
     connection = next(
         item for item in result["connections"] if item["id"] == "router-personal"
@@ -279,7 +282,9 @@ def test_execution_profile_freezes_generation_and_connection_revision(
     assert profile.connection_id == "router-b"
     assert profile.model_id == "moonshotai/kimi-k2.6"
     assert profile.context_window == 256_000
-    assert profile.max_tokens == 8192
+    # No explicit budget: the model's published output maximum is used
+    # (kimi-k2.6 publishes 128K), not a fixed 8K default.
+    assert profile.max_tokens == 128_000
     assert profile.temperature == 0.1
     assert "key" not in repr(profile.to_dict()).lower()
 
@@ -299,14 +304,18 @@ def test_execution_profile_freezes_generation_and_connection_revision(
                 context_window=512_000,
             )
         )
-    with pytest.raises(ConfigError, match="must exceed the 8192 token generation"):
-        resolver.execution_profile(
-            ExecutionSelection(
-                "router-b",
-                "moonshotai/kimi-k2.6",
-                context_window=8_192,
-            )
+    # An AUTOMATIC budget yields to a tight cap instead of rejecting it:
+    # the cap is the user's explicit promise. (A pinned max_tokens that does
+    # not fit still raises — see the resolver's generation-limit guard.)
+    tight = resolver.execution_profile(
+        ExecutionSelection(
+            "router-b",
+            "moonshotai/kimi-k2.6",
+            context_window=8_192,
         )
+    )
+    assert tight.context_window == 8_192
+    assert tight.max_tokens == 8_191
 
     # Credential rotation is deliberately live and does not mutate the
     # persisted, secret-free execution profile.

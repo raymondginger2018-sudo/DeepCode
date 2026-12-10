@@ -76,6 +76,7 @@ class ApprovalService:
         tool_name: str,
         arguments: dict[str, Any],
         reason: str | None,
+        on_waiting: Any | None = None,
     ) -> bool:
         loop = asyncio.get_running_loop()
         decision_future: asyncio.Future[ApprovalStatus] = loop.create_future()
@@ -172,6 +173,17 @@ class ApprovalService:
                 decision_future,
             )
         self._publish(events)
+        if on_waiting is not None:
+            # Notification-only listener (e.g. the Notification hook). It must
+            # never block or fail the approval itself.
+            try:
+                import inspect
+
+                outcome = on_waiting(tool_name, reason)
+                if inspect.isawaitable(outcome):
+                    await outcome
+            except Exception:  # noqa: BLE001 - notification is best-effort
+                pass
         try:
             decision = await self._await_durable_decision(
                 approval.id,

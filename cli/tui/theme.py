@@ -114,6 +114,36 @@ APPROVAL_PROMPT_STYLE_PTK = "bold fg:ansiyellow"
 PICKER_POINTER = "❯"
 PICKER_TITLE_STYLE_PTK = "bold"
 PICKER_SELECTED_STYLE_PTK = "bold fg:ansicyan"
+# The compact (dropdown) rows mark the committed choice the way lessweb's
+# dropdown does; the cursor is a separate signal for where the keys are.
+PICKER_MARK_SELECTED = "●"
+PICKER_MARK_UNSELECTED = "○"
+PICKER_DETAIL_STYLE_PTK = "fg:ansibrightblack"
+
+# -- MCP status view (inline prompt_toolkit styles) -------------------------
+# Same ANSI role rule as everywhere else: the terminal theme owns the colours.
+# These are passed as inline style strings — the view builds its Application
+# without a ``style=`` registry, so ``class:`` names would not resolve.
+MCP_VIEW_TITLE = "Manage MCP servers"
+MCP_TITLE_STYLE_PTK = "bold fg:ansicyan"
+MCP_DETAIL_STYLE_PTK = "fg:ansibrightblack"
+MCP_ERROR_STYLE_PTK = "fg:ansired"
+MCP_STATUS_GLYPHS = {
+    "ready": "✓",
+    "failed": "✗",
+    "starting": "↻",
+    "login": "●",
+    "idle": "○",
+    "disabled": "○",
+}
+MCP_STATUS_STYLE_PTK = {
+    "ready": "fg:ansigreen",
+    "failed": "fg:ansired",
+    "starting": "fg:ansiyellow",
+    "login": "fg:ansiyellow",
+    "idle": "fg:ansibrightblack",
+    "disabled": "fg:ansibrightblack",
+}
 
 # -- status line (prompt_toolkit dialect) -----------------------------------
 # The status line is the one animated surface: a spinner, the activity's own

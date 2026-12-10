@@ -2,7 +2,6 @@ import asyncio
 import io
 import json
 import os
-import select
 import subprocess
 import sys
 import threading
@@ -43,6 +42,7 @@ from core.events import (
 )
 from core.plugins.formats.agent_plugins_v1 import AGENT_PLUGIN_SCHEMA
 from core.sessions import SessionStore
+from tests.app_server.support import read_pipe_message
 
 
 def _request(request_id: int, method: str, params: dict[str, Any]) -> bytes:
@@ -1913,11 +1913,7 @@ def _stderr(process: subprocess.Popen[str]) -> str:
 
 
 def _read_pipe(reader) -> dict[str, Any]:
-    ready, _, _ = select.select([reader], [], [], 2.0)
-    assert ready, "timed out waiting for an App Server protocol message"
-    line = reader.readline()
-    assert line
-    return json.loads(line)
+    return read_pipe_message(reader, timeout=2.0)
 
 
 def _read_until(reader, predicate) -> dict[str, Any]:

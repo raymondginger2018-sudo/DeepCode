@@ -22,6 +22,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.agent_runtime.processes import hidden_console_kwargs
+
 # Identity for shadow commits (never uses the user's git identity/config).
 _GIT_IDENTITY = (
     "-c",
@@ -66,7 +68,11 @@ class Snapshotter:
     def git_available() -> bool:
         try:
             subprocess.run(
-                ["git", "--version"], capture_output=True, timeout=5, check=True
+                ["git", "--version"],
+                capture_output=True,
+                timeout=5,
+                check=True,
+                **hidden_console_kwargs(),
             )
             return True
         except (OSError, subprocess.SubprocessError):
@@ -90,6 +96,7 @@ class Snapshotter:
             errors="replace",
             timeout=60,
             check=check,
+            **hidden_console_kwargs(),
         )
 
     def _ensure_init(self) -> None:
@@ -105,6 +112,7 @@ class Snapshotter:
                 errors="replace",
                 timeout=30,
                 check=True,
+                **hidden_console_kwargs(),
             )
         self._initialized = True
 

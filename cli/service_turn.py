@@ -35,6 +35,7 @@ def run_service_turn(
         resume_id=options.resume_id,
         event_sink=on_event,
         surface="headless",
+        additional_directories=options.additional_directories,
     )
     interrupted = False
     try:

@@ -17,7 +17,7 @@
     "check:protocol": "node scripts/generate-protocol.mjs --check",
     "preview": "vite preview",
     "lint": "eslint .",
-    "test": "vitest run",
+    "test": "node scripts/test.mjs",
     "typecheck": "tsc --noEmit",
     "tauri": "tauri",
     "tauri:build": "tauri build"

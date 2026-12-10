@@ -18,9 +18,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from core.agent_runtime.tools.base import Tool, tool_parameters
+from core.agent_runtime.tools.base import Tool, ToolResult, tool_parameters
 from core.harness.permissions import is_sensitive_path
 from core.harness.tools.diagnostics import format_diagnostics, run_diagnostics
+from core.harness.tools.media import (
+    is_image_path,
+    is_pdf_path,
+    read_image,
+    read_pdf,
+    sniff_media_kind,
+)
 from core.harness.tools.replace import ReplaceError, replace
 
 # Read limits (mirror the proven opencode defaults).
@@ -102,7 +109,11 @@ def _read_window(
                 continue
             if len(out) >= limit:
                 return out, lineno, True, False
-            line = chunk.decode("utf-8", errors="replace").removesuffix("\n")
+            line = (
+                chunk.decode("utf-8", errors="replace")
+                .removesuffix("\n")
+                .removesuffix("\r")
+            )
             if len(line) > _MAX_LINE_CHARS:
                 line = line[:_MAX_LINE_CHARS] + "… [truncated]"
             entry = f"{lineno}: {line}"
@@ -113,12 +124,24 @@ def _read_window(
     return out, lineno, False, False
 
 
-def _within(workspace: str, target: Path) -> bool:
-    try:
-        target.relative_to(Path(workspace).resolve())
-        return True
-    except ValueError:
-        return False
+def _within(
+    workspace: str, target: Path, extra_roots: tuple[str, ...] = ()
+) -> bool:
+    """Whether ``target`` is inside the workspace or one extra allowed root.
+
+    ``extra_roots`` carries ``permissions.additionalDirectories`` /
+    ``--add-dir``: directories the user explicitly widened the write fence to.
+    Reads are unrestricted regardless; this guards writes only.
+    """
+
+    roots = [workspace, *extra_roots]
+    for root in roots:
+        try:
+            target.relative_to(Path(root).expanduser().resolve())
+            return True
+        except (ValueError, OSError):
+            continue
+    return False
 
 
 @tool_parameters(
@@ -137,6 +160,13 @@ def _within(workspace: str, target: Path) -> bool:
                 "type": "integer",
                 "description": f"Max lines to read (default {_DEFAULT_READ_LIMIT}).",
             },
+            "pages": {
+                "type": "string",
+                "description": (
+                    "PDF only: pages to read, e.g. '3', '1-5', or '1,4-6'. "
+                    "Default: first 20 pages."
+                ),
+            },
         },
         "required": ["file_path"],
     }
@@ -154,9 +184,12 @@ class ReadTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Read a file and return its contents with line numbers "
-            "(`<lineno>: <text>`). Supports offset/limit for large files; "
-            "long lines are truncated."
+            "Read a file. Text files return their contents with line numbers "
+            "(`<lineno>: <text>`); supports offset/limit for large files and "
+            "long lines are truncated. Images (.png .jpg .jpeg .gif .webp "
+            ".bmp) are downscaled and attached so you can see them. PDFs "
+            "return per-page text; scanned pages are attached as images. Use "
+            "the pages parameter to select PDF pages."
         )
 
     @property
@@ -167,11 +200,15 @@ class ReadTool(Tool):
         file_path = kwargs.get("file_path", "")
         offset = max(1, int(kwargs.get("offset") or 1))
         limit = max(1, int(kwargs.get("limit") or _DEFAULT_READ_LIMIT))
+        pages = kwargs.get("pages")
+        pages = str(pages) if pages not in (None, "") else None
         # Streaming to a far offset of a large file takes a while: not on the
         # event loop, which the service shares with every other session.
-        return await asyncio.to_thread(self._read, file_path, offset, limit)
+        return await asyncio.to_thread(self._read, file_path, offset, limit, pages)
 
-    def _read(self, file_path: str, offset: int, limit: int) -> str:
+    def _read(
+        self, file_path: str, offset: int, limit: int, pages: str | None = None
+    ) -> ToolResult | str:
         target = _resolve(self._workspace, file_path)
         if not target.exists():
             return f"Error: file not found: {file_path}"
@@ -180,6 +217,13 @@ class ReadTool(Tool):
                 p.name + ("/" if p.is_dir() else "") for p in target.iterdir()
             )
             return f"Directory {file_path}:\n" + "\n".join(entries)
+        kind: str | None = None
+        if not (is_image_path(target) or is_pdf_path(target)):
+            kind = sniff_media_kind(target)
+        if is_pdf_path(target) or kind == "pdf":
+            return read_pdf(target, display_path=file_path, pages=pages)
+        if is_image_path(target) or kind == "image":
+            return read_image(target, display_path=file_path)
         try:
             out, lines_seen, more, capped = _read_window(target, offset, limit)
         except OSError as exc:
@@ -227,6 +271,8 @@ class WriteTool(Tool):
         diagnostics=run_diagnostics,
         *,
         allow_outside_workspace: bool = False,
+        additional_directories: tuple[str, ...] = (),
+        checkpoint_capture=None,
     ):
         self._workspace = str(workspace)
         # Injected async post-write checker (default: the declarative
@@ -234,6 +280,8 @@ class WriteTool(Tool):
         # assert wiring.
         self._diagnostics = diagnostics
         self._allow_outside_workspace = allow_outside_workspace
+        self._extra_roots = tuple(additional_directories)
+        self._checkpoint_capture = checkpoint_capture
 
     @property
     def name(self) -> str:
@@ -255,11 +303,16 @@ class WriteTool(Tool):
         file_path = kwargs.get("file_path", "")
         content = kwargs.get("content", "")
         target = _resolve(self._workspace, file_path)
-        if not self._allow_outside_workspace and not _within(self._workspace, target):
+        if not self._allow_outside_workspace and not _within(
+            self._workspace, target, self._extra_roots
+        ):
             return (
                 f"Error: refusing to write outside the workspace: {file_path}. "
-                "Writes are fenced to the workspace directory."
+                "Writes are fenced to the workspace and any additional "
+                "directories (permissions.additionalDirectories / --add-dir)."
             )
+        if self._checkpoint_capture is not None:
+            self._checkpoint_capture(str(target))
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
@@ -303,10 +356,14 @@ class EditTool(Tool):
         diagnostics=run_diagnostics,
         *,
         allow_outside_workspace: bool = False,
+        additional_directories: tuple[str, ...] = (),
+        checkpoint_capture=None,
     ):
         self._workspace = str(workspace)
         self._diagnostics = diagnostics
         self._allow_outside_workspace = allow_outside_workspace
+        self._extra_roots = tuple(additional_directories)
+        self._checkpoint_capture = checkpoint_capture
 
     @property
     def name(self) -> str:
@@ -338,10 +395,13 @@ class EditTool(Tool):
         replace_all = bool(kwargs.get("replace_all", False))
 
         target = _resolve(self._workspace, file_path)
-        if not self._allow_outside_workspace and not _within(self._workspace, target):
+        if not self._allow_outside_workspace and not _within(
+            self._workspace, target, self._extra_roots
+        ):
             return (
                 f"Error: refusing to edit outside the workspace: {file_path}. "
-                "Edits are fenced to the workspace directory."
+                "Edits are fenced to the workspace and any additional "
+                "directories (permissions.additionalDirectories / --add-dir)."
             )
         if not target.exists():
             return (
@@ -359,6 +419,8 @@ class EditTool(Tool):
         except ValueError as exc:
             return f"Error: {exc}"
 
+        if self._checkpoint_capture is not None:
+            self._checkpoint_capture(str(target))
         try:
             target.write_text(updated, encoding="utf-8")
         except OSError as exc:

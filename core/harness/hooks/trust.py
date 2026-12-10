@@ -77,7 +77,14 @@ def _canonical_group(group: dict) -> dict:
         out["hooks"] = [
             {
                 key: handler[key]
-                for key in ("type", "command", "timeout", "async", "priority")
+                for key in (
+                    "type",
+                    "command",
+                    "prompt",
+                    "timeout",
+                    "async",
+                    "priority",
+                )
                 if key in handler
             }
             for handler in handlers

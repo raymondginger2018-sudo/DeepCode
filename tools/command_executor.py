@@ -7,6 +7,7 @@ Specialized in executing LLM-generated shell commands to create file tree struct
 """
 
 import platform
+import re
 import shlex
 import shutil
 import subprocess
@@ -37,6 +38,12 @@ def _try_native_execute(command: str, cwd: Path) -> Optional[Tuple[int, str, str
     ``(returncode, stdout, stderr)`` when the command is handled, otherwise
     ``None`` so the caller can fall back to running through the system shell.
     """
+    if IS_WINDOWS and re.search(r"[A-Za-z]:[\\/]", command):
+        # POSIX shlex eats the backslashes in a Windows path (``C:\Users``
+        # becomes ``C:Users``), which would turn an absolute operand into an
+        # in-workspace one and defeat the fence below. Decline instead: the
+        # shell route parses the real path and the sandbox still applies.
+        return None
     try:
         tokens = shlex.split(command, posix=True)
     except ValueError:

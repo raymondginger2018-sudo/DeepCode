@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import io
+import os
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -78,8 +80,16 @@ def test_a_command_approval_shows_the_whole_command_where_it_runs_and_the_keys(
     assert "Running a command needs your approval." in text
     assert "x" * 60 in text.replace("\n", "").replace(" ", "")
     assert text.replace("\n", "").replace(" ", "").count("x") >= 150
-    # Wrapped, never cut: the whole command and directory are on screen.
-    assert f"in{tmp_path}" in "".join(text.split())
+    # Wrapped, never cut: the whole command and directory are on screen. The
+    # card folds the user's home to ``~`` (``C:\Users\…\AppData\…`` becomes
+    # ``~\AppData\…``), so the expected directory is the same folded form.
+    directory = str(tmp_path)
+    home = str(Path.home())
+    if directory == home or directory.startswith(home + os.sep):
+        directory = "~" + directory[len(home) :]
+    # Collapse each rendered line break to a space, keeping the one inside a
+    # home path whose user name contains a space (``pytest-of-Raymond Ginger``).
+    assert f"in {directory}" in " ".join(text.split())
     assert (
         "y allow once · a always allow `rm …` and `echo …` this Session · n deny"
         in " ".join(text.split())

@@ -467,6 +467,7 @@ async def test_two_servers_exposing_the_same_tools_report_a_binding_overlap(
     assert not registry.tool_names
 
 
+@pytest.mark.asyncio
 async def test_probe_lets_a_caller_cancellation_through(tmp_path, monkeypatch) -> None:
     import asyncio
 

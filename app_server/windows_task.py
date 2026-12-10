@@ -21,6 +21,7 @@ from app_server.service_state import (
     service_working_directory,
     shell_only_variables,
 )
+from core.agent_runtime.processes import hidden_console_kwargs
 from core.private_storage import open_private_file
 
 TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
@@ -109,6 +110,7 @@ class WindowsUserTask:
                 encoding="utf-8",
                 timeout=timeout,
                 env=environment,
+                **hidden_console_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ServiceOperationError(

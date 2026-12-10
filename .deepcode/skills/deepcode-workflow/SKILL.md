@@ -1,6 +1,6 @@
 ---
 name: deepcode-workflow
-description: DEEPCODE 工作流引擎 v5.0。RUFLO 八阶段自动编排 + auto_fix_execute 执行型修复闭环 + cascade_execute Plan→Execute→Verify 状态机。改前检索→改后验证→失败自动修复→完工沉淀。v5.0: Claude Code 同款 auto-fix + cascade。触发词："来开发个""分析XX""多角度看看""反复改直到好""流水线""RUFLO""自动修复""cascade"等。
+description: "DEEPCODE 工作流引擎 v5.0。RUFLO 八阶段自动编排 + auto_fix_execute 执行型修复闭环 + cascade_execute Plan→Execute→Verify 状态机。改前检索→改后验证→失败自动修复→完工沉淀。v5.0: Claude Code 同款 auto-fix + cascade。触发词：'来开发个''分析XX''多角度看看''反复改直到好''流水线''RUFLO''自动修复''cascade'等。"
 ---
 
 # DEEPCODE 工作流引擎 v5.0 — SKILL 驱动 + MCP 执行 + 闭环引擎

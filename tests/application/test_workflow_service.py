@@ -70,7 +70,9 @@ class ScriptedWorkflowRunner:
         )
         output = request.workspace / ".deepcode" / "workflows" / "result.md"
         output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text("verified output\n", encoding="utf-8")
+        # Bytes, not write_text: text mode turns "\n" into "\r\n" on Windows
+        # and artifact/read returns the file byte-faithfully.
+        output.write_bytes(b"verified output\n")
         artifact_path = self.outside_artifact or output
         index = min(len(self.requests) - 1, len(self.outcomes) - 1)
         status = self.outcomes[index]

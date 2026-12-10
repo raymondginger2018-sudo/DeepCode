@@ -71,6 +71,7 @@ MCP portal = 团队/组织级的 MCP 消费面，回答四个问题：
 ## 7. 交叉引用
 
 - `docs/ROUTER_SUPPLY_CHAIN_HARDENING.md` —— 供应链威胁模型与已落地加固
+- `docs/MCP_RESULT_REACH_GAP.md` —— 请求级 MCP 授权看不到后端解析的关联对象（OverReach）
 - `.deepcode/skills/model-orchestration/SKILL.md` §LLM 网关层 —— 成本/安全治理共同落点
 - `.deepcode/skills/harness-audit/SKILL.md` —— 「仓库就绪度」维度（第三方视角评估本仓库）
 - `mcp_servers_canonical.json` —— 唯一真相源

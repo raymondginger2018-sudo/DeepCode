@@ -56,6 +56,10 @@ _SCHEDULER = _HOST_ROOT.parent / ".dsh" / "cerebellum-scheduler" / "scheduler.py
 # 分离子进程的 stderr 落点（本宿主自己的日志，不跨宿主）。
 _LOG = _HOST_STATE / "dispatch.log"
 _LOG_MAX_BYTES = 1_000_000
+# 分离子进程的 creationflags：Windows 上只要「无窗口」的控制台，不要 DETACHED。
+_DETACHED_FLAGS = (
+    getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+)
 
 
 def _open_log(event: str, db: str) -> object | None:
@@ -125,7 +129,11 @@ def main() -> int:
             stderr=log if log is not None else subprocess.DEVNULL,
             env=env,
             # 脱离宿主管道：否则钩子进程退出后引擎仍会等 stdout/stderr EOF。
-            creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+            # 不能用 DETACHED_PROCESS：没有控制台的父进程再派生控制台程序时，
+            # Windows 会给它新开一个**可见**的控制台窗口（调度器 → cerebellum_cli
+            # 实测每次 SessionStart 都闪黑框）。CREATE_NO_WINDOW 的子进程带一个
+            # 隐藏控制台，后代继承它，既脱离宿主管道又不弹窗。
+            creationflags=_DETACHED_FLAGS,
         )
         proc.stdin.write(payload)  # 引擎给的 payload 原样透传给调度器
         proc.stdin.close()

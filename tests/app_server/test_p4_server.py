@@ -3,7 +3,6 @@ from __future__ import annotations
 import io
 import json
 import os
-import select
 import subprocess
 import threading
 import time
@@ -17,6 +16,7 @@ from app_server.protocol.codec import encode_message
 from core.application import DeepCodeApplication
 from core.domain import TrustState
 from core.persistence.event_repository import EventRepository
+from tests.app_server.support import read_pipe_message
 
 
 def _request(request_id: int, method: str, params: dict[str, Any]) -> bytes:
@@ -29,11 +29,7 @@ def _request(request_id: int, method: str, params: dict[str, Any]) -> bytes:
 
 
 def _read(reader) -> dict[str, Any]:
-    ready, _, _ = select.select([reader], [], [], 5.0)
-    assert ready, "timed out waiting for App Server output"
-    line = reader.readline()
-    assert line
-    return json.loads(line)
+    return read_pipe_message(reader)
 
 
 def _until(reader, predicate) -> dict[str, Any]:
@@ -58,7 +54,9 @@ def test_p4_file_git_and_terminal_protocol_round_trip(tmp_path: Path) -> None:
         cwd=workspace,
         check=True,
     )
-    (workspace / "readme.txt").write_text("base\n", encoding="utf-8")
+    # Bytes, not write_text: text mode turns "\n" into "\r\n" on Windows,
+    # and file/read returns the file byte-faithfully.
+    (workspace / "readme.txt").write_bytes(b"base\n")
     subprocess.run(["git", "add", "readme.txt"], cwd=workspace, check=True)
     subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=workspace, check=True)
 
@@ -101,7 +99,7 @@ def test_p4_file_git_and_terminal_protocol_round_trip(tmp_path: Path) -> None:
         ]
         assert file_result["content"] == "base\n"
 
-        (workspace / "readme.txt").write_text("changed\n", encoding="utf-8")
+        (workspace / "readme.txt").write_bytes(b"changed\n")
         writer.write(_request(3, "git/diff", {"threadId": thread.id}))
         diff_result = _until(reader, lambda message: message.get("id") == 3)["result"]
         assert diff_result["files"][0]["path"] == "readme.txt"
@@ -131,9 +129,17 @@ def test_p4_file_git_and_terminal_protocol_round_trip(tmp_path: Path) -> None:
                 {"threadId": thread.id, "columns": 80, "rows": 24},
             )
         )
-        terminal = _until(reader, lambda message: message.get("id") == 5)["result"][
-            "terminal"
-        ]
+        created = _until(reader, lambda message: message.get("id") == 5)
+        if created.get("error", {}).get("data", {}).get("code") == "NOT_SUPPORTED":
+            # PTY terminals are a POSIX feature; Windows has no ConPTY adapter.
+            # Shut the server down cleanly first, then skip the rest.
+            writer.write(_request(7, "shutdown", {}))
+            assert _until(reader, lambda message: message.get("id") == 7)["result"][
+                "accepted"
+            ]
+            server.join(timeout=3)
+            pytest.skip("PTY terminals are not supported on this platform")
+        terminal = created["result"]["terminal"]
         writer.write(
             _request(
                 6,

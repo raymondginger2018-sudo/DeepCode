@@ -10,6 +10,7 @@ import sys
 from cli.config_errors import format_config_error
 from cli.execution_options import (
     add_access_preset_argument,
+    add_additional_directory_argument,
     add_permission_mode_argument,
     add_reasoning_effort_argument,
     add_workspace_trust_argument,
@@ -19,6 +20,7 @@ from cli.execution_options import (
 from cli.thread_client import HeadlessTurnOptions
 from core.domain.turn import TurnStatus
 from cli.transcript import TranscriptMode
+from cli.tui import custom_commands
 from cli.tui.text import effort_label
 from core.application.errors import ApplicationError
 from core.config import ConfigError
@@ -116,6 +118,16 @@ def _run(args: argparse.Namespace, *, shared_service: bool = True) -> int:
         "verbose" if args.verbose else args.transcript
     )
     workspace = os.path.abspath(args.workspace) if args.workspace is not None else None
+    prompt = args.prompt
+    if prompt and prompt.startswith("/"):
+        # Claude-Code-compatible custom prompt command (`/name args`). Built-in
+        # slash commands are interactive-TUI only; headless treats them as
+        # unknown and leaves them for the model, as before.
+        expanded = custom_commands.expand_command(
+            prompt, workspace, trusted=bool(args.trust)
+        )
+        if expanded is not None:
+            prompt = expanded
     if not args.json:
         print(
             f"deepcode exec · workspace={workspace or '(stored Session workspace)'} "
@@ -143,7 +155,7 @@ def _run(args: argparse.Namespace, *, shared_service: bool = True) -> int:
             runner = run_headless_turn
         result = runner(
             HeadlessTurnOptions(
-                prompt=args.prompt,
+                prompt=prompt,
                 workspace=workspace,
                 resume_id=args.resume,
                 connection_id=args.connection,
@@ -155,6 +167,7 @@ def _run(args: argparse.Namespace, *, shared_service: bool = True) -> int:
                 access_preset=parse_access_preset(args.access),
                 agent_preset=args.preset,
                 permission_mode=parse_permission_mode(args.permission_mode),
+                additional_directories=tuple(args.additional_directories),
             ),
             on_event=on_event,
             decide_approval=_approval_decider,
@@ -248,6 +261,7 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
     add_access_preset_argument(parser)
     add_permission_mode_argument(parser)
     add_workspace_trust_argument(parser)
+    add_additional_directory_argument(parser)
     parser.add_argument(
         "--preset",
         default=None,

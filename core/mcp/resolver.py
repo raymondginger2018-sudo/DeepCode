@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
@@ -22,8 +23,13 @@ from core.mcp.models import (
     validate_server_name,
 )
 
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from core.harness.claude_settings import ClaudeMcpServerApproval
+
 _CONFIG_FILENAME = "deepcode_config.json"
+_CLAUDE_MCP_FILENAME = ".mcp.json"
 _MAX_CONFIG_BYTES = 4 * 1024 * 1024
+_ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class McpConfigResolver:
@@ -55,10 +61,22 @@ class McpConfigResolver:
         plugin_servers: Iterable[ResolvedMcpServer] = (),
         include_disabled: bool = False,
     ) -> McpRuntimePlan:
+        # Imported lazily: ``core.harness`` initialization reaches back into
+        # ``core.mcp`` through ``core.config``, so a module-level import here
+        # would close the cycle while this package is still initializing.
+        from core.harness.claude_settings import (
+            ClaudeMcpServerApproval,
+            load_claude_mcp_approval,
+        )
+
         root = Path(workspace).expanduser().resolve(strict=False)
         project_path = _project_config_path(root)
         user_raw = _read_layer(self.user_config_path)
         project_raw = _read_layer(project_path)
+        claude_raw = _read_layer(root / _CLAUDE_MCP_FILENAME)
+        approval = load_claude_mcp_approval(
+            str(root), project_trusted=project_trusted
+        )
         diagnostics: list[str] = []
 
         effective = self._parse_layer(
@@ -81,6 +99,25 @@ class McpConfigResolver:
             elif _raw_servers(project_raw):
                 diagnostics.append(
                     "Project MCP configuration is blocked until the workspace is trusted"
+                )
+
+        if claude_raw:
+            claude_servers = _raw_servers(claude_raw)
+            if not project_trusted:
+                if claude_servers:
+                    diagnostics.append(
+                        "Project .mcp.json MCP servers are blocked until the "
+                        "workspace is trusted"
+                    )
+            elif claude_servers:
+                effective.update(
+                    self._parse_claude_layer(
+                        claude_servers,
+                        root=root,
+                        effective=effective,
+                        approval=approval,
+                        diagnostics=diagnostics,
+                    )
                 )
 
         plugin_overlays = _raw_plugin_policies(user_raw)
@@ -109,6 +146,8 @@ class McpConfigResolver:
             root,
             user_raw,
             project_raw if project_trusted else {},
+            claude_raw if project_trusted else {},
+            approval if project_trusted else ClaudeMcpServerApproval(),
             plugin_overlays,
             servers,
         )
@@ -156,6 +195,71 @@ class McpConfigResolver:
             )
         return result
 
+    def _parse_claude_layer(
+        self,
+        servers: dict[str, Any],
+        *,
+        root: Path,
+        effective: dict[str, ResolvedMcpServer],
+        approval: ClaudeMcpServerApproval,
+        diagnostics: list[str],
+    ) -> dict[str, ResolvedMcpServer]:
+        """Translate approved Claude ``.mcp.json`` entries into project scope.
+
+        Trust and approval are separate decisions, mirroring Claude Code: a
+        trusted workspace still starts nothing from `.mcp.json` until the
+        server is approved with ``enabledMcpjsonServers`` or
+        ``enableAllProjectMcpServers``, and ``disabledMcpjsonServers`` always
+        wins. A native project ``deepcode_config.json`` entry with the same
+        name takes precedence so DEEPCODE-authored configuration stays
+        authoritative.
+        """
+
+        result: dict[str, ResolvedMcpServer] = {}
+        for raw_name, value in sorted(servers.items()):
+            # Approval is checked before validation: an unapproved proposal
+            # must never fail the session, even when its entry is malformed.
+            if not approval.approved(raw_name):
+                if raw_name in approval.disabled:
+                    state = "disabled by disabledMcpjsonServers"
+                else:
+                    state = (
+                        "not approved; add it to enabledMcpjsonServers or set "
+                        "enableAllProjectMcpServers"
+                    )
+                diagnostics.append(f"MCP server {raw_name!r} from .mcp.json is {state}")
+                continue
+            normalized = _normalize_claude_mcp_server(raw_name, value)
+            try:
+                name = validate_server_name(raw_name)
+                definition = McpServerDefinition.model_validate(normalized)
+                validate_no_literal_secrets(definition)
+            except (ValidationError, ValueError, TypeError) as exc:
+                raise McpConfigurationError(
+                    f"Invalid project MCP server {raw_name!r} in .mcp.json: {exc}"
+                ) from exc
+            if definition.credential_env or definition.bearer_token_credential:
+                raise McpConfigurationError(
+                    f"Project MCP server {name!r} cannot request stored provider "
+                    "credentials; configure that server at user scope"
+                )
+            existing = effective.get(name) or result.get(name)
+            if existing is not None and existing.source is McpServerSource.PROJECT:
+                diagnostics.append(
+                    f".mcp.json server {name!r} is shadowed by project "
+                    "deepcode_config.json"
+                )
+                continue
+            result[name] = ResolvedMcpServer(
+                server_id=name,
+                name=name,
+                source=McpServerSource.PROJECT,
+                definition=definition,
+                config_dir=root,
+                workspace=root,
+            )
+        return result
+
 
 def resolve_plugin_servers(
     plugin_servers: Iterable[ResolvedMcpServer],
@@ -189,6 +293,107 @@ def _raw_servers(raw: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise McpConfigurationError("mcpServers must contain an object")
     return dict(value)
+
+
+_CLAUDE_TRANSPORT_ALIASES = {
+    "stdio": "stdio",
+    "sse": "sse",
+    "http": "streamableHttp",
+    "streamablehttp": "streamableHttp",
+    "streamable-http": "streamableHttp",
+}
+_EXACT_ENV_REF = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
+
+
+def _expand_env_refs(value: str) -> str:
+    """Substitute ``${VAR}`` from the process environment; keep unknown refs."""
+
+    return _ENV_REF.sub(
+        lambda match: os.environ.get(match.group(1), match.group(0)), value
+    )
+
+
+def _exact_env_ref(value: str) -> str | None:
+    match = _EXACT_ENV_REF.fullmatch(value.strip())
+    return match.group(1) if match is not None else None
+
+
+def _normalize_claude_mcp_server(raw_name: str, value: Any) -> dict[str, Any]:
+    """Translate one Claude ``.mcp.json`` entry into the native config shape.
+
+    Claude omits ``type`` for stdio servers and spells streamable HTTP as
+    ``http``. Its ``env`` / ``headers`` maps may hold ``${VAR}`` references;
+    whole-value references become DEEPCODE's ambient-safe ``envVars`` /
+    ``envHttpHeaders`` so a literal secret never enters a config model.
+    """
+
+    if not isinstance(value, dict):
+        raise McpConfigurationError(
+            f"Invalid .mcp.json MCP server {raw_name!r}: server entry must be an object"
+        )
+    entry = dict(value)
+    # JSON has no comments; ``_comment`` is a common documentation convention
+    # and is not part of the MCP schema (the native model rejects extras).
+    entry.pop("_comment", None)
+    transport = entry.get("type")
+    if transport is None:
+        transport = "stdio" if entry.get("command") else "streamableHttp"
+    elif isinstance(transport, str):
+        transport = _CLAUDE_TRANSPORT_ALIASES.get(
+            transport.strip().lower(), transport
+        )
+    entry["type"] = transport
+
+    if isinstance(entry.get("command"), str):
+        entry["command"] = _expand_env_refs(entry["command"])
+    args = entry.get("args")
+    if isinstance(args, list):
+        entry["args"] = [
+            _expand_env_refs(arg) if isinstance(arg, str) else arg for arg in args
+        ]
+    if isinstance(entry.get("url"), str):
+        entry["url"] = _expand_env_refs(entry["url"])
+
+    env = entry.get("env")
+    if isinstance(env, dict):
+        env_vars = list(entry.get("envVars") or ())
+        kept_env: dict[str, Any] = {}
+        for key, raw in env.items():
+            if key == "_comment":
+                continue
+            ref = _exact_env_ref(raw) if isinstance(raw, str) else None
+            if ref is not None and key == ref:
+                env_vars.append(ref)
+            elif isinstance(raw, str):
+                kept_env[key] = _expand_env_refs(raw)
+            else:
+                kept_env[key] = raw
+        entry.pop("env", None)
+        if kept_env:
+            entry["env"] = kept_env
+        if env_vars:
+            entry["envVars"] = tuple(dict.fromkeys(env_vars))
+
+    headers = entry.get("headers")
+    if isinstance(headers, dict):
+        env_headers = dict(entry.get("envHttpHeaders") or {})
+        kept_headers: dict[str, Any] = {}
+        for key, raw in headers.items():
+            if key == "_comment":
+                continue
+            ref = _exact_env_ref(raw) if isinstance(raw, str) else None
+            if ref is not None:
+                env_headers[key] = ref
+            elif isinstance(raw, str):
+                kept_headers[key] = _expand_env_refs(raw)
+            else:
+                kept_headers[key] = raw
+        entry.pop("headers", None)
+        if kept_headers:
+            entry["headers"] = kept_headers
+        if env_headers:
+            entry["envHttpHeaders"] = env_headers
+    return entry
 
 
 def _raw_plugin_policies(raw: dict[str, Any]) -> dict[str, Any]:
@@ -266,17 +471,30 @@ def _revision(
     workspace: Path,
     user_raw: dict[str, Any],
     project_raw: dict[str, Any],
+    claude_raw: dict[str, Any],
+    approval: ClaudeMcpServerApproval,
     plugin_overlays: dict[str, Any],
     servers: tuple[ResolvedMcpServer, ...],
 ) -> str:
     digest = hashlib.sha256()
     digest.update(str(workspace).encode())
-    for raw in (user_raw, project_raw):
+    for raw in (user_raw, project_raw, claude_raw):
         digest.update(
             json.dumps(
                 raw.get("mcpServers", {}), sort_keys=True, separators=(",", ":")
             ).encode()
         )
+    digest.update(
+        json.dumps(
+            {
+                "enableAllProjectMcpServers": approval.enable_all,
+                "enabledMcpjsonServers": sorted(approval.enabled),
+                "disabledMcpjsonServers": sorted(approval.disabled),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    )
     digest.update(
         json.dumps(plugin_overlays, sort_keys=True, separators=(",", ":")).encode()
     )

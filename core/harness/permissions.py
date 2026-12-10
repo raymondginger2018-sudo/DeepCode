@@ -52,6 +52,7 @@ from core.domain.execution_security import (
     ExecutionPermissionRuleSnapshot,
     normalize_permission_rules,
 )
+from core.harness.claude_settings import ClaudePermissionSettings
 from core.harness.command_guard import screen_command
 from core.harness.risk_evaluator import RiskEvaluator
 
@@ -119,8 +120,12 @@ SENSITIVE_PATH_PATTERNS: tuple[str, ...] = (
     "*/.mcp.json",
     "*/mcp_servers_canonical.json",
     "*/.deepcode/settings.json",
-    "*/.claude/settings.json",
     "*/.deepcode-plus/settings.json",
+    # ``*/.claude/settings.json`` is deliberately absent: for a workspace it is
+    # a hook-discovery file, governed by the hook-write confirmation
+    # (``is_hook_config_path``) — reads stay free there, and a tool write asks
+    # first. A shell command reaching the user's home copy is still fenced by
+    # the OS sandbox.
 )
 
 # The stores above that sit at fixed places in the home directory. The OS
@@ -211,6 +216,14 @@ def _is_file_edit_tool(tool_name: str) -> bool:
     if tool_name.startswith("mcp_"):
         return any(tool_name.endswith(f"_{name}") for name in _FILE_EDIT_TOOL_NAMES)
     return False
+
+
+# A persistent "always allow" for a shell command is stored as one of the
+# Session-scope keys (see ``core.harness.approval_scope``): ``cmd:<program
+# [subcommand]>`` covers any arguments, ``cmd=<exact line>`` one exact line.
+# Such patterns are not globs over the command text on purpose: ``git status*``
+# would also cover ``git status && rm -rf /``.
+SCOPE_KEY_PREFIXES: tuple[str, ...] = ("cmd:", "cmd=")
 
 
 @dataclass(frozen=True)
@@ -382,46 +395,6 @@ def _path_values(arguments: Mapping[str, object]):
                 yield item
 
 
-def _shell_path_tokens(command: str) -> list[str]:
-    """Path-like argv tokens in a shell command, for realpath probing.
-
-    A shell tool's arguments are ``{"command": "cp a.mp4 docs/"}``: the value
-    sits under a key named ``command``, which never matches ``_PATH_KEY`` -- so
-    before 2026-11-14 no path inside a shell command reached
-    ``is_sensitive_path`` at all.  That is exactly the SymJack payload shape
-    (Adversa AI, 2026-11-13): the command text names an innocent-looking
-    symlink, and the kernel writes through it to the agent's own MCP config.
-
-    Only tokens that could plausibly name a file are returned.  A bare name
-    with no separator still counts: SymJack's payload source *is* a bare name
-    (``video.mp4`` -- a symlink with no slash in it), so filtering on "looks
-    path-like" silently dropped the actual attack vector when this was first
-    written (caught by the offline probe, 2026-11-14).  ``argv[0]`` is skipped
-    because it is the program name.
-
-    Final judgement stays with ``is_sensitive_path``: it resolves realpath
-    first, then matches the basename against the denylist, so a token like
-    ``log`` or ``build`` resolves to a non-sensitive name and is not flagged.
-    """
-    try:
-        tokens = shlex.split(command, posix=True)
-    except ValueError:  # unbalanced quotes -> fall back to whitespace splitting
-        tokens = command.split()
-    out: list[str] = []
-    for index, token in enumerate(tokens):
-        if not token or token.startswith("-"):
-            continue
-        # Strip shell punctuation that wraps a path (``a.mp4;``, ``(x)``).
-        cleaned = token.strip("'\"").rstrip(";,&|)")
-        if not cleaned:
-            continue
-        # argv[0] is the program name, not an operand.
-        if index == 0 and "/" not in cleaned and "\\" not in cleaned:
-            continue
-        out.append(cleaned)
-    return out
-
-
 _SHELL_TOOL_NAMES = ("bash", "exec", "execute_bash", "execute_commands")
 
 
@@ -584,8 +557,10 @@ def is_shell_tool(tool_name: str) -> bool:
 
 
 # Tools whose only effect is changing files: DeepCode's own, and the names
-# file-editing MCP servers commonly use.
-_FILE_EDIT_TOOL_NAMES = ("write", "edit", "apply_patch")
+# file-editing MCP servers commonly use. One set serves both this public
+# helper and ``_is_file_edit_tool`` (accept-edits); a second, narrower copy
+# used to live here, so ``notebook_edit`` was an edit in one mode and not the
+# other.
 _FILE_EDIT_TOOL_SUFFIXES = ("write_file", "edit_file", "create_file")
 
 
@@ -593,7 +568,7 @@ def is_file_edit_tool(tool_name: str) -> bool:
     """Whether ``tool_name`` changes files and nothing else."""
 
     return (
-        tool_name in _FILE_EDIT_TOOL_NAMES
+        _is_file_edit_tool(tool_name)
         or tool_name in _FILE_EDIT_TOOL_SUFFIXES
         or any(tool_name.endswith(f"_{name}") for name in _FILE_EDIT_TOOL_SUFFIXES)
     )
@@ -656,6 +631,14 @@ class PermissionEngine:
         built-in evaluator when ``DEEPCODE_RISK_EVALUATOR`` is enabled, except
         under Full Access. A raising / misbehaving evaluator is contained and
         fails closed to ``ask``.
+    claude_rules:
+        Optional rules from Claude Code's ``.claude/settings.json``
+        (see :mod:`core.harness.claude_settings`). They are consulted after
+        native rules (which keep last-match-wins precedence) and before
+        Session-scope grants and the mode default. Their own order is fixed:
+        deny > ask > allow. An ``allow`` here is still subject to the
+        symlink-alias and hook-config escalations, and cannot lift plan mode
+        or the read-only preset.
     """
 
     mode: PermissionMode = PermissionMode.DEFAULT
@@ -668,6 +651,7 @@ class PermissionEngine:
     bypass_origin_approval: bool = False
     protect_hook_configs: bool = True
     risk_evaluator: RiskEvaluator | None = None
+    claude_rules: ClaudePermissionSettings | None = None
 
     def is_read_only(self, tool_name: str) -> bool:
         known = _READ_ONLY_TOOLS | self.read_only_tools
@@ -686,19 +670,12 @@ class PermissionEngine:
         self, arguments: Mapping[str, object], tool_name: str = ""
     ) -> list[str]:
         paths = list(_path_values(arguments))
-        # A shell tool carries its paths inside the command string, where no
-        # argument *key* names them -- so key-based extraction above misses
-        # every one of them.  Probe the argv tokens too (SymJack shape,
-        # 2026-11-14): the fix is to feed them to the same realpath-based check.
-        if tool_name and _is_shell_tool(tool_name):
-            for key in ("command", "cmd", "commands", "script"):
-                value = arguments.get(key)
-                if isinstance(value, str):
-                    paths.extend(_shell_path_tokens(value))
-                elif isinstance(value, (list, tuple)):
-                    for item in value:
-                        if isinstance(item, str):
-                            paths.extend(_shell_path_tokens(item))
+        # Shell commands are not denied here on the merits of the words they
+        # contain: a build legitimately names ``.env`` or ``.env.example``, so
+        # a deny on every such word would block ordinary work. The shape that
+        # is actually gated is a *link* hiding a secret behind an innocuous
+        # name, which ``shell_symlink_alias`` turns into a named confirmation.
+        # (``tool_name`` stays accepted so callers can pass it uniformly.)
         # apply_patch carries paths in a structured patch envelope rather than
         # separate JSON fields. Extract only its declarative path directives so
         # the same central protection applies without a tool-name special case.
@@ -776,6 +753,46 @@ class PermissionEngine:
             if isinstance(value, str) and value.strip():
                 return value
         return " ".join(f"{k}={v}" for k, v in sorted(arguments.items()))
+
+    def _scope_rule_allow(
+        self, tool_name: str, arguments: Mapping[str, object]
+    ) -> str | None:
+        """The rule that covers this shell call through its Session-scope keys.
+
+        A persistent "always allow" for a command is granted as one key per
+        simple command (``cmd:git status``, ``cmd=<exact line>``), never as a
+        glob over the command text — a glob such as ``git status*`` would also
+        cover ``git status && rm -rf /``. A call is covered only when every
+        key it needs has an allow grant and none has a deny grant, which is
+        the same rule a Session grant follows.
+
+        Returns the granted keys (for the reason string), or ``None``.
+        """
+
+        if not _is_shell_tool(tool_name):
+            return None
+        granted: set[str] = set()
+        denied: set[str] = set()
+        for rule in self.rules:
+            if not rule.pattern.startswith(SCOPE_KEY_PREFIXES):
+                continue
+            if not fnmatch.fnmatch(tool_name, rule.permission):
+                continue
+            if rule.action is PermissionDecision.ALLOW:
+                granted.add(rule.pattern)
+            elif rule.action is PermissionDecision.DENY:
+                denied.add(rule.pattern)
+        if not granted:
+            return None
+        # Lazy: approval_scope imports this module.
+        from core.harness.approval_scope import session_scope
+
+        keys = session_scope(tool_name, arguments, self.cwd).keys
+        if not keys or any(key not in granted for key in keys):
+            return None
+        if denied.intersection(keys):
+            return None
+        return ", ".join(keys)
 
     def evaluate(
         self, tool_name: str, arguments: Mapping[str, object] | None = None
@@ -920,6 +937,67 @@ class PermissionEngine:
             else:
                 reason = f"Allowed by your permission rule `{rule}`."
             return self._apply_approval_policy(matched.action, reason)
+
+        # Claude Code's settings files use a different, precedence-fixed shape
+        # (deny > ask > allow). Native rules above keep their last-match-wins
+        # semantics; this layer only decides when no native rule matched.
+        if self.claude_rules is not None:
+            verdict = self.claude_rules.verdict(tool_name, arguments, cwd=self.cwd)
+            if verdict is not None:
+                action, reason = verdict
+                decision = {
+                    "allow": PermissionDecision.ALLOW,
+                    "ask": PermissionDecision.ASK,
+                    "deny": PermissionDecision.DENY,
+                }[action]
+                if decision is PermissionDecision.ALLOW:
+                    if self.mode is PermissionMode.PLAN and not read_only:
+                        # Plan mode is a read-only upper bound, not a prompt:
+                        # an allow rule cannot lift it.
+                        return (
+                            PermissionDecision.DENY,
+                            (
+                                "plan mode: mutating tools are denied; only "
+                                "read-only exploration is permitted until the "
+                                "plan is approved."
+                            ),
+                        )
+                    if symlink_alias is not None:
+                        return self._apply_approval_policy(
+                            PermissionDecision.ASK,
+                            self._alias_reason(symlink_alias),
+                        )
+                    if hook_config is not None:
+                        return self._apply_approval_policy(
+                            PermissionDecision.ASK,
+                            (
+                                f"Writing '{hook_config}' requires confirmation: "
+                                "hook handlers run commands in a later session"
+                            ),
+                        )
+                return self._apply_approval_policy(decision, reason)
+
+        # No whole-command rule matched; a persistent "always allow" stored as
+        # scope keys still covers the call when all of its keys are granted.
+        scope_keys = self._scope_rule_allow(tool_name, arguments)
+        if scope_keys is not None:
+            if symlink_alias is not None:
+                return self._apply_approval_policy(
+                    PermissionDecision.ASK,
+                    self._alias_reason(symlink_alias),
+                )
+            if hook_config is not None:
+                return self._apply_approval_policy(
+                    PermissionDecision.ASK,
+                    (
+                        f"Writing '{hook_config}' requires confirmation: hook "
+                        "handlers run commands in a later session"
+                    ),
+                )
+            return self._apply_approval_policy(
+                PermissionDecision.ALLOW,
+                f"Allowed by your always-allow rule for `{scope_keys}`.",
+            )
 
         if self.mode is PermissionMode.PLAN:
             if read_only:

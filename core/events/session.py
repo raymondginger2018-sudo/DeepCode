@@ -34,6 +34,7 @@ from core.agent_runtime.context import EnvironmentContext
 from core.agent_runtime.helpers import user_message
 from core.agent_runtime.hook import AgentHook, AgentHookContext
 from core.agent_runtime.microcompact import MicrocompactPolicy
+from core.agent_runtime.pruner import ToolResultPruner
 from core.agent_runtime.runner import AgentRunner, AgentRunSpec
 from core.agent_runtime.token_meter import ProviderAnchoredTokenMeter
 from core.agent_runtime.tools.base import ToolResult
@@ -75,7 +76,18 @@ from core.reasoning import ReasoningAvailability, ReasoningChannel
 from core.skills.models import SkillError
 from core.skills.runtime import SkillRuntime, SkillTurnContext
 
-_DEFAULT_MAX_TOOL_RESULT_CHARS = 60_000
+# Claude-Code-shaped tool-result budget: a result larger than this is spilled
+# to disk (full text recoverable via the returned path) and the model sees a
+# short preview instead. 60k chars ≈ 15k tokens *per resident result* is the
+# dominant per-turn history inflater on long sessions; 25k keeps whole diffs
+# and log tails while old results stop crowding every request. Hosts can tune
+# it via ``agents.defaults.max_tool_result_chars``.
+_DEFAULT_MAX_TOOL_RESULT_CHARS = 25_000
+
+# Sentinel for "host did not configure a tool-result pruner": the session then
+# leaves the runner's default policy in place. ``None`` is a real choice —
+# it disables the model-free middle-prune pass entirely.
+_UNSET_PRUNER = object()
 
 # P1-4 (GenAI course lesson 05): the tool loop + structured outputs run at a
 # low temperature so repeated executions are reproducible (0.1 vs 0.9 variance
@@ -427,6 +439,8 @@ class AgentSession:
         agent_context: tuple[str, str] | None = None,
         context_window_tokens: int | None = None,
         microcompact: bool = False,
+        max_tool_result_chars: int | None = None,
+        tool_result_pruner: ToolResultPruner | None | object = _UNSET_PRUNER,
         workspace: str | Path | None = None,
         streaming: bool = False,
         streaming_transport: bool | None = None,
@@ -459,6 +473,10 @@ class AgentSession:
         # (each prompt) here, and PreToolUse/PostToolUse in the runner. None when
         # no hooks are configured, so the whole feature is dormant at zero cost.
         self._hooks_engine = hooks_engine
+        if hooks_engine is not None:
+            # Model-backed hooks (``type: prompt|agent``) need this session's
+            # provider; attach it before any event can dispatch.
+            hooks_engine.set_prompt_runner(self._run_model_hook)
         self._session_started = False
         self._session_end_fired = False
         self._session_end_lock = asyncio.Lock()
@@ -481,8 +499,24 @@ class AgentSession:
             self._context_window_tokens = int(_cw)
         # User-facing microcompact switch: arms the model-free stale-tool-result
         # clear in the runner's pressure gate (see core.agent_runtime.
-        # microcompact). Off by default so existing runs are unchanged.
+        # microcompact). Enabled by default in the config layer (Claude-Code-like
+        # "clear old, already-consumed tool output"); a caller can still pass
+        # False explicitly to opt out.
         self._microcompact = microcompact
+        # Resolved cap for tool results entering the model-visible history.
+        # None keeps the module default; hosts wire it from user settings.
+        self._max_tool_result_chars = (
+            max_tool_result_chars or _DEFAULT_MAX_TOOL_RESULT_CHARS
+        )
+        # Model-free middle-prune of oversized tool results (see
+        # core.agent_runtime.pruner). ``_UNSET_PRUNER`` keeps the runner's
+        # default policy; ``None`` disables the pass; a ``ToolResultPruner``
+        # replaces the thresholds (agents.defaults.tool_result_prune_*).
+        self._tool_result_pruner = (
+            ToolResultPruner()
+            if tool_result_pruner is _UNSET_PRUNER
+            else tool_result_pruner
+        )
         # The execution root is model-visible Turn context, not just an
         # implementation detail of file and shell tools. This keeps Skill
         # resource paths from being mistaken for the task workspace.
@@ -739,7 +773,7 @@ class AgentSession:
                 return
         self._history.insert(0, current.message())
 
-    async def compact(self) -> dict[str, Any]:
+    async def compact(self, *, instructions: str | None = None) -> dict[str, Any]:
         """Manually summarize older history (the `/compact` command, per dsh).
 
         Operates on the RESIDENT model context only — the canonical Session
@@ -748,6 +782,9 @@ class AgentSession:
         message when a Turn is active (the runner owns the history while it
         runs) or when there is nothing worth compacting; on success the
         report carries what changed so the caller can show it.
+
+        ``instructions`` carries ``/compact <focus>``: extra guidance for the
+        summarizer (what to preserve), not a new user message.
         """
         task = self._active_turn_task or self._current_task
         if task is not None and not task.done():
@@ -757,13 +794,15 @@ class AgentSession:
             tools=self._tools,
             model=self._model,
             max_iterations=1,
-            max_tool_result_chars=_DEFAULT_MAX_TOOL_RESULT_CHARS,
+            max_tool_result_chars=self._max_tool_result_chars,
             context_window_tokens=self._context_window_tokens,
             token_meter=self._token_meter,
             compaction_summary_sink=self._compaction_summary_sink,
         )
         before = list(self._history)
-        compacted, reason = await self._runner.compact_history(spec, before)
+        compacted, reason = await self._runner.compact_history(
+            spec, before, instructions=instructions
+        )
         if compacted is None:
             raise RuntimeError(reason)
         self._history = compacted
@@ -780,7 +819,19 @@ class AgentSession:
     async def submit(self, op: Op) -> None:
         """Process one submission, emitting events onto the queue."""
         if isinstance(op, UserInput):
-            await self._run_user_input(op)
+            try:
+                await self._run_user_input(op)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:  # noqa: BLE001 - a crashed turn must end
+                # The stream consumer blocks until a terminal event; an
+                # unexpected crash inside the turn would otherwise hang every
+                # client forever with no error.
+                from loguru import logger as _lg
+
+                _lg.opt(exception=exc).error("turn crashed before a terminal event")
+                self._emit(ErrorEvent(message=f"turn failed: {exc}"))
+                self._emit(TaskComplete(final_text=None, stop_reason="error"))
         elif isinstance(op, Interrupt):
             task = self._active_turn_task or self._current_task
             if task is not None and not task.done() and task.cancelling() == 0:
@@ -886,6 +937,85 @@ class AgentSession:
             except Exception:  # noqa: BLE001 - hooks never crash a shutdown
                 logger.exception("session end hook failed")
 
+    async def _run_model_hook(self, handler, payload_json: str):
+        """Run a model-backed (``prompt``/``agent``) hook on this session's provider.
+
+        The hook's ``prompt`` is the instruction. ``$ARGUMENTS`` is replaced by
+        the hook payload; without it the payload is appended as context. The
+        model's reply is returned as stdout so the ordinary per-event decoder
+        applies unchanged.
+        """
+        import asyncio as _asyncio
+
+        from core.harness.hooks.execution import CommandResult
+
+        prompt = handler.prompt or ""
+        if "$ARGUMENTS" in prompt:
+            instruction = prompt.replace("$ARGUMENTS", payload_json)
+        else:
+            instruction = f"{prompt}\n\nHook input (JSON):\n{payload_json}"
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a hook judge for a coding agent. Follow the user's "
+                    "hook instruction exactly and reply only with the JSON "
+                    "decision it requests. Do not use tools."
+                ),
+            },
+            {"role": "user", "content": instruction},
+        ]
+        try:
+            response = await _asyncio.wait_for(
+                self._provider.chat(
+                    messages,
+                    model=self._model or None,
+                    max_tokens=1024,
+                    temperature=0.0,
+                ),
+                timeout=handler.timeout_sec,
+            )
+        except _asyncio.TimeoutError:
+            return CommandResult(
+                None, "", "", f"hook timed out after {handler.timeout_sec}s", 0
+            )
+        except Exception as exc:  # noqa: BLE001 - hooks never crash a turn
+            logger.debug("model-backed hook failed", exc_info=True)
+            return CommandResult(None, "", "", f"hook model call failed: {exc}", 0)
+        content = (response.content or "").strip()
+        if response.error_status_code is not None or response.error_kind:
+            return CommandResult(
+                None,
+                "",
+                "",
+                f"hook model call failed: {response.error_kind or response.error_status_code}",
+                0,
+            )
+        # Tolerate a fenced JSON reply; the decoder expects bare JSON.
+        if content.startswith("```"):
+            lines = content.splitlines()
+            if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+                content = "\n".join(lines[1:-1]).strip()
+        return CommandResult(0, content, "", None, 0)
+
+    async def run_notification_hook(
+        self,
+        message: str,
+        *,
+        title: str = "",
+        notification_type: str = "general",
+    ) -> None:
+        """Best-effort Notification hook; never blocks the caller."""
+        engine = self._hooks_engine
+        if engine is None or not engine.has_event("Notification"):
+            return
+        try:
+            await engine.run_notification(
+                message, title=title, notification_type=notification_type
+            )
+        except Exception:  # noqa: BLE001 - notifications are observational
+            logger.debug("notification hook failed", exc_info=True)
+
     async def _run_prompt_hooks(
         self, text: str, hook_contexts: list[str]
     ) -> str | None:
@@ -922,6 +1052,7 @@ class AgentSession:
         """
         user_input = op if isinstance(op, UserInput) else UserInput(text=op)
         text = user_input.text
+        images = tuple(user_input.images)
         if self._busy:
             self._emit(ErrorEvent(message="a turn is already in progress"))
             self._emit(TaskComplete(final_text=None, stop_reason="busy"))
@@ -1031,7 +1162,10 @@ class AgentSession:
                     ErrorEvent(message=message, warning=True)
                 )
             terminal = await self._execute_turn(
-                text, skill_context, context_note=user_input.context_note
+                text,
+                skill_context,
+                images=images,
+                context_note=user_input.context_note,
             )
         except asyncio.CancelledError:
             terminal = TaskComplete(final_text=None, stop_reason="interrupted")
@@ -1060,6 +1194,7 @@ class AgentSession:
         text: str,
         skill_context: SkillTurnContext | None,
         *,
+        images: tuple[str, ...] = (),
         context_note: str | None = None,
     ) -> TaskComplete:
         # External-command hooks (C3): SessionStart (once) + UserPromptSubmit
@@ -1078,7 +1213,9 @@ class AgentSession:
                 )
             if blocked is not None:
                 self._sync_environment_context()
-                self._history.append(user_message(text, context_note=context_note))
+                self._history.append(
+                    user_message(text, context_note=context_note, images=images)
+                )
                 return TaskComplete(
                     final_text=blocked,
                     stop_reason="blocked_by_hook",
@@ -1097,7 +1234,7 @@ class AgentSession:
                 round(__import__("time").perf_counter() - _et_t0, 2),
             )
         self._sync_environment_context()
-        self._history.append(user_message(text, context_note=context_note))
+        self._history.append(user_message(text, context_note=context_note, images=images))
         if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
             "1",
             "true",
@@ -1262,7 +1399,8 @@ class AgentSession:
             tools=self._tools,
             model=self._model,
             max_iterations=self._max_iterations,
-            max_tool_result_chars=_DEFAULT_MAX_TOOL_RESULT_CHARS,
+            max_tool_result_chars=self._max_tool_result_chars,
+            tool_result_pruner=self._tool_result_pruner,
             token_meter=self._token_meter,
             concurrent_tools=_concurrent_tools,
             temperature=(

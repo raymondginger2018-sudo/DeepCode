@@ -18,8 +18,15 @@ from core.domain.execution_security import (
     ExecutionSecurityProfile,
     FilesystemScope,
 )
+from core.harness.tools.background import (
+    BashKillTool,
+    BashOutputTool,
+    get_background_shells,
+)
 from core.harness.tools.files import EditTool, ReadTool, WriteTool
+from core.harness.tools.notebook import NotebookEditTool
 from core.harness.tools.patch import ApplyPatchTool, PatchError, parse_patch
+from core.harness.tools.recall import RecallToolResultTool
 from core.harness.tools.replace import (
     DisproportionateMatchError,
     MultipleMatchesError,
@@ -30,9 +37,12 @@ from core.harness.tools.run_steps import RunStepsTool
 from core.harness.tools.search import GlobTool, GrepTool
 from core.harness.tools.shell import BashTool
 from core.harness.tools.web import WebFetchTool
+from core.harness.tools.web_search import WebSearchTool
 
 __all__ = [
     "ApplyPatchTool",
+    "BashKillTool",
+    "BashOutputTool",
     "BashTool",
     "DisproportionateMatchError",
     "EditTool",
@@ -40,11 +50,14 @@ __all__ = [
     "GrepTool",
     "MultipleMatchesError",
     "NotFoundError",
+    "NotebookEditTool",
     "PatchError",
     "ReadTool",
+    "RecallToolResultTool",
     "RunStepsTool",
-    "WriteTool",
     "WebFetchTool",
+    "WebSearchTool",
+    "WriteTool",
     "default_coding_tools",
     "parse_patch",
     "replace",
@@ -61,11 +74,16 @@ def default_coding_tools(
     goal_runtime=None,
     execution_security_profile: ExecutionSecurityProfile | None = None,
     read_only_workspace: bool = False,
+    process_observer=None,
+    checkpoint_capture=None,
+    additional_directories: tuple[str, ...] = (),
 ):
     """Build a :class:`ToolRegistry` with the native coding tool set.
 
-    read / write / edit / apply_patch / bash / grep / glob / memory / update_plan
-    over ``workspace``. ``workspace`` is the root the tools resolve relative
+    read / write / edit / apply_patch / notebook_edit / bash / grep / glob /
+    web_fetch / web_search / memory / update_plan over ``workspace``;
+    ``bash_output`` and ``bash_kill`` manage shells started with
+    ``bash run_in_background``. ``workspace`` is the root the tools resolve relative
     paths against and, unless an explicit Full Access profile is supplied, the
     boundary write / edit / apply_patch / bash are fenced to. ``memory``
     persists notes under ``.deepcode/memory/``;
@@ -87,6 +105,11 @@ def default_coding_tools(
     commands cannot write the workspace or reach the network where the
     sandbox can fence writes (none otherwise). Every other argument is
     ignored.
+
+    ``additional_directories``: extra roots the write / edit / apply_patch /
+    notebook_edit fence accepts (Claude Code ``permissions.additionalDirectories``
+    or ``--add-dir``). They widen the fence only for writes; reads are already
+    unrestricted.
     """
     from core.agent_runtime.tools.registry import ToolRegistry
     from core.harness.memory import MemoryTool
@@ -97,6 +120,7 @@ def default_coding_tools(
         UpdateGoalTool,
     )
     from core.harness.tools.plan import UpdatePlanTool
+    from core.harness.tools.sleep import SleepTool
     from core.harness.tools.spawn_agent import (
         InterruptAgentTool,
         ListAgentsTool,
@@ -104,6 +128,7 @@ def default_coding_tools(
         SpawnAgentTool,
         WaitAgentTool,
     )
+    from core.harness.tools.tool_search import ToolSearchTool
     from core.harness.tools.user_input import RequestUserInputTool
 
     registry = ToolRegistry()
@@ -112,11 +137,19 @@ def default_coding_tools(
 
         read_only_tools = [
             ReadTool(workspace),
+            RecallToolResultTool(workspace),
             GrepTool(workspace),
             GlobTool(workspace),
+            SleepTool(),
         ]
         if fences_writes():
-            read_only_tools.append(BashTool(workspace, read_only_workspace=True))
+            read_only_tools.append(
+                BashTool(
+                    workspace,
+                    read_only_workspace=True,
+                    process_observer=process_observer,
+                )
+            )
         for tool in read_only_tools:
             registry.register(tool)
         return registry
@@ -135,30 +168,55 @@ def default_coding_tools(
         or execution_security_profile.access_preset
         is not ExecutionAccessPreset.FULL_ACCESS
     )
-    _bash = BashTool(workspace, sandbox_enabled=command_sandbox)
+    background_shells = get_background_shells(workspace)
+    _bash = BashTool(
+        workspace,
+        sandbox_enabled=command_sandbox,
+        process_observer=process_observer,
+        background_shells=background_shells,
+    )
     tools = [
         ReadTool(workspace),
+        RecallToolResultTool(workspace),
         WriteTool(
             workspace,
             allow_outside_workspace=allow_outside_workspace,
+            additional_directories=additional_directories,
+            checkpoint_capture=checkpoint_capture,
         ),
         EditTool(
             workspace,
             allow_outside_workspace=allow_outside_workspace,
+            additional_directories=additional_directories,
+            checkpoint_capture=checkpoint_capture,
         ),
         ApplyPatchTool(
             workspace,
             allow_outside_workspace=allow_outside_workspace,
+            additional_directories=additional_directories,
+            checkpoint_capture=checkpoint_capture,
+        ),
+        NotebookEditTool(
+            workspace,
+            allow_outside_workspace=allow_outside_workspace,
+            additional_directories=additional_directories,
+            checkpoint_capture=checkpoint_capture,
         ),
         # One bash instance serves both entry points: ``run_steps`` fuses the
         # sequencing, but screening/sandboxing stay in exactly one place.
         _bash,
         RunStepsTool(_bash),
+        BashOutputTool(background_shells),
+        BashKillTool(background_shells),
         GrepTool(workspace, protect_sensitive_paths=protect_sensitive_paths),
         GlobTool(workspace, protect_sensitive_paths=protect_sensitive_paths),
         MemoryTool(workspace),
         UpdatePlanTool(),  # the agent's self-driven TODO plan
         WebFetchTool(),
+        WebSearchTool(),
+        SleepTool(),
+        # Deferred schemas (MCP tools) are loaded through this on demand.
+        ToolSearchTool(registry),
     ]
     # Standalone fallback is workspace-hermetic (no ambient ~/.claude scan);
     # build_agent_session passes the full project+user set via `skills`.

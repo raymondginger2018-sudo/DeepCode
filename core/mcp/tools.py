@@ -18,7 +18,11 @@ from core.mcp.models import (
     McpToolIdentity,
 )
 from core.mcp.naming import schema_digest
-from core.mcp.schema import normalize_schema_for_openai
+from core.mcp.schema import (
+    normalize_schema_for_openai,
+    optional_properties_without_description,
+    sanitize_schema_text,
+)
 from core.observability import log_mcp_call
 
 
@@ -38,7 +42,7 @@ class McpToolAdapter(Tool):
         # The schema is normalised before the identity is built: the digest is
         # part of the identity, and an identity without it cannot answer "is
         # this the same tool another provider is advertising?".
-        raw_schema = getattr(tool_definition, "inputSchema", None)
+        raw_schema = sanitize_schema_text(getattr(tool_definition, "inputSchema", None))
         self._parameters = normalize_schema_for_openai(raw_schema)
         self.identity = McpToolIdentity(
             server_id=server.server_id,
@@ -56,6 +60,13 @@ class McpToolAdapter(Tool):
             name=visible_name,
             max_chars=_MCP_DESCRIPTION_MAX_CHARS,
         )
+        missing = optional_properties_without_description(self._parameters)
+        if missing:
+            logger.debug(
+                "MCP tool '{}' has optional properties without a description: {}",
+                visible_name,
+                ", ".join(missing),
+            )
         self.annotations = McpToolAnnotations.from_sdk(
             getattr(tool_definition, "annotations", None)
         )

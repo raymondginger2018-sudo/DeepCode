@@ -8,6 +8,9 @@ and the row's *title* is the identity — ids live on the dim detail line.
 This is the DeepCode rendition: an inline (no alternate screen)
 prompt_toolkit application that erases itself when done, leaving the
 transcript clean.
+
+``compact=True`` is the lessweb dropdown: one line per row, a ●/○ marker
+for the committed choice, a padded label column, and a six-row window.
 """
 
 from __future__ import annotations
@@ -21,11 +24,16 @@ from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import HSplit, Layout, Window
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
+from prompt_toolkit.utils import get_cwidth
 
 from cli.tui import theme
+from cli.tui.text import fit_head
 
-# dsh shows at most 8 rows and pages the rest under the filter.
-_VISIBLE_ROWS = 8
+# dsh shows at most 8 rows and pages the rest under the filter; the compact
+# dropdown keeps six single-line rows, lessweb's window.
+_DEFAULT_VISIBLE_ROWS = 8
+_COMPACT_VISIBLE_ROWS = 6
+_COMPACT_TITLE_CELLS = 40
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +59,9 @@ class PickerItem:
     # pairing); empty means the item has no cycled dimension.
     variants: tuple[PickerVariant, ...] = ()
     initial_variant: int = 0
+    # The committed choice, marked ● (vs ○) in the compact dropdown; the
+    # cursor is a separate signal for where the keys currently are.
+    selected: bool = False
 
     def matches(self, query: str) -> bool:
         needle = query.casefold()
@@ -86,12 +97,20 @@ class Picker:
         title: str,
         initial_scope: int = 0,
         variant_hint: str = "variant",
+        compact: bool = False,
     ) -> None:
         if not scopes:
             raise ValueError("picker needs at least one scope")
         self._scopes = list(scopes)
         self._title = title
         self._variant_hint = variant_hint
+        # Compact is the lessweb dropdown: one line per row, a committed
+        # marker, and a six-row window. The filter and the variant column
+        # stay, because they are what makes the list usable at 400 models.
+        self._compact = compact
+        self._visible_rows = (
+            _COMPACT_VISIBLE_ROWS if compact else _DEFAULT_VISIBLE_ROWS
+        )
         self._scope_index = initial_scope % len(self._scopes)
         self._selected = 0
         self._window_start = 0
@@ -120,8 +139,8 @@ class Picker:
         self._selected = (self._selected + step) % count
         if self._selected < self._window_start:
             self._window_start = self._selected
-        elif self._selected >= self._window_start + _VISIBLE_ROWS:
-            self._window_start = self._selected - _VISIBLE_ROWS + 1
+        elif self._selected >= self._window_start + self._visible_rows:
+            self._window_start = self._selected - self._visible_rows + 1
 
     def _variant_of(self, item: PickerItem) -> PickerVariant | None:
         if not item.variants:
@@ -152,11 +171,15 @@ class Picker:
         return fragments
 
     def _row_fragments(self) -> StyleAndTextTuples:
+        if self._compact:
+            return self._compact_row_fragments()
         filtered = self._filtered()
         if not filtered:
             return [("", "   no matches")]
         fragments: StyleAndTextTuples = []
-        visible = filtered[self._window_start : self._window_start + _VISIBLE_ROWS]
+        visible = filtered[
+            self._window_start : self._window_start + self._visible_rows
+        ]
         for offset, item in enumerate(visible):
             index = self._window_start + offset
             selected = index == self._selected
@@ -177,23 +200,79 @@ class Picker:
                 detail = f"{detail} · unavailable: {item.disabled_reason}".strip(" ·")
             if detail:
                 fragments.append(("", f"\n     {detail}"))
-        above = self._window_start
-        below = len(filtered) - (self._window_start + len(visible))
-        if above > 0 or below > 0:
-            fragments.append(("", f"\n   … {above} above · {below} below"))
+        fragments.extend(self._pager(filtered, len(visible)))
         return fragments
+
+    def _compact_row_fragments(self) -> StyleAndTextTuples:
+        """The lessweb dropdown: one line per row, nothing indented below.
+
+        The committed choice carries ●/○, the cursor is the ❯, and the
+        title is padded to the widest visible row so the dim detail column
+        starts at the same place for every row.
+        """
+        filtered = self._filtered()
+        if not filtered:
+            return [("", "   no matches")]
+        start = self._window_start
+        visible = filtered[start : start + self._visible_rows]
+        titles = [fit_head(item.title, _COMPACT_TITLE_CELLS) for item in visible]
+        width = max((get_cwidth(title) for title in titles), default=0)
+        fragments: StyleAndTextTuples = []
+        for offset, (item, title) in enumerate(zip(visible, titles)):
+            index = start + offset
+            cursor = index == self._selected
+            if offset:
+                fragments.append(("", "\n"))
+            pointer = f" {theme.PICKER_POINTER} " if cursor else "   "
+            mark = (
+                theme.PICKER_MARK_SELECTED
+                if item.selected
+                else theme.PICKER_MARK_UNSELECTED
+            )
+            title_style = (
+                theme.PICKER_SELECTED_STYLE_PTK
+                if cursor
+                else theme.PICKER_TITLE_STYLE_PTK
+            )
+            pad = " " * max(0, width - get_cwidth(title))
+            fragments.append((title_style, f"{pointer}{mark} {title}{pad}"))
+            detail = self._compact_detail(item)
+            if detail:
+                fragments.append((theme.PICKER_DETAIL_STYLE_PTK, f"  {detail}"))
+        fragments.extend(self._pager(filtered, len(visible)))
+        return fragments
+
+    def _compact_detail(self, item: PickerItem) -> str:
+        parts: list[str] = []
+        if item.detail:
+            parts.append(item.detail)
+        variant = self._variant_of(item)
+        if variant is not None:
+            parts.append(f"{self._variant_hint} {variant.label}")
+        if item.disabled_reason:
+            parts.append(f"unavailable: {item.disabled_reason}")
+        return " · ".join(parts)
+
+    def _pager(self, filtered: list[PickerItem], visible: int) -> StyleAndTextTuples:
+        above = self._window_start
+        below = len(filtered) - (self._window_start + visible)
+        if above > 0 or below > 0:
+            return [("", f"\n   … {above} above · {below} below")]
+        return []
 
     def _rows_height(self) -> int:
         filtered = self._filtered()
         if not filtered:
             return 1
-        visible = min(len(filtered), _VISIBLE_ROWS)
+        visible = min(len(filtered), self._visible_rows)
+        pager = 1 if len(filtered) > visible else 0
+        if self._compact:
+            return visible + pager
         details = sum(
             1
             for item in filtered[self._window_start : self._window_start + visible]
             if item.detail or item.disabled_reason
         )
-        pager = 1 if len(filtered) > visible else 0
         return visible + details + pager
 
     def _hint_fragments(self) -> StyleAndTextTuples:

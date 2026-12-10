@@ -11,6 +11,7 @@ exercises it.
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import sys
@@ -25,6 +26,8 @@ from prompt_toolkit.filters import Condition, has_completions
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
+from prompt_toolkit.key_binding.key_processor import KeyPress
+from prompt_toolkit.keys import Keys
 from prompt_toolkit.patch_stdout import patch_stdout
 from prompt_toolkit.styles import Style
 
@@ -50,6 +53,72 @@ _MAX_COMPLETIONS = 30
 # that never changes. Motion costs only while there is motion.
 _ANIMATION_INTERVAL_SECONDS = 0.1
 _IDLE_PROBE_SECONDS = 0.25
+
+# Shift+Enter has no key of its own on a Windows console: prompt_toolkit's
+# win32 reader maps Enter to ControlM whatever the modifiers hold, so the
+# raw KEY_EVENT_RECORD is the only place the Shift bit survives. Map it onto
+# ControlJ (the newline key) once, process-wide, so the same c-j binding
+# serves both gestures. A terminal that never reports the modifier simply
+# keeps sending a plain Enter.
+_VK_RETURN = 0x0D
+_SHIFT_PRESSED = 0x0010
+_CTRL_MASK = 0x0008 | 0x0004
+_ALT_MASK = 0x0002 | 0x0001
+
+
+def _is_shift_enter(ev) -> bool:
+    """Whether a win32 KEY_EVENT_RECORD is Shift+Enter (not Ctrl/Alt)."""
+    try:
+        state = getattr(ev, "ControlKeyState", 0)
+        return (
+            bool(getattr(ev, "KeyDown", False))
+            and getattr(ev, "VirtualKeyCode", None) == _VK_RETURN
+            and bool(state & _SHIFT_PRESSED)
+            and not state & (_CTRL_MASK | _ALT_MASK)
+        )
+    except Exception:  # noqa: BLE001 - an input path must never raise
+        return False
+
+
+def _shift_enter_keypress(ev) -> KeyPress | None:
+    """The newline key press for Shift+Enter, or None for any other event."""
+    if _is_shift_enter(ev):
+        return KeyPress(Keys.ControlJ, "\n")
+    return None
+
+
+def _install_windows_shift_enter() -> None:
+    """Teach the win32 console reader that Shift+Enter means newline."""
+    if sys.platform != "win32":
+        return
+    try:
+        from prompt_toolkit.input.win32 import ConsoleInputReader
+    except Exception:  # noqa: BLE001 - another input backend is in use
+        return
+    if getattr(ConsoleInputReader, "_deepcode_shift_enter", False):
+        return
+    original = getattr(ConsoleInputReader, "_event_to_key_presses", None)
+    if original is None:  # a prompt_toolkit rewrite: Ctrl+J still works
+        return
+
+    @functools.wraps(original)
+    def _patched(self, ev):
+        press = _shift_enter_keypress(ev)
+        return [press] if press is not None else original(self, ev)
+
+    ConsoleInputReader._event_to_key_presses = _patched
+    ConsoleInputReader._deepcode_shift_enter = True
+
+
+def _continuation_prompt(width: int, line_number: int, wrap_count: int) -> str:
+    """Mark inserted newlines with ``… `` — never a soft-wrapped first line."""
+    return theme.CONTINUATION if line_number > 0 else ""
+
+
+def _is_subsequence(needle: str, haystack: str) -> bool:
+    """``mdl`` finds ``model``: every typed character, in order."""
+    it = iter(haystack.casefold())
+    return all(char in it for char in needle.casefold())
 
 
 class InputInterrupted(Exception):
@@ -99,14 +168,31 @@ class TuiCompleter(Completer):
 
     def _completions(self, document):
         text = document.text_before_cursor
-        if text.startswith("/") and " " not in text:
-            prefix = text[1:]
-            for name in REGISTRY:
-                if name.startswith(prefix):
-                    yield Completion(name, start_position=-len(prefix))
+        # The prompt holds newlines now, so completion is per line: a second
+        # line that starts with "/" is a command just like the first.
+        line = text.rsplit("\n", 1)[-1]
+        if line.startswith("/") and " " not in line:
+            prefix = line[1:]
+            emitted = [
+                name for name in REGISTRY if name.startswith(prefix.casefold())
+            ]
+            if len(prefix) >= 2:
+                for name in REGISTRY:
+                    if name not in emitted and _is_subsequence(prefix, name):
+                        emitted.append(name)
+            for name in emitted[:_MAX_COMPLETIONS]:
+                command = REGISTRY[name]
+                # The registry already knows what each command is for; show
+                # it beside the name instead of making /help the only place.
+                yield Completion(
+                    name,
+                    start_position=-len(prefix),
+                    display=f"/{name}",
+                    display_meta=command.help,
+                )
             return
-        if text.startswith("/"):
-            name, _, argument = text[1:].partition(" ")
+        if line.startswith("/"):
+            name, _, argument = line[1:].partition(" ")
             provider = self._argument_provider
             if provider is not None and " " not in argument:
                 emitted = False
@@ -117,9 +203,9 @@ class TuiCompleter(Completer):
                     return
             # Commands without argument candidates keep @path / $skill
             # completion for free-form arguments below.
-        dollar = text.rfind("$")
-        if dollar >= 0 and (dollar == 0 or text[dollar - 1].isspace()):
-            fragment = text[dollar + 1 :]
+        dollar = line.rfind("$")
+        if dollar >= 0 and (dollar == 0 or line[dollar - 1].isspace()):
+            fragment = line[dollar + 1 :]
             if fragment and any(character.isspace() for character in fragment):
                 return
             try:
@@ -131,20 +217,26 @@ class TuiCompleter(Completer):
             except Exception:  # noqa: BLE001 - completion must remain best effort
                 records = ()
             for record in records:
-                if record.status != "active" or not record.name.casefold().startswith(
-                    fragment.casefold()
+                folded = record.name.casefold()
+                if record.status != "active" or not (
+                    folded.startswith(fragment.casefold())
+                    or (
+                        len(fragment) >= 2
+                        and _is_subsequence(fragment, record.name)
+                    )
                 ):
                     continue
                 yield Completion(
                     record.name,
                     start_position=-len(fragment),
-                    display=f"${record.name} — {record.description}",
+                    display=f"${record.name}",
+                    display_meta=record.description or "",
                 )
             return
-        at = text.rfind("@")
+        at = line.rfind("@")
         if at == -1:
             return
-        fragment = text[at + 1 :]
+        fragment = line[at + 1 :]
         if any(ch.isspace() for ch in fragment):
             return
         yield from self._path_completions(fragment)
@@ -174,7 +266,9 @@ class TuiCompleter(Completer):
                 continue
             if stem and not entry.name.startswith(stem):
                 continue
-            rel = entry.relative_to(workspace)
+            # Forward slashes on every platform: @refs read the same in the
+            # prompt as they do in the transcript.
+            rel = entry.relative_to(workspace).as_posix()
             suffix = "/" if entry.is_dir() else ""
             yield Completion(f"{rel}{suffix}", start_position=-len(fragment))
             count += 1
@@ -203,6 +297,8 @@ class InputReader:
         # The caret, asked on every repaint: it changes while an approval
         # waits for an answer.
         prompt_provider: Callable[[], StyleAndTextTuples] | None = None,
+        # Shift+Tab asks the app to cycle plan/access for the next Turn.
+        cycle_access: Callable[[], None] | None = None,
     ) -> None:
         self.interactive = sys.stdin.isatty()
         self._prompt_session: PromptSession | None = None
@@ -249,6 +345,22 @@ class InputReader:
                     toggle_transcript()
                 event.app.invalidate()
 
+            # Enter submits; Ctrl+J (and Shift+Enter, where the console
+            # reports it) starts a new line so a draft can hold a pasted
+            # block. Ctrl+J on an empty prompt stays a no-op: Esc must keep
+            # meaning "interrupt the Turn".
+            @bindings.add("c-j", filter=~empty_draft)
+            def _newline(event) -> None:
+                event.current_buffer.insert_text("\n")
+
+            if cycle_access is not None:
+
+                @bindings.add("s-tab", filter=~menu_open)
+                def _cycle_access(event) -> None:
+                    cycle_access()
+                    event.app.invalidate()
+
+            _install_windows_shift_enter()
             self._prompt_session = PromptSession(
                 history=FileHistory(str(history_path)),
                 completer=self._completer,
@@ -257,6 +369,7 @@ class InputReader:
                 # a slow answer must delay only the menu, never typing.
                 complete_in_thread=True,
                 key_bindings=bindings,
+                prompt_continuation=_continuation_prompt,
                 bottom_toolbar=status_provider,
                 style=Style.from_dict(theme.STATUS_STYLE_RULES),
             )
@@ -272,6 +385,16 @@ class InputReader:
         provider: Callable[[str, str], Iterable[str]],
     ) -> None:
         self._completer.set_argument_provider(provider)
+
+    def refresh(self) -> None:
+        """Repaint the prompt after state changed off the key path."""
+        session = self._prompt_session
+        if session is None:
+            return
+        try:
+            session.app.invalidate()
+        except Exception:  # no app is running yet
+            logger.debug("prompt repaint skipped", exc_info=True)
 
     async def _animate(self) -> None:
         """Repaint the prompt while the status line has something moving.

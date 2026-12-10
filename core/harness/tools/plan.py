@@ -69,9 +69,12 @@ class UpdatePlanTool(Tool):
         return (
             "Maintain a short TODO plan for a multi-step task. Provide the full "
             "list of steps (each with status pending | in_progress | completed) "
-            "and an optional one-line explanation; call again to update "
-            "progress. At most one step may be in_progress at a time. Use it to "
-            "plan and track your own work on non-trivial tasks."
+            "and an optional one-line explanation. At most one step may be "
+            "in_progress at a time. Call it again immediately after each step "
+            "finishes — mark that step completed and the next one in_progress, "
+            "before starting the next step — so the user sees progress as it "
+            "happens; never wait until the end to mark everything completed. "
+            "Use it to plan and track your own work on non-trivial tasks."
         )
 
     @property

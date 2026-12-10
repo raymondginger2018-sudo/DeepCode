@@ -586,10 +586,8 @@ def test_default_shell_is_a_real_executable():
 
 @pytest.fixture
 def fresh_shell_probe():
-    """Clear the once-per-process shell probe around a test."""
-    sandbox._probe_shell.cache_clear()
+    """Marker for tests that patch PATH: the probe is deliberately uncached."""
     yield
-    sandbox._probe_shell.cache_clear()
 
 
 def test_posix_default_is_unchanged(monkeypatch, fresh_shell_probe):
@@ -615,14 +613,15 @@ def test_windows_probe_falls_back_to_sh(monkeypatch, fresh_shell_probe):
     assert sandbox._probe_shell() == r"C:\bin\sh.exe"
 
 
-def test_windows_probe_without_any_shell_keeps_the_posix_default(
+def test_windows_probe_without_any_shell_names_the_install(
     monkeypatch, fresh_shell_probe
 ):
-    # No silent substitution to a different shell language: keep the POSIX path so
-    # the failure surfaces at the spawn site with the offending path in it.
+    # No silent substitution to a different shell language: the failure names the
+    # install that provides one instead of surfacing as a bare WinError later.
     monkeypatch.setattr(sandbox.os, "name", "nt")
     monkeypatch.setattr(sandbox.shutil, "which", lambda name: None)
-    assert sandbox._probe_shell() == "/bin/bash"
+    with pytest.raises(FileNotFoundError, match="Git for Windows"):
+        sandbox._probe_shell()
 
 
 def test_env_override_wins(monkeypatch, fresh_shell_probe):
@@ -648,6 +647,16 @@ def test_unsandboxed_command_uses_the_resolved_shell(monkeypatch, tmp_path):
     wrapped = build_exec_command(command="echo hi", workspace=tmp_path)
     assert wrapped.backend == "disabled"
     assert wrapped.argv == [default_shell(), "-c", "echo hi"]
+
+
+def test_cmd_exe_uses_its_slash_c_switch(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEEPCODE_SANDBOX", "0")
+    command = "echo hi"
+    shell = r"C:\Windows\System32\cmd.exe"
+
+    wrapped = build_exec_command(command=command, workspace=tmp_path, shell=shell)
+
+    assert wrapped.argv == [shell, "/c", command]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="the missing-shell failure is Windows-only")
@@ -800,9 +809,8 @@ def test_windows_never_runs_commands_in_wsl(
 ):
     """System32's bash.exe starts a Linux distro, not the user's Windows tools.
 
-    With no Git for Windows the probe must not substitute it: the POSIX path
-    is kept so the failure surfaces at the spawn site instead of silently
-    running commands inside a Linux distro.
+    With no Git for Windows the probe must not substitute it: it raises with
+    install guidance instead of silently running commands inside a Linux distro.
     """
 
     from core.harness.sandbox import build_exec_command
@@ -813,8 +821,8 @@ def test_windows_never_runs_commands_in_wsl(
         "core.harness.sandbox.shutil.which",
         lambda name, *_a, **_k: launcher if name == "bash" else None,
     )
-    wrapped = build_exec_command(command="echo hi", workspace=tmp_path, enabled=False)
-    assert wrapped.argv == ["/bin/bash", "-c", "echo hi"]
+    with pytest.raises(FileNotFoundError, match="Git for Windows"):
+        build_exec_command(command="echo hi", workspace=tmp_path, enabled=False)
 
 
 def test_frozen_build_runs_the_job_launcher_through_its_own_executable(

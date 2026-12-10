@@ -16,7 +16,11 @@ from core.agent_runtime.helpers import (
     is_context_note_message,
 )
 
-COMPACT_TRIGGER_FRACTION = 0.9
+# Start reducing context at 85% of the usable budget instead of 90%: the ladder
+# (microcompact → prune → summarize) then has headroom to run before the next
+# turn overflows, and average request size stays lower. Claude Code's
+# auto-compact likewise fires before the hard window limit.
+COMPACT_TRIGGER_FRACTION = 0.85
 # The estimator's own char/token ratio, reused so the window share and
 # the conversation share are measured in the same unit.
 _CHARS_PER_TOKEN = 4

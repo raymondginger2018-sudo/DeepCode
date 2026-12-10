@@ -34,10 +34,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
 import subprocess
+import time
 import sys
 from pathlib import Path
 
@@ -78,6 +80,92 @@ def _disabled() -> bool:
     return raw.strip().lower() in {"0", "false", "off", "no"}
 
 
+# ── UpSkill 失败样本镜像（scripts/upskill.py 的输入） ───────────────────────
+# 不改 hooks.json：声明不变 ⇒ 项目钩子的批准摘要不变，无需重新信任。这里只把
+# 已判定失败的调用另存一份更完整的样本（含 tool_input），供失败蒸馏使用。
+_UPSKILL_DIR = Path(".deepcode") / "upskill"
+_UPSKILL_FILE = _UPSKILL_DIR / "failures.jsonl"
+_UPSKILL_DEDUP_SECS = 600
+_UPSKILL_MAX_INPUT = 4000
+_UPSKILL_MAX_RESULT = 2000
+_UPSKILL_TAIL_BYTES = 2 * 1024 * 1024
+
+
+def _upskill_capture_enabled() -> bool:
+    raw = os.environ.get("DEEPCODE_UPSKILL_CAPTURE", "1")
+    return raw.strip().lower() not in {"0", "false", "off", "no"}
+
+
+def _fingerprint(tool: str, text: str) -> str:
+    normalized = " ".join(text.split())[:600].lower()
+    return hashlib.sha256(f"{tool}\0{normalized}".encode("utf-8")).hexdigest()[:16]
+
+
+def _recent_fingerprints(path: Path, now: float) -> set[str]:
+    """Fingerprints recorded inside the dedup window (tail-bounded read)."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - _UPSKILL_TAIL_BYTES))
+            raw = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return set()
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        try:
+            ts = float(record.get("ts") or 0)
+        except (TypeError, ValueError):
+            continue
+        if now - ts <= _UPSKILL_DEDUP_SECS:
+            fp = record.get("fingerprint")
+            if isinstance(fp, str):
+                seen.add(fp)
+    return seen
+
+
+def _record_upskill_failure(payload: dict, text: str, tool: str) -> None:
+    """Append one failure sample; never raises into the hook's contract."""
+    if not _upskill_capture_enabled():
+        return
+    now = time.time()
+    fp = _fingerprint(tool, text)
+    path = Path.cwd() / _UPSKILL_FILE
+    if fp in _recent_fingerprints(path, now):
+        return
+    tool_input = payload.get("tool_input")
+    if isinstance(tool_input, str):
+        input_text = tool_input
+    else:
+        try:
+            input_text = json.dumps(tool_input, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            input_text = str(tool_input)
+    record = {
+        "ts": now,
+        "fingerprint": fp,
+        "session_id": str(payload.get("session_id") or "")[:120],
+        "cwd": str(Path.cwd()),
+        "tool_name": tool,
+        "tool_input": input_text[:_UPSKILL_MAX_INPUT],
+        "result_excerpt": text[:_UPSKILL_MAX_RESULT],
+    }
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, line.encode("utf-8"))
+    finally:
+        os.close(fd)
+
+
 def _dispatch(tool: str, reason: str) -> None:
     """把失败交给接线层（cerebellum_dispatch.py），立刻返回。
 
@@ -92,7 +180,9 @@ def _dispatch(tool: str, reason: str) -> None:
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "DETACHED_PROCESS", 0),
+        # CREATE_NO_WINDOW 而不是 DETACHED_PROCESS：后者让子进程没有控制台，
+        # 它再派生控制台程序时 Windows 会新开一个可见的黑框（INK 启动实测）。
+        creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0),
     )
 
 
@@ -116,6 +206,10 @@ def main() -> int:
 
     tool = str(payload.get("tool_name") or "unknown")[:80]
     reason = " ".join(text.split())[:180] or "(empty)"
+    try:
+        _record_upskill_failure(payload, text, tool)
+    except Exception as exc:  # noqa: BLE001 - fail-open, capture must not block
+        print(f"upskill capture failed: {exc}", file=sys.stderr)
     try:
         _dispatch(tool, reason)
     except Exception as exc:  # noqa: BLE001 - fail-open

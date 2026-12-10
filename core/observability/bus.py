@@ -51,6 +51,37 @@ from core.observability.records import (
     truncate,
 )
 
+
+def _redacted_preview(value: Any, limit: int) -> str | None:
+    """Cap and redact one log preview.
+
+    Redaction runs *before* truncation: a credential whose tail is cut off no
+    longer matches the rule and its prefix would survive in the log. The
+    record's full-content hashes are computed from the original text, so
+    forensic comparisons are unaffected. ``DEEPCODE_REDACT_LOGS=0`` disables
+    this independently of outbound redaction — a user who lets the model see a
+    credential may still not want it in a log file.
+    """
+    if value is None:
+        return None
+    if os.environ.get("DEEPCODE_REDACT_LOGS", "").strip().lower() in {
+        "0",
+        "false",
+        "off",
+        "no",
+    }:
+        return truncate(value, limit)
+    from core.harness.redaction import redact_text
+
+    if not isinstance(value, str):
+        try:
+            value = json.dumps(value, ensure_ascii=False, default=str)
+        except Exception:  # noqa: BLE001 - logging must never break the caller
+            value = str(value)
+    redacted, _hits = redact_text(value)
+    return truncate(redacted, limit)
+
+
 if TYPE_CHECKING:
     from core.config import LoggerConfig
 
@@ -105,7 +136,9 @@ _MCP_PREVIEW_CHARS = 2000
 # --- transparency-log chain state (P1-1) -----------------------------------
 # Keyed by *resolved* log path, not by task_id: two tasks can share a
 # fallback file (both unbound -> ``logs/llm.jsonl``) and splitting the chain
-# by task id would hand out the same predecessor hash twice. The value is the
+# by task id would hand out the same predecessor hash twice. One file must
+# also never have two keys (``_chain_key`` folds Windows' ``\\?\`` spelling).
+# The value is the
 # ``entry_hash`` of the last line this process appended, or the hash recovered
 # from the file tail the first time we touch a file after a restart.
 _CHAIN_LOCK = threading.Lock()
@@ -326,11 +359,11 @@ def log_llm_call(
         status=status,
         finish_reason=finish_reason,
         usage=usage,
-        request_preview=truncate(request, _LLM_PREVIEW_CHARS),
-        response_preview=truncate(response, _LLM_PREVIEW_CHARS),
-        reasoning_preview=truncate(reasoning, _LLM_PREVIEW_CHARS),
+        request_preview=_redacted_preview(request, _LLM_PREVIEW_CHARS),
+        response_preview=_redacted_preview(response, _LLM_PREVIEW_CHARS),
+        reasoning_preview=_redacted_preview(reasoning, _LLM_PREVIEW_CHARS),
         tool_calls=tool_calls,
-        error=truncate(error, _LLM_PREVIEW_CHARS),
+        error=_redacted_preview(error, _LLM_PREVIEW_CHARS),
         endpoint_host=endpoint_host,
         endpoint_class=endpoint_class,
         request_nonce=request_nonce,
@@ -358,9 +391,9 @@ def log_mcp_call(
         tool=tool,
         duration_ms=duration_ms,
         status=status,
-        arguments_preview=truncate(arguments, _MCP_PREVIEW_CHARS),
-        result_preview=truncate(result, _MCP_PREVIEW_CHARS),
-        error=truncate(error, _MCP_PREVIEW_CHARS),
+        arguments_preview=_redacted_preview(arguments, _MCP_PREVIEW_CHARS),
+        result_preview=_redacted_preview(result, _MCP_PREVIEW_CHARS),
+        error=_redacted_preview(error, _MCP_PREVIEW_CHARS),
     )
     _write_jsonl(_resolve_channel_path(record.task_id, "mcp.jsonl"), record.to_jsonl())
 
@@ -619,6 +652,28 @@ def transparency_log_enabled() -> bool:
     }
 
 
+def _chain_key(path: Path) -> str:
+    """One cache key per file, whatever spelling ``resolve`` picked.
+
+    On Windows ``Path.resolve`` can answer with a ``\\\\?\\`` extended-length
+    name for a file another thread still sees spelled the ordinary way (seen
+    while the file is being created). Two spellings would be two cached tails
+    for one file and fork the chain, so the extended-length prefix and the
+    letter case are folded here.
+    """
+    try:
+        key = str(path.resolve())
+    except OSError:
+        key = str(path)
+    unc_prefix = "\\\\?\\UNC\\"
+    extended_prefix = "\\\\?\\"
+    if key.startswith(unc_prefix):
+        key = "\\\\" + key[len(unc_prefix) :]
+    elif key.startswith(extended_prefix):
+        key = key[len(extended_prefix) :]
+    return os.path.normcase(key)
+
+
 def _append_llm_record(path: Path, record: LLMLogRecord) -> None:
     """Append an LLM record, extending the per-file hash chain.
 
@@ -631,10 +686,7 @@ def _append_llm_record(path: Path, record: LLMLogRecord) -> None:
     if not transparency_log_enabled():
         _write_jsonl(path, record.to_jsonl())
         return
-    try:
-        key = str(path.resolve())
-    except OSError:
-        key = str(path)
+    key = _chain_key(path)
     with _CHAIN_LOCK:
         if key not in _CHAIN_TAIL:
             _CHAIN_TAIL[key] = _recover_tail_entry_hash(path)

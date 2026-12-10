@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import pytest
 
+from core.harness.sandbox import default_shell
 from scripts.ci_scope import affects_desktop, affects_runtime
 
 
@@ -166,8 +167,11 @@ def test_scope_action_uses_the_full_diff_and_fails_safe(tmp_path, scenario):
     git("add", "README.md")
     git("commit", "-m", "documentation update")
     output = tmp_path / "action-output"
+    # The action's first line is ``#!/usr/bin/env bash``; run it with the
+    # harness shell, which is the real bash on this host (PATH's ``bash`` is
+    # the WSL launcher on native Windows and cannot run this script).
     subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", script],
+        [default_shell(), "-e", "-o", "pipefail", "-c", script],
         cwd=tmp_path,
         env={
             **os.environ,

@@ -16,6 +16,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from core.agent_runtime.processes import hidden_console_kwargs
 from core.dictation.client import TranscriptionFailed
 
 _CLI_NAME = "parakeet-mlx"
@@ -106,6 +107,7 @@ class LocalParakeetClient:
                     env=env,
                     timeout=self._timeout_seconds,
                     check=False,
+                    **hidden_console_kwargs(),
                 )
             except subprocess.TimeoutExpired as exc:
                 raise TranscriptionFailed(

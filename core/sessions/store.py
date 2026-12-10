@@ -33,6 +33,7 @@ next append starts a fresh one, and rewrites keep it.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import threading
@@ -62,6 +63,13 @@ from core.sessions.models import (
     _new_session_id,
     _utcnow_iso,
 )
+from core.sessions.search import (
+    SessionSearchHit,
+    search_text,
+)
+from core.sessions.search import (
+    search_sessions as _search_sessions,
+)
 
 # Taking a run lease and writing its holder's name are two steps, and the name
 # is rewritten in place. In this process both happen under this lock, as does
@@ -69,6 +77,49 @@ from core.sessions.models import (
 # half-way and takes it for another one. Module-wide because every store in
 # the process shares the same lock files.
 _run_lease_lock = threading.Lock()
+
+logger = logging.getLogger(__name__)
+
+# The startup ACL repair sweep is throttled to once per week, but when it does
+# run it spawns one icacls per entry: minutes of CreateProcess on a mature
+# tree, all of it previously on the startup path.  Every private path is
+# already restricted at creation, so the sweep is only a repair; run it on a
+# daemon thread instead of making the store wait.
+_acl_sweep_thread: threading.Thread | None = None
+_acl_sweep_thread_lock = threading.Lock()
+
+
+def _sweep_private_tree_quietly(root: Path) -> None:
+    try:
+        # One sweep at a time across processes; harden_private_tree re-checks
+        # its stamp under this lock, so a process that lost the race skips.
+        with exclusive_file_lock(root / ".acl-sweep.lock"):
+            harden_private_tree(root)
+    except Exception:  # noqa: BLE001 - repair must never take the runtime down
+        logger.warning("private-tree ACL repair sweep failed", exc_info=True)
+
+
+def _schedule_private_tree_hardening(root: Path) -> None:
+    """Repair ``root`` off the startup path on Windows, synchronously elsewhere.
+
+    Non-Windows ``harden_private_tree`` is a cheap ``os.walk`` + ``chmod`` used
+    by callers that expect a repaired tree when the constructor returns.
+    """
+
+    if os.name != "nt":
+        harden_private_tree(root)
+        return
+    global _acl_sweep_thread
+    with _acl_sweep_thread_lock:
+        if _acl_sweep_thread is not None and _acl_sweep_thread.is_alive():
+            return
+        _acl_sweep_thread = threading.Thread(
+            target=_sweep_private_tree_quietly,
+            args=(root,),
+            name="deepcode-acl-sweep",
+            daemon=True,
+        )
+        _acl_sweep_thread.start()
 
 
 class _RunLease(FileLease):
@@ -101,7 +152,8 @@ class SessionStore:
             if root
             else (deepcode_home() / "sessions").resolve()
         )
-        harden_private_tree(self.root)
+        ensure_private_directory(self.root)
+        _schedule_private_tree_hardening(self.root)
         self._lock = threading.RLock()
         self._cache: dict[str, Session] = {}
         self._cache_signatures: dict[str, tuple[int, ...]] = {}
@@ -379,7 +431,7 @@ class SessionStore:
 
                 self._cache[sid] = session
                 self._remember_signature(sid)
-                self._index_session(session)
+                self._index_session(session, search=False)
                 return session
 
     def get_session(self, session_id: str) -> Session | None:
@@ -466,6 +518,11 @@ class SessionStore:
                 summaries.sort(key=lambda s: s.updated_at)
             return summaries[: max(1, limit)]
 
+    def search_sessions(self, query: str, *, limit: int = 20) -> list[SessionSearchHit]:
+        """Full-text search over session titles and transcripts."""
+
+        return _search_sessions(self, query, limit=limit)
+
     # ------------------------------------------------------------------
     # Append helpers (hot path)
     # ------------------------------------------------------------------
@@ -507,7 +564,7 @@ class SessionStore:
                 self._rewrite_metadata(session)
             self._cache[session_id] = session
             self._remember_signature(session_id)
-            self._index_session(session)
+            self._index_session(session, search=False)
             return msg
 
     def attach_task(
@@ -541,7 +598,7 @@ class SessionStore:
                 self._rewrite_tasks(session_id, session.tasks)
                 self._rewrite_metadata(session)
                 self._remember_signature(session_id)
-                self._index_session(session)
+                self._index_session(session, search=False)
                 return existing
 
             task = session.attach_task(
@@ -554,7 +611,7 @@ class SessionStore:
             self._append_jsonl(self._tasks_jsonl(session_id), task.to_dict())
             self._rewrite_metadata(session)
             self._remember_signature(session_id)
-            self._index_session(session)
+            self._index_session(session, search=False)
             return task
 
     def update_task_status(
@@ -576,7 +633,7 @@ class SessionStore:
             self._rewrite_tasks(session_id, session.tasks)
             self._rewrite_metadata(session)
             self._remember_signature(session_id)
-            self._index_session(session)
+            self._index_session(session, search=False)
             return task
 
     # ------------------------------------------------------------------
@@ -641,6 +698,142 @@ class SessionStore:
                 self._disk_signatures.pop(session_id, None)
             if self._index is not None:
                 self._index.remove_session(session_id)
+            return True
+
+    def truncate_history(self, session_id: str, keep_messages: int) -> bool:
+        """Keep only the first ``keep_messages`` transcript messages.
+
+        Canonical rewinds (undo) use this: the metadata header survives and
+        the message tail is cut at the boundary. Returns False when the
+        session does not exist.
+        """
+        with self._lock, exclusive_file_lock(self._session_lock(session_id)):
+            path = self._session_jsonl(session_id)
+            session = self.get_session(session_id)
+            if session is None:
+                return False
+            kept = max(0, min(int(keep_messages), len(session.messages)))
+            message_lines: list[str] = []
+            with path.open("r", encoding="utf-8", errors="surrogateescape") as fh:
+                for raw in fh:
+                    line = raw.rstrip("\n")
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.get("_type") == "metadata":
+                        continue
+                    message_lines.append(line)
+            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            descriptor = open_private_file(
+                tmp,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            )
+            try:
+                with os.fdopen(
+                    descriptor, "w", encoding="utf-8", errors="surrogateescape"
+                ) as fh:
+                    fh.write(session.metadata_line())
+                    fh.write("\n")
+                    for line in message_lines[:kept]:
+                        fh.write(line)
+                        fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+            finally:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+            self._cache.pop(session_id, None)
+            reloaded = self.get_session(session_id)
+            if reloaded is not None:
+                self._index_session(reloaded)
+            self._remember_signature(session_id)
+            return True
+
+    def edit_message_content(
+        self,
+        session_id: str,
+        *,
+        turn_id: str,
+        role: str,
+        content: str,
+        previous_content: str | None = None,
+    ) -> bool:
+        """Replace one transcript message's content in place.
+
+        The session log is append-only for normal operation; this rewrite
+        exists only for an explicit user edit of a historical message. The
+        message is matched by Turn and role, preferring the record whose
+        current content is ``previous_content`` so an identical text elsewhere
+        in the same Turn cannot be hit by mistake. Every other line is
+        preserved byte for byte. Returns False when the session or a matching
+        message is missing.
+        """
+        with self._lock, exclusive_file_lock(self._session_lock(session_id)):
+            path = self._session_jsonl(session_id)
+            session = self.get_session(session_id)
+            if session is None:
+                return False
+            message_lines: list[str] = []
+            candidates: list[int] = []
+            with path.open("r", encoding="utf-8", errors="surrogateescape") as fh:
+                for raw in fh:
+                    line = raw.rstrip("\n")
+                    if not line:
+                        continue
+                    try:
+                        parsed = json.loads(line)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.get("_type") == "metadata":
+                        continue
+                    message_lines.append(line)
+                    if (
+                        isinstance(parsed, dict)
+                        and parsed.get("role") == role
+                        and isinstance(parsed.get("metadata"), dict)
+                        and parsed["metadata"].get("turnId") == turn_id
+                    ):
+                        candidates.append(len(message_lines) - 1)
+            if not candidates:
+                return False
+            target = candidates[-1]
+            if previous_content is not None:
+                for index in candidates:
+                    if json.loads(message_lines[index]).get("content") == previous_content:
+                        target = index
+                        break
+            edited = json.loads(message_lines[target])
+            edited["content"] = content
+            message_lines[target] = json.dumps(edited, ensure_ascii=False)
+            tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+            descriptor = open_private_file(
+                tmp,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            )
+            try:
+                with os.fdopen(
+                    descriptor, "w", encoding="utf-8", errors="surrogateescape"
+                ) as fh:
+                    fh.write(session.metadata_line())
+                    fh.write("\n")
+                    for line in message_lines:
+                        fh.write(line)
+                        fh.write("\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, path)
+            finally:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+            self._cache.pop(session_id, None)
+            reloaded = self.get_session(session_id)
+            if reloaded is not None:
+                self._index_session(reloaded)
+            self._remember_signature(session_id)
             return True
 
     # ------------------------------------------------------------------
@@ -758,7 +951,7 @@ class SessionStore:
             session.updated_at = _utcnow_iso()
             self._rewrite_metadata(session)
             self._remember_signature(session_id)
-            self._index_session(session)
+            self._index_session(session, search=False)
             return True
 
     def reindex(self) -> int:
@@ -770,18 +963,15 @@ class SessionStore:
         with self._lock:
             if self._index is None or not self._index.available:
                 return 0
-            summaries: list[SessionSummary] = []
-            task_links: list[tuple[str, SessionTask]] = []
+            sessions: list[Session] = []
             for sid in self._disk_session_ids():
                 session = self.get_session(sid)
                 if session is None:
                     continue
-                summaries.append(self._summary_of(session))
-                for task in session.tasks:
-                    task_links.append((sid, task))
-            self._index.rebuild(summaries, task_links)
+                sessions.append(session)
+            self._index.rebuild(sessions)
             self._disk_signatures = self._all_disk_signatures()
-            return len(summaries)
+            return len(sessions)
 
     # ------------------------------------------------------------------
     # Internals
@@ -801,13 +991,22 @@ class SessionStore:
             task_count=len(session.tasks),
         )
 
-    def _index_session(self, session: Session) -> None:
+    def _index_session(self, session: Session, *, search: bool = True) -> None:
         """Push a session (and its tasks) into the index, if one is active."""
         if self._index is None or not self._index.available:
             return
         self._index.upsert_session(self._summary_of(session))
         for task in session.tasks:
             self._index.upsert_task(session.session_id, task)
+        if search:
+            # Appends skip this: re-indexing a whole transcript on every
+            # message is quadratic. The next list/search reconciles the file
+            # signature and refreshes the document once.
+            self._index.upsert_search(
+                session.session_id,
+                session.title,
+                search_text(session),
+            )
 
     def _ensure_reconciled(self) -> None:
         """Scan JSONL signatures and repair the disposable index when needed.
@@ -822,18 +1021,15 @@ class SessionStore:
         previous = self._disk_signatures
         disk_ids = list(current)
         if previous is None or set(previous) != set(current):
-            summaries: list[SessionSummary] = []
-            task_links: list[tuple[str, SessionTask]] = []
+            sessions: list[Session] = []
             for sid in disk_ids:
                 self._cache.pop(sid, None)
                 self._cache_signatures.pop(sid, None)
                 session = self.get_session(sid)
                 if session is None:
                     continue
-                summaries.append(self._summary_of(session))
-                for task in session.tasks:
-                    task_links.append((sid, task))
-            self._index.rebuild(summaries, task_links)
+                sessions.append(session)
+            self._index.rebuild(sessions)
         else:
             for sid, signature in current.items():
                 if previous.get(sid) == signature:

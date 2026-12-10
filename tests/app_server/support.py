@@ -5,9 +5,12 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
+import queue
 import threading
+from typing import Any
 
 from aiohttp.test_utils import TestClient, TestServer
 
@@ -41,6 +44,53 @@ async def control_server(
         control.interrupt.set()
         await client.close()
         await asyncio.to_thread(host.close)
+
+
+_PIPE_LINES: dict[int, "queue.Queue[bytes | None]"] = {}
+
+
+def _pipe_queue(reader) -> "queue.Queue[bytes | None]":
+    """Lines from ``reader`` on a queue fed by one daemon thread.
+
+    ``select()`` cannot watch pipes on Windows (only sockets), so tests that
+    waited there use this instead. The pump swallows the closed-stream error
+    at teardown: the test closes the pipe under it, which is not a failure.
+    """
+    lines = _PIPE_LINES.get(id(reader))
+    if lines is not None:
+        return lines
+    lines = queue.Queue()
+    # Read through a duplicate descriptor: the test closes its own reader at
+    # teardown, and on Windows closing a file object while another thread is
+    # blocked in readline() on it waits for that read, which never ends.
+    pump_source = os.fdopen(os.dup(reader.fileno()), "rb", buffering=0)
+
+    def _pump() -> None:
+        try:
+            while True:
+                line = pump_source.readline()
+                if not line:
+                    break
+                lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put(None)
+            pump_source.close()
+
+    threading.Thread(target=_pump, daemon=True).start()
+    _PIPE_LINES[id(reader)] = lines
+    return lines
+
+
+def read_pipe_message(reader, *, timeout: float = 5.0) -> dict[str, Any]:
+    """One JSON message from an App Server pipe, within ``timeout`` seconds."""
+    try:
+        line = _pipe_queue(reader).get(timeout=timeout)
+    except queue.Empty:
+        raise AssertionError("timed out waiting for App Server output") from None
+    assert line, "App Server output closed"
+    return json.loads(line)
 
 
 def auth(control):

@@ -19,6 +19,8 @@ import re
 import subprocess
 from pathlib import Path
 
+from core.agent_runtime.processes import hidden_console_kwargs
+
 _ALWAYS = (
     *("-c", "core.hooksPath=/dev/null"),
     *("-c", "core.fsmonitor=false"),
@@ -64,6 +66,7 @@ def safe_git_options(cwd: str | os.PathLike[str]) -> list[str]:
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            **hidden_console_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return options
@@ -104,6 +107,7 @@ def _require_own_work_tree(cwd: str | os.PathLike[str]) -> None:
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            **hidden_console_kwargs(),
         )
     except subprocess.TimeoutExpired as exc:
         raise MovedWorkTreeError(

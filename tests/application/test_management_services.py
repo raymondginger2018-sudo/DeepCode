@@ -54,8 +54,13 @@ def _write_mcp_plugin(root: Path) -> Path:
 
 
 def test_extension_inventory_matches_agent_skill_and_hook_discovery(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
+    # Hook discovery merges the user's ``~/.deepcode/hooks.json`` and
+    # ``~/.claude/settings.json``. Pin the home directory so a developer's
+    # real hooks cannot leak into this assertion.
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     skill_dir = workspace / ".deepcode" / "skills" / "review"
@@ -160,8 +165,10 @@ def test_untrusted_project_exposes_skill_metadata_but_not_instructions(
 
 
 def test_untrusted_project_exposes_hooks_but_blocks_them(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     _write_json(
@@ -912,9 +919,11 @@ def test_settings_update_sets_the_microcompact_switch(tmp_path, monkeypatch):
     from core.application.settings_service import SettingsService
 
     service = SettingsService(store=ConfigStore(tmp_path / "deepcode_config.json"))
-    assert service.read()["agents"]["defaults"]["microcompact"] is False
-    updated = service.update({"agents": {"defaults": {"microcompact": True}}})
-    assert updated["agents"]["defaults"]["microcompact"] is True
+    # Microcompact ships ON (Claude-Code-like clearing of old tool output);
+    # the switch still lets a user turn it off.
+    assert service.read()["agents"]["defaults"]["microcompact"] is True
+    updated = service.update({"agents": {"defaults": {"microcompact": False}}})
+    assert updated["agents"]["defaults"]["microcompact"] is False
 
 
 def _seed_oauth_mcp_server(home: Path) -> dict:

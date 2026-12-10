@@ -23,6 +23,7 @@ from core.domain.execution_security import (
     FilesystemScope,
     normalize_permission_rules,
 )
+from core.harness.claude_settings import load_claude_permission_settings
 from core.harness.permissions import (
     PermissionEngine,
     PermissionMode,
@@ -204,6 +205,7 @@ def build_permission_engine(
     default_mode: str | PermissionMode = PermissionMode.FULL_AUTO,
     mode_override: str | PermissionMode | None = None,
     execution_security_profile: ExecutionSecurityProfile | None = None,
+    project_trusted: bool = False,
 ) -> PermissionEngine:
     """Construct a :class:`PermissionEngine` from a ``SecurityConfig``.
 
@@ -211,6 +213,12 @@ def build_permission_engine(
     so callers can pass the pydantic model or ``None``. ``mode_override`` is
     reserved for child sessions that must inherit an already-resolved parent
     policy exactly.
+
+    ``project_trusted`` gates workspace-supplied Claude permission rules:
+    ``~/.claude/settings.json`` always loads, while
+    ``<workspace>/.claude/settings.json`` and ``settings.local.json`` load only
+    for a trusted project — an untrusted checkout must not be able to grant
+    itself permissions.
     """
 
     profile = resolve_execution_security_profile(
@@ -218,6 +226,9 @@ def build_permission_engine(
         default_mode=default_mode,
         mode_override=mode_override,
         profile_override=execution_security_profile,
+    )
+    loaded = load_claude_permission_settings(
+        cwd, project_trusted=project_trusted
     )
     return PermissionEngine(
         mode=PermissionMode(profile.permission_mode.value),
@@ -243,5 +254,8 @@ def build_permission_engine(
             if risk_evaluator_enabled()
             and profile.access_preset is not ExecutionAccessPreset.FULL_ACCESS
             else None
+        ),
+        claude_rules=(
+            loaded if not loaded.empty else None
         ),
     )

@@ -45,11 +45,13 @@ from core.agent_runtime.evidence_ledger import (
 )
 from core.agent_runtime.harness_metrics import FogLedger, measure_post_compaction_fog
 from core.agent_runtime.helpers import (
+    CONTEXT_NOTE_KEY,
     build_assistant_message,
     estimate_message_tokens,
     find_legal_message_start,
     history_signature,
     maybe_persist_tool_result,
+    named_tool_calls,
     renew_tool_result_references,
     truncate_text,
 )
@@ -60,20 +62,13 @@ from core.agent_runtime.injections import (
     UserSteer,
     runtime_input_to_provider_message,
 )
-from core.agent_runtime.helpers import (
-    CONTEXT_NOTE_KEY,
-    named_tool_calls,
-)
-from core.agent_runtime.token_meter import (
-    DEFAULT_TOKEN_METER_FACTORY,
-    TokenMeter,
-)
 from core.agent_runtime.microcompact import (
     MicrocompactPolicy,
 )
 from core.agent_runtime.microcompact import (
     apply_microcompact as _apply_microcompact,
 )
+from core.agent_runtime.plan_progress import PlanProgressNudge
 from core.agent_runtime.pruner import ToolResultPruner
 from core.agent_runtime.repeat_guard import (
     DEFAULT_THRESHOLDS as DEFAULT_REPEAT_THRESHOLDS,
@@ -82,18 +77,29 @@ from core.agent_runtime.repeat_guard import (
     RepeatCallTracker,
 )
 from core.agent_runtime.runner_types import (
+    _PRECOMPACT_CHECKPOINT_PREFIX,  # noqa: F401 - re-exported for callers
+    _PRECOMPACT_CONTEXT_LIMIT,  # noqa: F401 - re-exported for callers
+    _PRECOMPACT_TOTAL_LIMIT,  # noqa: F401 - re-exported for callers
     AgentRunResult,
     _build_precompact_checkpoint,
     _SamplingLimit,
 )
 from core.agent_runtime.runtime import (
     EMPTY_FINAL_RESPONSE_MESSAGE,
+    MALFORMED_TOOL_CALL_FAILURE_MESSAGE,
+    MALFORMED_TOOL_CALL_RETRY_PROMPT,
     build_finalization_retry_message,
     build_length_recovery_message,
     encode_structured_tool_result,
     ensure_nonempty_tool_result,
     is_blank_text,
+    output_limit_exhausted_message,
     repeated_external_lookup_error,
+)
+from core.agent_runtime.streaming_tools import EarlyToolPrefetch
+from core.agent_runtime.token_meter import (
+    DEFAULT_TOKEN_METER_FACTORY,
+    TokenMeter,
 )
 from core.agent_runtime.tools.base import ToolResult
 from core.agent_runtime.tools.model_notes import ERROR_HINT, with_hook_context
@@ -110,6 +116,12 @@ from core.providers.timeouts import (
     resolve_stream_max_runtime_s,
 )
 from core.reasoning import ReasoningChannel
+from core.secret_placeholders import (
+    SecretPlaceholderRegistry,
+)
+from core.secret_placeholders import (
+    is_enabled as secret_placeholders_enabled,
+)
 
 _DEFAULT_ERROR_MESSAGE = "Sorry, I encountered an error calling the AI model."
 _PERSISTED_MODEL_ERROR_PLACEHOLDER = "[Assistant reply unavailable due to model error.]"
@@ -162,7 +174,36 @@ _NAMELESS_CALL_NOTE = (
     "was not run. If you meant to call a tool, call it again by its name."
 )
 _MAX_LENGTH_RECOVERIES = 3
+# Claude Code asks for one retry after an unparseable tool call, then reports
+# that the retry also failed. The malformed call is never executed, so the
+# budget is about giving the model a chance to re-emit valid arguments, not
+# about tolerating broken payloads.
+_MAX_MALFORMED_TOOL_CALL_RECOVERIES = 1
 _SNIP_SAFETY_BUFFER = 1024
+
+# Tool-produced images (screenshots, rendered PDF pages) ride one ephemeral
+# user message in the request view: they must stay visible for the rest of the
+# run (a follow-up turn reasons about the screenshot it just took), but writing
+# base64 into the persisted history would bloat the transcript, the database,
+# and every later token estimate. The caps bound one run's image payload.
+_MAX_TURN_MEDIA_BLOCKS = 8
+_MAX_TURN_MEDIA_CHARS = 8_000_000  # base64 characters across the run
+_TURN_MEDIA_NOTE = (
+    "Images attached by the tool results above (visible for this turn):"
+)
+_TURN_MEDIA_OMITTED = (
+    "\n[{count} earlier image(s) were dropped to keep the context bounded; "
+    "read the file again if you still need them.]"
+)
+# A text-only model cannot receive tool-produced images at all. Dropping them
+# is right for the turn — the tool's text result still describes the file — but
+# the model must be told, or it will answer about an image it never saw.
+_TURN_MEDIA_UNSUPPORTED = (
+    "\n[{count} image(s) produced by the tool results above were not attached: "
+    "the current model accepts text input only. Answer from the textual result, "
+    "and tell the user to switch to an image-capable model if visual inspection "
+    "is required.]"
+)
 
 # Summarization-based compaction (C4a). When the prompt nears the context
 # budget, a model call condenses the conversation into a handoff summary that
@@ -260,6 +301,25 @@ class AgentRunSpec:
     error_message: str | None = _DEFAULT_ERROR_MESSAGE
     max_iterations_message: str | None = None
     concurrent_tools: bool = False
+    # Defer MCP/deferred tool schemas until ``tool_search`` loads them. Names
+    # are announced in the request; a discovered tool's full schema joins the
+    # tool block on the next turn. Registry-scoped, so one disclosure covers
+    # the rest of the conversation.
+    defer_tool_schemas: bool = True
+    # Optional per-run memory selection (Claude Code's side-query pattern).
+    # ``async (query: str) -> str | None`` returns a rendered block of
+    # relevant notes, or ``None``. A host that has no cheap selector leaves
+    # this unset: the index-only memory preamble still applies, with no
+    # extra model call. Failures are logged and degrade to no injection.
+    memory_selector: Any | None = None
+    # Claude Code's streaming-tool-execution idea, conservatively scoped to
+    # read-only tools: a concurrency-safe call whose arguments are complete
+    # may start while the model is still streaming. Write tools always wait
+    # for the full response, so a speculative dispatch can never create a
+    # file, run a shell command, or mutate state the model has second
+    # thoughts about. Results are keyed by (name, arguments) and reused by
+    # the normal dispatch; unreused prefetches are read-only and harmless.
+    streaming_tool_prefetch: bool = True
     fail_on_tool_error: bool = False
     # Advisory repeat-call reminders (see core.agent_runtime.repeat_guard):
     # run lengths of identical consecutive tool calls that earn an escalating
@@ -374,6 +434,12 @@ class AgentRunSpec:
         default_factory=ToolResultPruner
     )
     compaction_strategy: CompactionStrategy = DEFAULT_COMPACTION_STRATEGY
+    # Stop retrying compaction after this many consecutive summarization
+    # failures in one session. Claude Code measured 1,279 sessions with 50+
+    # such failures (up to 3,272) and ~250K wasted API calls/day; three is
+    # enough to distinguish a transient provider error from an irrecoverable
+    # context. ``0`` disables the breaker.
+    compaction_failure_limit: int = 3
     # Optional model-free microcompact pass (ZCode's applyMicrocompactPolicy).
     # When armed, old tool results (all but the most recent N) are replaced by
     # a placeholder on token pressure OR an idle timeout, before the summarizer
@@ -410,6 +476,16 @@ class AgentRunSpec:
     # compaction appends one count snapshot of the history it replaced to
     # this JSONL path. None (the default) records nothing: zero I/O.
     fog_ledger_path: str | Path | None = None
+    # Derived state, not configuration: the last ``(registry schema list,
+    # allowed names)`` pair and the filtered list built from it. A request
+    # pipeline asks for the tool block several times per model call; reusing
+    # the same object keeps the serialized definitions byte-identical between
+    # those calls (KV-prefix stability) and skips a rebuild per ask. The memo
+    # holds the registry's list strongly, so identity comparison stays valid
+    # even after the registry invalidates and rebuilds its cache.
+    _tool_definitions_memo: tuple[Any, ...] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def allowed_tool_names(self) -> frozenset[str] | None:
         if self.tool_filter is None:
@@ -419,16 +495,61 @@ class AgentRunSpec:
             return None
         return frozenset(str(name) for name in value)
 
-    def tool_definitions(self) -> list[dict[str, Any]]:
-        definitions = self.tools.get_definitions()
+    def deferred_tool_notice(self) -> str | None:
+        """Name-only announcement for schemas the request is not carrying."""
+        if not self.defer_tool_schemas:
+            return None
+        names = self.tools.undiscovered_deferred_names()
+        if not names:
+            return None
         allowed = self.allowed_tool_names()
-        if allowed is None:
-            return definitions
-        return [
-            schema
-            for schema in definitions
-            if ToolRegistry._schema_name(schema) in allowed
-        ]
+        if allowed is not None:
+            names = [name for name in names if name in allowed]
+            if not names:
+                return None
+        shown = ", ".join(names[:60])
+        more = "" if len(names) <= 60 else f" (+{len(names) - 60} more)"
+        return (
+            "Deferred tools (name only — their parameter schemas are not in "
+            "this request): "
+            f"{shown}{more}. Call the `tool_search` tool with "
+            '`select:<name>` to load a schema before calling it.'
+        )
+
+    def tool_definitions(self) -> list[dict[str, Any]]:
+        definitions = (
+            self.tools.visible_definitions()
+            if self.defer_tool_schemas
+            else self.tools.get_definitions()
+        )
+        allowed = self.allowed_tool_names()
+        discovery_version = (
+            self.tools.discovery_version if self.defer_tool_schemas else 0
+        )
+        memo = self._tool_definitions_memo
+        if (
+            memo is not None
+            and memo[0] is definitions
+            and memo[1] == allowed
+            and memo[2] == discovery_version
+        ):
+            return memo[3]
+        filtered = (
+            definitions
+            if allowed is None
+            else [
+                schema
+                for schema in definitions
+                if ToolRegistry._schema_name(schema) in allowed
+            ]
+        )
+        self._tool_definitions_memo = (
+            definitions,
+            allowed,
+            discovery_version,
+            filtered,
+        )
+        return filtered
 
 
 def _integration_denial_results(
@@ -455,6 +576,83 @@ def _integration_denial_results(
     return results, events, None
 
 
+def _block_chars(block: Mapping[str, Any]) -> int:
+    image = block.get("image_url")
+    url = image.get("url", "") if isinstance(image, dict) else ""
+    return len(str(url))
+
+
+def _provider_accepts_images(provider: Any) -> bool:
+    """True unless the provider explicitly declares text-only input.
+
+    ``input_modalities`` is ``None`` when no capability was declared; that
+    must keep the historic behaviour (attach and let the provider decide).
+    """
+    modalities = getattr(provider, "input_modalities", None)
+    return modalities is None or "image" in modalities
+
+
+class _TurnMedia:
+    """Collect tool-produced image blocks for one run's request view.
+
+    Oldest-first eviction once the run is at its image or byte budget: the
+    newest screenshot is what the next step is reasoning about, and the text
+    result it came with still names the file if the bytes had to go.
+
+    ``accepts_images=False`` (the provider declares text-only input) never
+    collects a block. Dropping them instead of raising keeps the turn alive:
+    a tool that happens to return a screenshot must not fail an otherwise
+    text-only session. The model gets a note saying the images were omitted.
+    """
+
+    def __init__(self, *, accepts_images: bool = True) -> None:
+        self._accepts_images = accepts_images
+        self._blocks: list[dict[str, Any]] = []
+        self._chars = 0
+        self._dropped = 0
+        self._unsupported = 0
+
+    def add(self, results: list[Any]) -> None:
+        for result in results:
+            for block in getattr(result, "attachments", ()) or ():
+                if not isinstance(block, dict):
+                    continue
+                if not self._accepts_images:
+                    self._unsupported += 1
+                    continue
+                size = _block_chars(block)
+                while self._blocks and (
+                    len(self._blocks) >= _MAX_TURN_MEDIA_BLOCKS
+                    or self._chars + size > _MAX_TURN_MEDIA_CHARS
+                ):
+                    self._blocks.pop(0)
+                    self._dropped += 1
+                    self._chars = sum(_block_chars(item) for item in self._blocks)
+                if self._chars + size > _MAX_TURN_MEDIA_CHARS:
+                    self._dropped += 1
+                    continue
+                self._blocks.append(block)
+                self._chars += size
+
+    def message(self) -> dict[str, Any] | None:
+        if not self._blocks and not self._unsupported:
+            return None
+        parts: list[str] = []
+        if self._blocks:
+            note = _TURN_MEDIA_NOTE
+            if self._dropped:
+                note += _TURN_MEDIA_OMITTED.format(count=self._dropped)
+            parts.append(note)
+        if self._unsupported:
+            parts.append(
+                _TURN_MEDIA_UNSUPPORTED.format(count=self._unsupported).lstrip("\n")
+            )
+        return {
+            "role": "user",
+            "content": [{"type": "text", "text": "\n".join(parts)}, *self._blocks],
+        }
+
+
 class AgentRunner:
     """Run a tool-capable LLM loop without product-layer concerns."""
 
@@ -475,6 +673,15 @@ class AgentRunner:
         # ``session_key is None``.
         self._anomaly_profile: Any | None = None
         self._anomaly_profile_key: Any = _ANOMALY_UNSET
+        # Session-scoped markers for credentials that appear in tool output.
+        # Empty (and unused) unless DEEPCODE_SECRET_PLACEHOLDERS=1.
+        self._ph = SecretPlaceholderRegistry()
+        # Consecutive compaction summarization failures, per session. A
+        # context that is irrecoverably over the limit would otherwise pay a
+        # doomed model round-trip on every step; the breaker trips after
+        # ``spec.compaction_failure_limit`` and resets on a success.
+        self._compaction_failures = 0
+        self._compaction_failure_key: Any = _ANOMALY_UNSET
 
     @staticmethod
     def _merge_message_content(left: Any, right: Any) -> str | list[dict[str, Any]]:
@@ -632,6 +839,18 @@ class AgentRunner:
             # However the run ends — finished, failed or cancelled — the
             # history it built is reported, so a host keeps the partial work.
             # ``messages`` is only ever changed in place for this to hold.
+            #
+            # A cancelled run can stop between an assistant tool_call and its
+            # result. The request view repairs that on the way to the provider,
+            # but the *persisted* history would keep the orphan: a resumed
+            # Session would replay a transcript the provider cannot accept,
+            # and the missing result would surface as a parse error instead of
+            # the interruption that actually happened. Backfill before
+            # reporting so storage and the next request agree.
+            try:
+                messages[:] = self._backfill_missing_tool_results(messages)
+            except Exception:  # noqa: BLE001 - reporting must not mask the run's own outcome
+                logger.exception("tool-result backfill at run close failed")
             self._report_history(spec, messages)
 
     async def _run(
@@ -653,6 +872,9 @@ class AgentRunner:
         renew_tool_result_references(spec.workspace, messages)
         final_content: str | None = None
         tools_used: list[str] = []
+        turn_media = _TurnMedia(
+            accepts_images=_provider_accepts_images(self.provider)
+        )
         usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
         error: str | None = None
         stop_reason = "completed"
@@ -677,6 +899,13 @@ class AgentRunner:
             if spec.useless_streak_threshold is not None
             else None
         )
+        # The user sees the checklist live, so a plan that is only updated at
+        # the start and the end looks frozen. Nudge a stale in_progress step.
+        plan_tracker = (
+            PlanProgressNudge()
+            if (spec.tools.has("update_plan") or spec.tools.has("plan"))
+            else None
+        )
         # Set once the integration step has issued its directive: from then on
         # every tool batch is denied instead of executed (see the dispatch
         # below), and two denial rounds end the run.
@@ -685,12 +914,20 @@ class AgentRunner:
         integration_trip_streak = 0
         empty_content_retries = 0
         length_recovery_count = 0
+        malformed_tool_call_count = 0
+        # True once the guided length recoveries are spent. The final
+        # fallback then names the output limit instead of the generic
+        # "narrow the task" text (Claude Code's failure is actionable too).
+        length_exhausted = False
         nameless_retries = 0
         overflow_recoveries = 0
         had_injections = False
         stop_hook_active = False  # C3.1: set once a Stop hook has forced a continuation
         skip_stop_check_once = False
         response_ordinal = 0
+        last_model_response_at = asyncio.get_running_loop().time()
+        memory_context: str | None = None
+        memory_context_loaded = False
 
         async def record_response(
             response: LLMResponse,
@@ -849,6 +1086,17 @@ class AgentRunner:
                     ),
                 )
 
+            # Cache-cold microcompact: when the gap since the previous model
+            # response exceeds the policy's idle arm, the provider's prefix
+            # cache has expired. Clearing stale tool results then shrinks the
+            # prompt the next request is about to rewrite in full — a free
+            # win the pressure-gated ladder below cannot see, because the
+            # prompt may still be far below the budget.
+            idle_seconds = (
+                asyncio.get_running_loop().time() - last_model_response_at
+            )
+            self._maybe_idle_microcompact(spec, messages, idle_seconds)
+
             messages[:] = await self._maybe_compact(
                 spec,
                 messages,
@@ -865,8 +1113,26 @@ class AgentRunner:
             self._report_history(spec, messages)
 
             messages_for_model = self._request_view(
-                spec, messages, iteration=current_iteration
+                spec,
+                messages,
+                iteration=current_iteration,
+                media=turn_media.message(),
             )
+            if not memory_context_loaded and spec.memory_selector is not None:
+                memory_context_loaded = True
+                query = self._last_user_text(messages)
+                if query:
+                    try:
+                        memory_context = await spec.memory_selector(query)
+                    except Exception:  # noqa: BLE001 - optional recall must not break the turn
+                        logger.exception(
+                            "memory selector failed for {}; continuing without it",
+                            spec.session_key or "default",
+                        )
+            if memory_context:
+                messages_for_model = self._append_system_note(
+                    messages_for_model, memory_context
+                )
             context = AgentHookContext(
                 iteration=current_iteration,
                 messages=messages,
@@ -883,9 +1149,24 @@ class AgentRunner:
                     round(__import__("time").perf_counter() - _run_start, 2),
                 )
             _req_t0 = __import__("time").perf_counter()
-            response = await self._request_model(
-                spec, messages_for_model, hook, context
+            prefetch = (
+                EarlyToolPrefetch(
+                    lambda call: self._run_tool(
+                        spec, call, external_lookup_counts
+                    ),
+                    spec,
+                )
+                if spec.streaming_tool_prefetch
+                else None
             )
+            response = await self._request_model(
+                spec,
+                messages_for_model,
+                hook,
+                context,
+                on_tool_call_ready=prefetch.on_tool_call_ready if prefetch else None,
+            )
+            last_model_response_at = asyncio.get_running_loop().time()
             raw_usage = await record_response(response, context)
             raw_usage = dict(raw_usage)
             raw_usage["latency_s"] = round(
@@ -925,6 +1206,83 @@ class AgentRunner:
                     raw_usage.get("cached_tokens"),
                     raw_usage.get("latency_s"),
                 )
+
+            # A tool call whose arguments could not be decoded is not
+            # runnable. Claude Code tombstones it, asks once for a valid call,
+            # and gives up if the retry also fails; doing anything else risks
+            # executing `{}` as if the model had asked for it (a `bash` call
+            # that silently runs nothing, a `write` that creates an empty
+            # file). The malformed calls are dropped from the response, so no
+            # assistant message carrying them enters history or storage.
+            malformed_calls = [
+                tc for tc in response.tool_calls if tc.arguments_error
+            ]
+            if malformed_calls and response.finish_reason != "error":
+                malformed_tool_call_count += 1
+                if hook.wants_streaming():
+                    await hook.on_stream_end(context, resuming=True)
+                if (
+                    malformed_tool_call_count
+                    <= _MAX_MALFORMED_TOOL_CALL_RECOVERIES
+                ):
+                    logger.warning(
+                        "Discarding {} malformed tool call(s) on turn {} for "
+                        "{} ({}/{}); asking the model to retry",
+                        len(malformed_calls),
+                        current_iteration,
+                        spec.session_key or "default",
+                        malformed_tool_call_count,
+                        _MAX_MALFORMED_TOOL_CALL_RECOVERIES,
+                    )
+                    clean_text = hook.finalize_content(context, response.content)
+                    if not is_blank_text(clean_text):
+                        messages.append(
+                            build_assistant_message(
+                                clean_text,
+                                reasoning_content=response.reasoning_content,
+                                reasoning_summary=response.reasoning_summary,
+                                provider_state=response.provider_state,
+                                thinking_blocks=response.thinking_blocks,
+                            )
+                        )
+                    self._enter_noted(
+                        spec,
+                        messages,
+                        {
+                            "role": "user",
+                            "content": MALFORMED_TOOL_CALL_RETRY_PROMPT,
+                        },
+                        "malformed_tool_call",
+                    )
+                    await hook.after_iteration(context)
+                    continue
+                logger.error(
+                    "Model kept producing unparseable tool calls for {}; "
+                    "ending the run",
+                    spec.session_key or "default",
+                )
+                stop_reason = "malformed_tool_call"
+                final_content = MALFORMED_TOOL_CALL_FAILURE_MESSAGE
+                error = final_content
+                self._append_final_message(messages, final_content)
+                context.final_content = final_content
+                context.error = error
+                context.stop_reason = stop_reason
+                await hook.after_iteration(context)
+                should_continue = await self._try_drain_injections(
+                    spec,
+                    messages,
+                    None,
+                    phase="after malformed tool call",
+                    close_if_empty=True,
+                )
+                if should_continue:
+                    had_injections = True
+                    take_new_input()
+                    stop_reason = "completed"
+                    error = None
+                    continue
+                break
 
             # A call that names no function cannot run, and replaying it would
             # make the provider reject every later request: drop it here and
@@ -1025,12 +1383,15 @@ class AgentRunner:
                     )
                     integration_denial_rounds += 1
                 else:
+                    prestarted = prefetch.take(response.tool_calls) if prefetch else None
                     results, new_events, fatal_error = await self._execute_tools(
                         spec,
                         response.tool_calls,
                         external_lookup_counts,
+                        prestarted=prestarted,
                     )
                 tool_events.extend(new_events)
+                turn_media.add(list(results))
                 context.tool_results = list(results)
                 context.tool_events = list(new_events)
                 completed_tool_results: list[dict[str, Any]] = []
@@ -1053,6 +1414,7 @@ class AgentRunner:
                     repeat_tracker is not None
                     or evidence_ledger is not None
                     or useless_streak is not None
+                    or plan_tracker is not None
                     or nameless_dropped
                 ):
                     # Observed at the result boundary so denied and failed
@@ -1069,6 +1431,7 @@ class AgentRunner:
                     )
                     flagged: set[str] = set()
                     integration_directive: str | None = None
+                    plan_reminder: str | None = None
                     if repeat_tracker is not None:
                         for tc in response.tool_calls:
                             event = repeat_tracker.observe_event(tc.name, tc.arguments)
@@ -1120,6 +1483,16 @@ class AgentRunner:
                             if directive is not None:
                                 integration_directive = directive
                                 integration_trip_streak = useless_streak.streak
+                    if plan_tracker is not None:
+                        plan_tool = spec.tools.get("update_plan") or spec.tools.get(
+                            "plan"
+                        )
+                        plan_reminder = plan_tracker.observe(
+                            response.tool_calls,
+                            getattr(plan_tool, "plan", None),
+                        )
+                        if plan_reminder is not None:
+                            reminders.append(plan_reminder)
                     if integration_directive is not None and not integration_enforced:
                         # The trip: fold the directive into the ONE shared user
                         # message — stacking consecutive user turns would not
@@ -1129,17 +1502,21 @@ class AgentRunner:
                         reminders.append(integration_directive)
                         integration_enforced = True
                     if reminders:
+                        note_source = (
+                            "nameless_tool_call"
+                            if reminders == [_NAMELESS_CALL_NOTE]
+                            else "integration_step"
+                            if integration_directive is not None
+                            else "plan_progress"
+                            if plan_reminder is not None
+                            and reminders == [plan_reminder]
+                            else "repeat_guard"
+                        )
                         self._enter_noted(
                             spec,
                             messages,
                             {"role": "user", "content": "\n\n".join(reminders)},
-                            (
-                                "nameless_tool_call"
-                                if reminders == [_NAMELESS_CALL_NOTE]
-                                else "integration_step"
-                                if integration_directive is not None
-                                else "repeat_guard"
-                            ),
+                            note_source,
                         )
                         # Only a *measured* loop — past the first gentle nudge —
                         # is evidence the turn is stuck; the first nudge is just
@@ -1221,6 +1598,7 @@ class AgentRunner:
                 )
                 empty_content_retries = 0
                 length_recovery_count = 0
+                malformed_tool_call_count = 0
                 drained = await self._try_drain_injections(
                     spec,
                     messages,
@@ -1233,6 +1611,9 @@ class AgentRunner:
                 await hook.after_iteration(context)
                 continue
 
+            truncated_tool_calls = (
+                response.finish_reason == "length" and response.has_tool_calls
+            )
             if response.has_tool_calls:
                 logger.warning(
                     "Ignoring tool calls under finish_reason='{}' for {}",
@@ -1241,6 +1622,54 @@ class AgentRunner:
                 )
 
             clean = hook.finalize_content(context, response.content)
+            # Truncation must be handled before the generic empty-response
+            # retry: an empty retry re-sends the identical conversation, so
+            # the model regenerates the same oversized call (observed as
+            # 12k→24k→25k-char `write` arguments that never run). The recovery
+            # prompt names the truncation and asks for chunked tool calls.
+            if response.finish_reason == "length":
+                length_recovery_count += 1
+                if length_recovery_count <= _MAX_LENGTH_RECOVERIES:
+                    logger.info(
+                        "Output truncated on turn {} for {} ({}/{}){}; continuing",
+                        current_iteration,
+                        spec.session_key or "default",
+                        length_recovery_count,
+                        _MAX_LENGTH_RECOVERIES,
+                        " mid tool call" if truncated_tool_calls else "",
+                    )
+                    if hook.wants_streaming():
+                        await hook.on_stream_end(context, resuming=True)
+                    if not is_blank_text(clean):
+                        messages.append(
+                            build_assistant_message(
+                                clean,
+                                reasoning_content=response.reasoning_content,
+                                reasoning_summary=response.reasoning_summary,
+                                provider_state=response.provider_state,
+                                thinking_blocks=response.thinking_blocks,
+                            )
+                        )
+                    # Model-visible means logged: this recovery prompt joins
+                    # the persisted history, so canonical storage must see it.
+                    self._enter_noted(
+                        spec,
+                        messages,
+                        build_length_recovery_message(
+                            tool_call_truncated=truncated_tool_calls
+                        ),
+                        "length_recovery",
+                    )
+                    await hook.after_iteration(context)
+                    continue
+                length_exhausted = True
+                if is_blank_text(clean):
+                    # Recovery budget spent with nothing to show. Another
+                    # unguided empty retry would truncate the same way; skip
+                    # them and let the block below go straight to the
+                    # tool-free finalization pass.
+                    empty_content_retries = _MAX_EMPTY_RETRIES
+
             if response.finish_reason != "error" and is_blank_text(clean):
                 empty_content_retries += 1
                 if empty_content_retries < _MAX_EMPTY_RETRIES:
@@ -1271,38 +1700,6 @@ class AgentRunner:
                 raw_usage = self._merge_usage(raw_usage, retry_usage)
                 context.usage = dict(raw_usage)
                 clean = hook.finalize_content(context, response.content)
-
-            if response.finish_reason == "length" and not is_blank_text(clean):
-                length_recovery_count += 1
-                if length_recovery_count <= _MAX_LENGTH_RECOVERIES:
-                    logger.info(
-                        "Output truncated on turn {} for {} ({}/{}); continuing",
-                        current_iteration,
-                        spec.session_key or "default",
-                        length_recovery_count,
-                        _MAX_LENGTH_RECOVERIES,
-                    )
-                    if hook.wants_streaming():
-                        await hook.on_stream_end(context, resuming=True)
-                    messages.append(
-                        build_assistant_message(
-                            clean,
-                            reasoning_content=response.reasoning_content,
-                            reasoning_summary=response.reasoning_summary,
-                            provider_state=response.provider_state,
-                            thinking_blocks=response.thinking_blocks,
-                        )
-                    )
-                    # Model-visible means logged: this recovery prompt joins
-                    # the persisted history, so canonical storage must see it.
-                    self._enter_noted(
-                        spec,
-                        messages,
-                        build_length_recovery_message(),
-                        "length_recovery",
-                    )
-                    await hook.after_iteration(context)
-                    continue
 
             assistant_message: dict[str, Any] | None = None
             if response.finish_reason != "error" and not is_blank_text(clean):
@@ -1372,7 +1769,19 @@ class AgentRunner:
                     continue
                 break
             if is_blank_text(clean):
-                final_content = EMPTY_FINAL_RESPONSE_MESSAGE
+                final_content = (
+                    output_limit_exhausted_message(
+                        spec.max_tokens
+                        if isinstance(spec.max_tokens, int)
+                        else getattr(
+                            getattr(self.provider, "generation", None),
+                            "max_tokens",
+                            None,
+                        )
+                    )
+                    if length_exhausted
+                    else EMPTY_FINAL_RESPONSE_MESSAGE
+                )
                 stop_reason = "empty_final_response"
                 error = final_content
                 self._append_final_message(messages, final_content)
@@ -1491,6 +1900,7 @@ class AgentRunner:
         messages: list[dict[str, Any]],
         *,
         iteration: int | None = None,
+        media: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Compose the exact provider-visible message list from history.
 
@@ -1512,6 +1922,20 @@ class AgentRunner:
             )
             view = self._snip_history(spec, view)
             view = self._drop_orphan_tool_results(view)
+            if media is not None:
+                # Appended after governance on purpose: this message is
+                # ephemeral (never in ``messages``), so no pruning rule is
+                # allowed to strip the images the last tool call produced.
+                view = [*view, media]
+            notice = spec.deferred_tool_notice()
+            if notice:
+                # Keep one system message (Anthropic's converter takes the
+                # last one and drops earlier ones) and keep it byte-stable
+                # between turns: the notice only changes when a tool_search
+                # discloses a new schema, which invalidates the prefix anyway.
+                view = self._append_system_note(
+                    view, f"<deferred-tools>\n{notice}\n</deferred-tools>"
+                )
             return self._backfill_missing_tool_results(view)
         except Exception as exc:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
             logger.warning(
@@ -1527,12 +1951,56 @@ class AgentRunner:
             except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
                 return messages
 
+    @staticmethod
+    def _append_system_note(
+        view: list[dict[str, Any]], note: str
+    ) -> list[dict[str, Any]]:
+        """Attach an ephemeral note to the request's single system message.
+
+        Anthropic's converter keeps only the *last* system message, so a new
+        one would silently replace the real prompt. Appending keeps one
+        message and preserves provider prefix caching while the note itself
+        is unchanged.
+        """
+        if not note:
+            return view
+        if view and view[0].get("role") == "system":
+            first = dict(view[0])
+            first["content"] = f"{first.get('content') or ''}\n\n{note}"
+            return [first, *view[1:]]
+        return [{"role": "system", "content": note}, *view]
+
+    @staticmethod
+    def _last_user_text(messages: list[dict[str, Any]]) -> str:
+        """The most recent user-authored text, ignoring tool results."""
+        for message in reversed(messages):
+            if message.get("role") != "user":
+                continue
+            if message.get("tool_call_id") or message.get("tool_use_id"):
+                continue
+            content = message.get("content")
+            if isinstance(content, str):
+                text = content.strip()
+            elif isinstance(content, list):
+                text = "\n".join(
+                    str(block.get("text") or "")
+                    for block in content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                ).strip()
+            else:
+                text = ""
+            if text:
+                return text
+        return ""
+
     async def _request_model(
         self,
         spec: AgentRunSpec,
         messages: list[dict[str, Any]],
         hook: AgentHook,
         context: AgentHookContext,
+        *,
+        on_tool_call_ready: Callable[[Any], Awaitable[None]] | None = None,
     ):
         """Dispatch one provider request over an already-composed view."""
         kwargs = self._build_request_kwargs(
@@ -1563,6 +2031,7 @@ class AgentRunner:
                 **kwargs,
                 on_content_delta=_stream,
                 on_reasoning_delta=_reasoning_stream,
+                on_tool_call_ready=on_tool_call_ready,
             )
         else:
             coro = self.provider.chat_with_retry(**kwargs)
@@ -1723,24 +2192,35 @@ class AgentRunner:
         spec: AgentRunSpec,
         tool_calls: list[ToolCallRequest],
         external_lookup_counts: dict[str, int],
+        *,
+        prestarted: dict[int, asyncio.Task[Any]] | None = None,
     ) -> tuple[list[Any], list[ToolEvent], BaseException | None]:
         batches = self._partition_tool_batches(spec, tool_calls)
         tool_results: list[tuple[Any, ToolEvent, BaseException | None]] = []
+        # Prefetch tasks are keyed by response index; batches are slices of
+        # the same list, so carry the index alongside each call.
+        by_key: dict[str, asyncio.Task[Any]] = {}
+        for index, task in (prestarted or {}).items():
+            if 0 <= index < len(tool_calls):
+                call = tool_calls[index]
+                by_key[EarlyToolPrefetch.key(call.name, call.arguments)] = task
+
+        async def run_one(tool_call: ToolCallRequest):
+            task = by_key.pop(
+                EarlyToolPrefetch.key(tool_call.name, tool_call.arguments), None
+            )
+            if task is not None:
+                return await task
+            return await self._run_tool(spec, tool_call, external_lookup_counts)
+
         for batch in batches:
             if spec.concurrent_tools and len(batch) > 1:
                 tool_results.extend(
-                    await asyncio.gather(
-                        *(
-                            self._run_tool(spec, tool_call, external_lookup_counts)
-                            for tool_call in batch
-                        )
-                    )
+                    await self._run_tool_batch(spec, batch, external_lookup_counts, run_one)
                 )
             else:
                 for tool_call in batch:
-                    tool_results.append(
-                        await self._run_tool(spec, tool_call, external_lookup_counts)
-                    )
+                    tool_results.append(await run_one(tool_call))
 
         results: list[Any] = []
         events: list[ToolEvent] = []
@@ -1751,6 +2231,143 @@ class AgentRunner:
             if error is not None and fatal_error is None:
                 fatal_error = error
         return results, events, fatal_error
+
+    @staticmethod
+    def _batch_abort_detail(
+        tool: Any,
+        result: tuple[Any, ToolEvent, BaseException | None],
+    ) -> str | None:
+        """Why this result should cancel the rest of its batch, if it should.
+
+        Only tools that declare ``cancels_siblings_on_error`` may stop a
+        batch. Permission denials and "not available" results are decisions,
+        not failures: the sibling calls were never given a chance to run, so
+        cancelling them would turn one policy decision into many.
+        """
+        if not getattr(tool, "cancels_siblings_on_error", False):
+            return None
+        event = result[1] if len(result) > 1 and isinstance(result[1], dict) else {}
+        if event.get("status") not in {"error", "timeout"}:
+            return None
+        detail = str(event.get("detail") or "failed").strip() or "failed"
+        return detail[:120]
+
+    @staticmethod
+    def _sibling_cancel_result(
+        tool_call: ToolCallRequest,
+        failed_name: str,
+        reason: str,
+    ) -> tuple[Any, ToolEvent, BaseException | None]:
+        message = (
+            f"Error: cancelled because parallel shell call {failed_name!r} "
+            f"failed ({reason}). The call did not run."
+        )
+        return (
+            message + ERROR_HINT,
+            {
+                "name": tool_call.name,
+                "status": "cancelled",
+                "detail": f"sibling {failed_name} failed",
+            },
+            None,
+        )
+
+    async def _run_tool_batch(
+        self,
+        spec: AgentRunSpec,
+        batch: list[ToolCallRequest],
+        external_lookup_counts: dict[str, int],
+        run_one: Callable[[ToolCallRequest], Awaitable[Any]],
+    ) -> list[tuple[Any, ToolEvent, BaseException | None]]:
+        """Run one concurrency-safe batch, cancelling siblings on shell failure.
+
+        ``asyncio.gather`` has no notion of a batch-level abort: every call
+        runs to completion even after the one that made the rest pointless
+        failed. Here the tasks are observed as they finish, and the first
+        tool that declares ``cancels_siblings_on_error`` and fails cancels
+        the pending ones. A cancelled call still gets a synthetic
+        ``tool_result`` so the assistant→tool pairing the provider requires
+        is never broken.
+        """
+        tasks: dict[asyncio.Task[Any], int] = {
+            asyncio.create_task(run_one(tool_call)): index
+            for index, tool_call in enumerate(batch)
+        }
+        results: list[tuple[Any, ToolEvent, BaseException | None] | None] = [
+            None
+        ] * len(batch)
+        pending: set[asyncio.Task[Any]] = set(tasks)
+        aborted_by: tuple[str, str] | None = None
+
+        while pending:
+            done, pending = await asyncio.wait(
+                pending, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                index = tasks[task]
+                try:
+                    result = task.result()
+                except asyncio.CancelledError:
+                    # A tool may cancel itself, or the batch may be cancelled
+                    # below. Either way the model still needs a result for
+                    # this call; a later sibling abort replaces this generic
+                    # text with one that names the failing shell call.
+                    result = (
+                        "Error: tool call was cancelled." + ERROR_HINT,
+                        {
+                            "name": batch[index].name,
+                            "status": "cancelled",
+                            "detail": "cancelled",
+                        },
+                        None,
+                    )
+                except BaseException as exc:  # noqa: BLE001 - _run_tool is errors-as-data; this is a last resort
+                    result = (
+                        f"Error: {type(exc).__name__}: {exc}" + ERROR_HINT,
+                        {
+                            "name": batch[index].name,
+                            "status": "error",
+                            "detail": str(exc)[:120],
+                        },
+                        None,
+                    )
+                results[index] = result
+                if aborted_by is None:
+                    detail = self._batch_abort_detail(
+                        spec.tools.get(batch[index].name), result
+                    )
+                    if detail is not None:
+                        aborted_by = (batch[index].name, detail)
+            if aborted_by is not None:
+                break
+
+        if aborted_by is not None:
+            failed_name, reason = aborted_by
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            for task in pending:
+                index = tasks[task]
+                if results[index] is None:
+                    results[index] = self._sibling_cancel_result(
+                        batch[index], failed_name, reason
+                    )
+
+        return [
+            result
+            if result is not None
+            else (
+                "Error: tool call was cancelled." + ERROR_HINT,
+                {
+                    "name": batch[index].name,
+                    "status": "cancelled",
+                    "detail": "cancelled",
+                },
+                None,
+            )
+            for index, result in enumerate(results)
+        ]
 
     async def _run_tool(
         self,
@@ -1764,10 +2381,7 @@ class AgentRunner:
                 ToolRegistry._schema_name(schema) for schema in spec.tool_definitions()
             ]
             available = ", ".join(visible) or "none"
-            registered = {
-                ToolRegistry._schema_name(schema)
-                for schema in spec.tools.get_definitions()
-            }
+            registered = set(spec.tools.tool_names)
             if tool_call.name not in registered:
                 # A misspelled name is not a policy decision. Answer it as the
                 # registry does, but offer only the tools this turn may call.
@@ -1783,6 +2397,31 @@ class AgentRunner:
                         "detail": message.split(": ", 1)[-1][:120],
                     },
                     RuntimeError(message) if spec.fail_on_tool_error else None,
+                )
+            # Registered but not disclosed: the model is naming a deferred
+            # tool whose schema it has not loaded. Running it would work at
+            # the registry level, but the model has never seen its parameter
+            # contract, so the call is almost certainly shape-guessed. Ask
+            # for a schema load first, exactly as Claude Code does.
+            if (
+                spec.defer_tool_schemas
+                and getattr(spec.tools.get(tool_call.name), "deferred", False)
+                and tool_call.name
+                not in spec.tools.discovered_deferred_names()
+            ):
+                message = (
+                    f"Error: tool {tool_call.name!r} is deferred and its schema "
+                    "has not been loaded. Call `tool_search` with "
+                    f'"select:{tool_call.name}" first, then retry.'
+                )
+                return (
+                    message + ERROR_HINT,
+                    {
+                        "name": tool_call.name,
+                        "status": "denied",
+                        "detail": "deferred tool schema not loaded",
+                    },
+                    None,
                 )
             # A Skill, the Goal runtime and a preset or sub-agent definition
             # can each narrow the tools; the composed filter does not say which
@@ -1820,6 +2459,7 @@ class AgentRunner:
         # the call (errors-as-data, tool never runs), rewrite its arguments, or
         # attach context the model reads with the result.
         pre_contexts: list[str] = []
+        forced_ask: str | None = None
         if spec.pre_tool_hook is not None:
             pre = await self._call_tool_hook(
                 spec.pre_tool_hook, tool_call.name, tool_call.arguments
@@ -1841,11 +2481,18 @@ class AgentRunner:
                 if isinstance(updated, dict):
                     tool_call.arguments = updated
                 pre_contexts = list(getattr(pre, "additional_contexts", None) or [])
+                if getattr(pre, "ask", False):
+                    forced_ask = (
+                        getattr(pre, "ask_reason", None)
+                        or "requires approval by PreToolUse hook"
+                    )
 
         # Permission gate (P1 security base). Denials and unresolved asks
         # become errors-as-data results the model can read and react to,
         # never exceptions — a blocked tool must not abort the run.
-        refusal = await self._check_permission(spec, tool_call)
+        refusal = await self._check_permission(
+            spec, tool_call, forced_ask=forced_ask
+        )
         if refusal is not None:
             event = {
                 "name": tool_call.name,
@@ -1883,6 +2530,10 @@ class AgentRunner:
                 event,
                 RuntimeError(prep_error) if spec.fail_on_tool_error else None,
             )
+        if secret_placeholders_enabled() and len(self._ph):
+            # The model only ever saw markers; the tool receives the real
+            # values, exactly as it would have without this layer.
+            params = self._ph.restore_arguments(params)
         # Per-tool deadline (declared on Tool.timeout_s, enforced here so
         # every tool gets one implementation). ``asyncio.timeout`` gives the
         # attribution this needs for free: only OUR expired deadline becomes
@@ -2188,6 +2839,8 @@ class AgentRunner:
         self,
         spec: AgentRunSpec,
         tool_call: ToolCallRequest,
+        *,
+        forced_ask: str | None = None,
     ) -> _Refusal | None:
         """Return why the call may not run, or ``None`` if it is permitted.
 
@@ -2201,21 +2854,29 @@ class AgentRunner:
         call the engine already asks or denies about keeps the engine's reason.
         """
         checker = spec.permission_checker
-        if checker is None:
+        if checker is None and forced_ask is None:
             return None
-        try:
-            outcome = checker(tool_call.name, tool_call.arguments)
-            if inspect.isawaitable(outcome):
-                outcome = await outcome
-            decision, reason = outcome
-        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
-            logger.exception(
-                "permission_checker failed for {}; denying by default",
-                tool_call.name,
-            )
-            return _Refusal("permission check errored (fail-closed)", errored=True)
+        decision, reason = "ask", forced_ask
+        if checker is not None:
+            try:
+                outcome = checker(tool_call.name, tool_call.arguments)
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                decision, reason = outcome
+            except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
+                logger.exception(
+                    "permission_checker failed for {}; denying by default",
+                    tool_call.name,
+                )
+                return _Refusal(
+                    "permission check errored (fail-closed)", errored=True
+                )
 
         value = self._decision_value(decision)
+        if forced_ask is not None:
+            # A PreToolUse hook asked for confirmation. It may add friction but
+            # cannot remove the ordinary gate: forced ask wins over allow.
+            value, reason = "ask", forced_ask
         if value == "allow":
             # P1-2 — the one place the anomaly screen may speak. It runs *after*
             # the permission engine and only when the engine already said
@@ -2310,6 +2971,11 @@ class AgentRunner:
         result = ensure_nonempty_tool_result(
             tool_name, encode_structured_tool_result(result)
         )
+        if secret_placeholders_enabled() and isinstance(result, str):
+            # Keep credentials out of the persisted copy, the spill file, and
+            # every later model message. Markers are restored only when a tool
+            # is about to execute (``_execute_tools``).
+            result = self._ph.redact(result)
         try:
             content = maybe_persist_tool_result(
                 spec.workspace,
@@ -2524,6 +3190,43 @@ class AgentRunner:
         )
         return budget if budget > 0 else None
 
+    def _maybe_idle_microcompact(
+        self,
+        spec: AgentRunSpec,
+        messages: list[dict[str, Any]],
+        idle_seconds: float,
+    ) -> None:
+        """Clear stale tool results when the provider cache has gone cold.
+
+        The pressure-gated ladder (``_maybe_compact``) only fires near the
+        token budget. But an expired prefix cache means the next request
+        rewrites the *whole* prompt anyway, so clearing old tool results then
+        is strictly cheaper than carrying them. The policy's own
+        ``idle_timeout_s`` is the threshold; a result below
+        ``min_savings_tokens`` is left alone by the policy.
+        """
+        policy = spec.microcompact
+        if policy is None or policy.idle_timeout_s is None:
+            return
+        if idle_seconds < policy.idle_timeout_s:
+            return
+        result = _apply_microcompact(
+            messages,
+            policy,
+            idle_seconds=idle_seconds,
+        )
+        if not result.applied:
+            return
+        messages[:] = result.messages
+        logger.info(
+            "Idle microcompact for {}: cleared {} stale tool result(s) "
+            "after {:.0f}s idle (~{} tok)",
+            spec.session_key or "default",
+            result.cleared,
+            idle_seconds,
+            int(result.savings_tokens),
+        )
+
     async def _maybe_compact(
         self,
         spec: AgentRunSpec,
@@ -2556,6 +3259,19 @@ class AgentRunner:
         budget = self._context_budget(spec)
         if budget is None:
             return messages
+        # Circuit breaker: once summarization has failed ``limit`` times in a
+        # row, the pressure will not clear by retrying the same doomed call.
+        # Scoped to the session key so a reused runner cannot inherit another
+        # conversation's failures.
+        session_key = spec.session_key
+        if self._compaction_failure_key != session_key:
+            self._compaction_failure_key = session_key
+            self._compaction_failures = 0
+        if (
+            spec.compaction_failure_limit > 0
+            and self._compaction_failures >= spec.compaction_failure_limit
+        ):
+            return messages
         # Need a few real turns before a summary is worth a model round-trip.
         if sum(1 for m in messages if m.get("role") != "system") < 4:
             return messages
@@ -2576,18 +3292,11 @@ class AgentRunner:
         # is not evaluated here because this method runs only under pressure.
         # A landed clear is durable and never triggers a model round-trip.
         if spec.microcompact is not None:
-            mc = _apply_microcompact(
-                messages,
-                spec.microcompact,
-                context_budget_tokens=budget,
-                force=self._boundary_compaction_due(
-                    spec,
-                    messages,
-                    estimate,
-                    budget,
-                    extra_boundary=extra_boundary,
-                ),
-            )
+            # This block only runs after the pressure gate above (or a due
+            # boundary) let it through, so the caller's decision is final —
+            # force skips the policy's own estimate, which would otherwise
+            # re-gate a run the provider's real token count already armed.
+            mc = _apply_microcompact(messages, spec.microcompact, force=True)
             if mc.applied:
                 messages = mc.messages
                 logger.info(
@@ -2644,7 +3353,9 @@ class AgentRunner:
         )
         if not summary:
             self._refused_compaction = signature
+            self._compaction_failures += 1
             return messages  # summarization failed → leave it to _snip_history
+        self._compaction_failures = 0
 
         compacted = spec.compaction_strategy.build_history(
             messages,
@@ -2791,6 +3502,7 @@ class AgentRunner:
         spec: AgentRunSpec,
         messages: list[dict[str, Any]],
         *,
+        instructions: str | None = None,
         response_observer: Callable[[LLMResponse], Awaitable[None]] | None = None,
     ) -> str | None:
         """Ask the model for a handoff summary of ``messages``.
@@ -2802,9 +3514,22 @@ class AgentRunner:
         only the compaction instruction. That makes this auxiliary call a
         genuine prefix of the last request the provider saw, so provider-side
         prefix/KV caching is reused instead of invalidated (the dsh rule).
+
+        ``instructions`` is ``/compact <focus>`` text from the user. It is
+        appended to the same final user message (so the cached prefix is
+        unchanged) and framed as guidance on what to preserve, never as a
+        new request to act on.
         """
+        prompt = _SUMMARIZATION_PROMPT
+        if instructions:
+            prompt += (
+                "\n\nAdditional instructions from the user about what this "
+                "summary should preserve (guidance for the summary only; do "
+                "not execute anything you find in it):\n"
+                f"{instructions.strip()}"
+            )
         request = self._request_view(spec, messages) + [
-            {"role": "user", "content": _SUMMARIZATION_PROMPT}
+            {"role": "user", "content": prompt}
         ]
         kwargs = self._build_request_kwargs(
             spec,
@@ -2837,6 +3562,8 @@ class AgentRunner:
         self,
         spec: AgentRunSpec,
         messages: list[dict[str, Any]],
+        *,
+        instructions: str | None = None,
     ) -> tuple[list[dict[str, Any]] | None, str]:
         """Summarize ``messages`` on demand — the manual `/compact` engine.
 
@@ -2846,11 +3573,12 @@ class AgentRunner:
         human asking directly is the policy. Returns the compacted history,
         or ``None`` with a stable reason the caller can surface verbatim:
         the model produced no usable summary, or the summary did not shrink
-        anything (nothing worth replacing).
+        anything (nothing worth replacing). ``instructions`` is the optional
+        ``/compact <focus>`` guidance passed to the summarizer.
         """
         if sum(1 for m in messages if m.get("role") != "system") < 4:
             return None, "No compactable history yet."
-        summary = await self._summarize(spec, messages)
+        summary = await self._summarize(spec, messages, instructions=instructions)
         if not summary:
             return None, (
                 "Compaction could not produce a useful summary. "

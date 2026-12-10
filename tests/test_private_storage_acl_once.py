@@ -115,7 +115,7 @@ def test_acl_restriction_orders_grant_strip_and_broad_principal_removal(
     monkeypatch.setattr(ps, "_windows_identity", lambda: "DOMAIN\\user")
     monkeypatch.setattr(ps, "_windows_icacls", lambda: "trusted-icacls.exe")
 
-    def record(executable, path, *arguments):
+    def record(executable, path, *arguments, **_kwargs):
         calls.append((executable, Path(path), arguments))
         return True
 
@@ -125,9 +125,22 @@ def test_acl_restriction_orders_grant_strip_and_broad_principal_removal(
     directory.mkdir()
     ps._restrict_windows_acl(directory)
 
-    assert calls[0][2] == ("/grant:r", "DOMAIN\\user:(OI)(CI)F")
-    assert calls[1][2] == ("/inheritance:r",)
-    assert calls[2][2] == ("/remove", *ps._WINDOWS_BROAD_ACCESS_SIDS)
+    # One invocation applies all three operations in order; icacls aborts before
+    # the strip when the grant itself is rejected (verified against icacls:
+    # invalid principal -> exit 1332, ACL unchanged).
+    assert calls == [
+        (
+            "trusted-icacls.exe",
+            directory,
+            (
+                "/grant:r",
+                "DOMAIN\\user:(OI)(CI)F",
+                "/inheritance:r",
+                "/remove",
+                *ps._WINDOWS_BROAD_ACCESS_SIDS,
+            ),
+        )
+    ]
 
 
 def test_acl_restriction_stops_before_strip_when_grant_fails(
@@ -139,7 +152,7 @@ def test_acl_restriction_stops_before_strip_when_grant_fails(
     monkeypatch.setattr(ps, "_windows_identity", lambda: "DOMAIN\\user")
     monkeypatch.setattr(ps, "_windows_icacls", lambda: "trusted-icacls.exe")
 
-    def fail_grant(executable, path, *arguments):
+    def fail_grant(executable, path, *arguments, **_kwargs):
         calls.append(arguments)
         return False
 
@@ -147,7 +160,18 @@ def test_acl_restriction_stops_before_strip_when_grant_fails(
 
     ps._restrict_windows_acl(tmp_path / "private.json")
 
-    assert calls == [("/grant:r", "DOMAIN\\user:F")]
+    # The combined invocation fails (grant rejected), and the staged fallback
+    # stops after its own grant: no standalone strip may follow a failed grant.
+    assert calls == [
+        (
+            "/grant:r",
+            "DOMAIN\\user:F",
+            "/inheritance:r",
+            "/remove",
+            *ps._WINDOWS_BROAD_ACCESS_SIDS,
+        ),
+        ("/grant:r", "DOMAIN\\user:F"),
+    ]
 
 
 def test_acl_restriction_does_not_remove_entries_when_strip_fails(
@@ -159,15 +183,24 @@ def test_acl_restriction_does_not_remove_entries_when_strip_fails(
     monkeypatch.setattr(ps, "_windows_identity", lambda: "DOMAIN\\user")
     monkeypatch.setattr(ps, "_windows_icacls", lambda: "trusted-icacls.exe")
 
-    def fail_strip(executable, path, *arguments):
+    def fail_strip(executable, path, *arguments, **_kwargs):
         calls.append(arguments)
-        return arguments != ("/inheritance:r",)
+        return "/inheritance:r" not in arguments
 
     monkeypatch.setattr(ps, "_run_icacls", fail_strip)
 
     ps._restrict_windows_acl(tmp_path / "private.json")
 
+    # Combined invocation fails, the fallback grants and then stops at the
+    # failed strip: the broad principals must not be removed afterwards.
     assert calls == [
+        (
+            "/grant:r",
+            "DOMAIN\\user:F",
+            "/inheritance:r",
+            "/remove",
+            *ps._WINDOWS_BROAD_ACCESS_SIDS,
+        ),
         ("/grant:r", "DOMAIN\\user:F"),
         ("/inheritance:r",),
     ]
@@ -211,4 +244,85 @@ def test_icacls_is_abandoned_when_the_spawn_itself_blocks(
         assert result is False, "fail safe: report failure instead of hanging"
         assert started.wait(5) is True, "the spawn was actually attempted"
     finally:
+        release.set()
+
+
+def test_windows_tree_sweep_is_throttled_to_one_pass_per_interval(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """The startup repair sweep must not re-walk a mature tree on every launch.
+
+    Every path DeepCode creates is restricted at creation, so re-running the
+    sweep on each start only spawned one ``icacls`` per entry: a few hundred
+    sessions stalled the interactive client for ~24s before it drew.  The
+    sweep is now throttled by a stamp inside the tree; ``force=True`` still
+    requests an immediate repair.
+    """
+
+    if os.name != "nt":
+        import pytest
+
+        pytest.skip("the startup throttle only exists on Windows")
+
+    import core.private_storage as ps
+
+    calls = []
+    monkeypatch.setattr(ps, "_restrict_windows_acl", lambda p: calls.append(p))
+
+    root = tmp_path / "private"
+    (root / "session-1").mkdir(parents=True)
+    (root / "session-1" / "session.jsonl").write_text("x", encoding="utf-8")
+
+    ps.harden_private_tree(root)
+    after_first = len(calls)
+    assert after_first >= 3, "the first sweep repairs the tree"
+
+    ps.harden_private_tree(root)
+    assert len(calls) == after_first, "a fresh stamp must skip the second sweep"
+
+    ps.harden_private_tree(root, force=True)
+    assert len(calls) > after_first, "force must sweep again regardless of the stamp"
+
+
+def test_store_startup_does_not_wait_for_the_repair_sweep(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A due repair sweep must not delay the first session read/write.
+
+    The sweep spawns one icacls per entry (tens of seconds on a mature tree).
+    Every path is already restricted at creation, so the store schedules it on
+    a background thread and returns immediately.
+    """
+
+    if os.name != "nt":
+        import pytest
+
+        pytest.skip("the startup sweep only runs on Windows")
+
+    import threading
+    import time
+
+    from core.sessions import store as store_module
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_sweep(_root: Path) -> None:
+        started.set()
+        release.wait(10)
+
+    monkeypatch.setattr(store_module, "_sweep_private_tree_quietly", slow_sweep)
+    monkeypatch.setattr(store_module, "_acl_sweep_thread", None)
+
+    root = tmp_path / "sessions"
+    (root / "session-1").mkdir(parents=True)
+    (root / "session-1" / "session.jsonl").write_text("x", encoding="utf-8")
+
+    began = time.monotonic()
+    store = store_module.SessionStore(root)
+    try:
+        assert time.monotonic() - began < 5, "startup must not wait for the sweep"
+        assert started.wait(5) is True, "the sweep was scheduled in the background"
+    finally:
+        store.close()
         release.set()

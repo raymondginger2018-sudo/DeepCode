@@ -40,6 +40,7 @@ from rich.text import Text
 from cli.transcript import TranscriptMode
 from cli.tui import animation, theme
 from cli.tui.markdown_stream import MarkdownStream
+from cli.tui.text import compact_count as _compact_count
 from cli.tui.text import (
     effort_label,
     fit_head,
@@ -50,7 +51,6 @@ from cli.tui.text import (
 )
 from core.events.protocol import RESULT_ELISION, Event
 from core.reasoning import ReasoningAvailability, ReasoningChannel
-
 
 _NORMAL_PREVIEW_CHARS = 240
 _STATUS_DETAIL_CHARS = 72
@@ -202,15 +202,6 @@ def _last_content_line(text: str, *, limit: int) -> str:
     return ""
 
 
-def _compact_count(value: int) -> str:
-    """``842`` · ``12.3k`` · ``1.2M`` — a token count at a glance."""
-    if value < 1000:
-        return str(value)
-    if value < 1_000_000:
-        return f"{value / 1000:.1f}k".replace(".0k", "k")
-    return f"{value / 1_000_000:.1f}M".replace(".0M", "M")
-
-
 # Stop reasons that read better in words; others are shown as they are.
 _STOP_REASON_TEXT = {
     "token_budget": "the Goal's budget (tokens or time) is used up",
@@ -316,6 +307,10 @@ class EventRenderer:
         # checklist does not redraw it.
         self._plan_signature: tuple[tuple[str, str], ...] | None = None
         self._stats = _TurnStats()
+        # The latest request's input tokens, kept across turns: the status
+        # line's context gauge. A turn's own sum would double-count the
+        # history every request re-sends.
+        self.last_input_tokens = 0
         # Turn-level status: a turn spends most of its life waiting for the
         # provider, with no tool and no reasoning to name. That wait is
         # still work and the status line has to say so.
@@ -563,10 +558,10 @@ class EventRenderer:
         label = "Responding" if self._streaming_message else "Working"
         return (label, turn_elapsed, "")
 
-    def _idle_status(self) -> str:
+    def idle_status(self) -> str:
         return (
             f"Transcript: {self.transcript_mode.value} · "
-            f"Ctrl+O changes detail · Esc interrupts"
+            f"Ctrl+O detail · Ctrl+J newline · Esc interrupts"
         )
 
     def is_working(self) -> bool:
@@ -616,7 +611,7 @@ class EventRenderer:
             return f" ◆ {APPROVAL_STATUS} · {notice or hint} "
         activity = self._activity()
         if activity is None:
-            return f" {self._idle_status()} "
+            return f" {self.idle_status()} "
         label, elapsed, detail = activity
         parts = [label, f"{int(elapsed)}s"]
         if notice or detail:
@@ -669,7 +664,7 @@ class EventRenderer:
             ]
         activity = self._activity()
         if activity is None:
-            return [(theme.STATUS_BASE_PTK, f" {self._idle_status()} ")]
+            return [(theme.STATUS_BASE_PTK, f" {self.idle_status()} ")]
         label, elapsed, detail = activity
         fragments: list[tuple[str, str]] = [
             (theme.STATUS_PREVIEW_PTK, f"{row}\n") for row in self.preview_lines()
@@ -729,6 +724,10 @@ class EventRenderer:
         usage = getattr(msg, "usage", None)
         if isinstance(usage, dict):
             self._stats.add_usage(usage)
+            latest = usage.get("prompt_tokens") or usage.get("input_tokens") or 0
+            if isinstance(latest, int) and not isinstance(latest, bool) and latest:
+                # Latest request, not the turn's sum: what is in context now.
+                self.last_input_tokens = latest
 
     def _on_skill_loaded(self, msg) -> None:
         if self.transcript_mode is TranscriptMode.SUMMARY:

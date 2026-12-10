@@ -15,8 +15,10 @@ Event names (as they appear in ``hooks.json`` and in the JSON payload's
 - ``Stop``            — when the agent would end its turn (may force-continue)
 
 The remaining reference events (``PermissionRequest``, ``PreCompact``,
-``PostCompact``, ``SessionEnd``, ``SubagentStart``, ``SubagentStop``) are
-recognized by the engine and wired at their matching lifecycle seams.
+``PostCompact``, ``SessionEnd``, ``SubagentStart``, ``SubagentStop``,
+``Notification``) are recognized by the engine and wired at their matching
+lifecycle seams. ``Notification`` matches on the notification type
+(``permission_prompt`` / ``idle_prompt``).
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ HOOK_EVENT_NAMES: tuple[str, ...] = (
     "UserPromptSubmit",
     "SubagentStart",
     "SubagentStop",
+    "Notification",
     "Stop",
 )
 

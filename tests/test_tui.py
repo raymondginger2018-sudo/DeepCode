@@ -353,6 +353,333 @@ def test_tui_adds_presets_and_really_probes_without_a_model_turn(
     assert "tested" in output
 
 
+# -- /mcp status view ----------------------------------------------------------
+
+
+def _mcp_server(**overrides):
+    from types import SimpleNamespace
+
+    values = {
+        "id": "srv",
+        "name": "ctx",
+        "plugin_id": None,
+        "transport": "stdio",
+        "command": None,
+        "url": None,
+        "enabled": True,
+        "configuration_state": "configured",
+        "configuration_message": "",
+        "auth_state": "not_required",
+        "runtime_state": "stopped",
+        "runtime_message": "",
+        "tool_count": 0,
+        "resource_count": 0,
+        "prompt_count": 0,
+        "missing_env_keys": (),
+        "source": "user",
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_mcp_rows_maps_states_to_icons_and_details():
+    from types import SimpleNamespace
+
+    from cli.tui.mcp_view import mcp_rows
+
+    rows = {
+        row.name: row
+        for row in mcp_rows(
+            SimpleNamespace(
+                servers=[
+                    _mcp_server(
+                        name="ready",
+                        runtime_state="connected",
+                        tool_count=3,
+                        prompt_count=1,
+                        resource_count=1,
+                    ),
+                    _mcp_server(name="tested", runtime_state="tested", tool_count=1),
+                    _mcp_server(name="starting", runtime_state="connecting"),
+                    _mcp_server(name="stopped"),
+                    _mcp_server(name="deferred", runtime_state="deferred"),
+                    _mcp_server(name="off", configuration_state="disabled"),
+                    _mcp_server(
+                        name="bad",
+                        configuration_state="invalid",
+                        configuration_message="bad args",
+                    ),
+                    _mcp_server(
+                        name="creds",
+                        configuration_state="missing_credentials",
+                        configuration_message="missing TOKEN",
+                        missing_env_keys=("TOKEN",),
+                    ),
+                    _mcp_server(
+                        name="down",
+                        runtime_state="failed",
+                        runtime_message="refused",
+                    ),
+                ]
+            )
+        )
+    }
+    assert rows["ready"].status == "ready"
+    assert rows["ready"].detail == "Ready (3 tools, 1 prompt, 1 resource)"
+    assert rows["tested"].detail == "Test passed (1 tool)"
+    assert (rows["starting"].status, rows["starting"].detail) == (
+        "starting",
+        "Connecting…",
+    )
+    assert (rows["stopped"].status, rows["stopped"].detail) == (
+        "idle",
+        "Not connected",
+    )
+    assert rows["deferred"].detail == "On demand"
+    assert rows["off"].status == "disabled"
+    assert rows["bad"].status == "failed" and rows["bad"].error == "bad args"
+    assert rows["creds"].status == "failed" and "TOKEN" in rows["creds"].error
+    assert rows["down"].status == "failed" and rows["down"].error == "refused"
+
+
+def test_mcp_rows_prefers_configuration_failures_and_offers_login():
+    from types import SimpleNamespace
+
+    from cli.tui.mcp_view import mcp_rows
+
+    rows = {
+        row.name: row
+        for row in mcp_rows(
+            SimpleNamespace(
+                servers=[
+                    _mcp_server(name="ctx", auth_state="login_required"),
+                    _mcp_server(name="authing", auth_state="authorizing"),
+                    _mcp_server(
+                        name="conflict",
+                        configuration_state="invalid",
+                        configuration_message="bad",
+                        runtime_state="connected",
+                    ),
+                ]
+            )
+        )
+    }
+    assert rows["ctx"].status == "login"
+    assert rows["ctx"].hint == "run /mcp login ctx"
+    assert rows["authing"].status == "starting"
+    assert rows["conflict"].status == "failed"  # config beats runtime
+    assert mcp_rows(SimpleNamespace(servers=[])) == []
+
+
+def test_mcp_status_view_moves_clamps_and_opens_details():
+    from cli.tui.mcp_view import McpRow, McpStatusView
+
+    view = McpStatusView(
+        [
+            McpRow("alpha", "ready", "Ready (2 tools)"),
+            McpRow("beta", "failed", "Failed", error="refused"),
+        ]
+    )
+    view._move(-1)
+    assert view._selected == 0  # clamps, never wraps
+    view._move(99)
+    assert view._selected == 1
+
+    view._enter()
+    assert view._mode == "detail"
+    body = "".join(text for _style, text in view._body_fragments())
+    assert "beta" in body and "refused" in body
+
+    assert view._back() is True and view._mode == "list"
+    assert view._back() is False
+
+    header = "".join(text for _style, text in view._header_fragments())
+    assert "Manage MCP servers" in header
+    assert "1 ready" in header and "1 failed" in header
+
+    empty = McpStatusView([])
+    empty._enter()
+    assert empty._mode == "list"
+    empty_body = "".join(text for _style, text in empty._body_fragments())
+    assert "No MCP servers configured" in empty_body
+
+
+def test_mcp_status_view_tests_a_connection_and_reloads():
+    from cli.tui.mcp_view import McpRow, McpStatusView
+
+    original = [
+        McpRow("ctx", "failed", "Failed", error="refused"),
+        McpRow("other", "idle", "Not connected"),
+    ]
+    updated = [
+        McpRow("ctx", "ready", "Test passed (3 tools)"),
+        McpRow("other", "idle", "Not connected"),
+    ]
+    calls: list[tuple] = []
+
+    async def tester(name):
+        calls.append(("test", name))
+        return "ctx: connected — 3 tools"
+
+    async def reloader():
+        calls.append(("reload",))
+        return updated
+
+    view = McpStatusView(original, tester=tester, reloader=reloader)
+    view._selected = 1  # the selection follows the server that was tested
+    asyncio.run(view._test("ctx"))
+
+    assert calls == [("test", "ctx"), ("reload",)]
+    assert [row.status for row in view._rows] == ["ready", "idle"]
+    assert view._selected == 0
+    assert view._testing is None
+    assert "connected" in view._notice
+    hint = "".join(text for _style, text in view._hint_fragments())
+    assert "ctx: connected" in hint and "t test" in hint
+
+
+def test_mcp_status_view_reports_a_failed_test_and_ignores_reentry():
+    from cli.tui.mcp_view import McpRow, McpStatusView
+
+    async def tester(name):
+        raise RuntimeError("boom")
+
+    async def reloader():
+        return [McpRow("ctx", "failed", "Failed", error="boom")]
+
+    view = McpStatusView(
+        [McpRow("ctx", "idle", "Not connected")],
+        tester=tester,
+        reloader=reloader,
+    )
+    asyncio.run(view._test("ctx"))
+
+    assert "failed" in view._notice and "boom" in view._notice
+    assert view._rows[0].status == "failed"
+    hint_style = view._hint_fragments()[0][0]
+    assert hint_style == theme.MCP_ERROR_STYLE_PTK
+
+    # A second probe while one is running is ignored.
+    view._testing = "ctx"
+    asyncio.run(view._test("ctx"))
+    assert view._testing == "ctx"
+
+
+def test_probe_mcp_server_reports_counts_or_the_error():
+    from types import SimpleNamespace
+
+    import cli.tui.app as app_mod
+
+    def build(result):
+        app = object.__new__(app_mod.TuiApp)
+        app.thread_client = SimpleNamespace(
+            project=SimpleNamespace(id="p"),
+            mcp=SimpleNamespace(probe=lambda name, project_id=None: result),
+        )
+        return app
+
+    ok = SimpleNamespace(
+        ok=True, tool_count=3, resource_count=1, prompt_count=2, error=None
+    )
+    assert asyncio.run(app_mod.TuiApp._probe_mcp_server(build(ok), "ctx")) == (
+        "ctx: connected — 3 tools, 1 resources, 2 prompts"
+    )
+
+    failed = SimpleNamespace(
+        ok=False, tool_count=0, resource_count=0, prompt_count=0, error="refused"
+    )
+    assert asyncio.run(app_mod.TuiApp._probe_mcp_server(build(failed), "ctx")) == (
+        "ctx: refused"
+    )
+
+
+def test_mcp_command_opens_the_status_view_only_when_interactive():
+    from types import SimpleNamespace
+
+    import cli.tui.app as app_mod
+
+    calls: list[str] = []
+
+    async def fake_show():
+        calls.append("view")
+
+    app = object.__new__(app_mod.TuiApp)
+    app.thread_client = SimpleNamespace(project=SimpleNamespace(id="p"))
+    app.list_mcp_servers = lambda: "TEXT"
+    app.show_mcp_status = fake_show
+
+    app.reader = SimpleNamespace(interactive=False)
+    assert asyncio.run(app_mod.TuiApp.manage_mcp(app, "")) == "TEXT"
+    assert asyncio.run(app_mod.TuiApp.manage_mcp(app, "list")) == "TEXT"
+    assert calls == []
+
+    app.reader.interactive = True
+    assert asyncio.run(app_mod.TuiApp.manage_mcp(app, "")) is None
+    assert asyncio.run(app_mod.TuiApp.manage_mcp(app, "list")) is None
+    assert calls == ["view", "view"]
+
+
+def test_show_mcp_status_reports_inventory_errors(monkeypatch):
+    from types import SimpleNamespace
+
+    import cli.tui.app as app_mod
+
+    built: list[int] = []
+
+    class BoomView:
+        def __init__(self, *_args, **_kwargs):
+            built.append(1)
+
+    monkeypatch.setattr(app_mod.mcp_view, "McpStatusView", BoomView)
+
+    def broken(project_id):
+        raise ValueError("boom")
+
+    app = object.__new__(app_mod.TuiApp)
+    app.thread_client = SimpleNamespace(
+        project=SimpleNamespace(id="p"),
+        mcp=SimpleNamespace(list=broken),
+    )
+
+    assert asyncio.run(app_mod.TuiApp.show_mcp_status(app)) == "MCP error: boom"
+    assert built == []
+
+
+def test_show_mcp_status_builds_rows_and_runs_the_view(monkeypatch):
+    from types import SimpleNamespace
+
+    import cli.tui.app as app_mod
+
+    seen: dict[str, object] = {}
+
+    class FakeView:
+        def __init__(self, rows, **kwargs):
+            seen["rows"] = rows
+            seen["kwargs"] = kwargs
+
+        async def run(self):
+            seen["ran"] = True
+
+    monkeypatch.setattr(app_mod.mcp_view, "McpStatusView", FakeView)
+
+    app = object.__new__(app_mod.TuiApp)
+    app.thread_client = SimpleNamespace(
+        project=SimpleNamespace(id="p"),
+        mcp=SimpleNamespace(
+            list=lambda project_id: SimpleNamespace(
+                servers=[_mcp_server(name="ctx", runtime_state="connected")]
+            )
+        ),
+    )
+
+    assert asyncio.run(app_mod.TuiApp.show_mcp_status(app)) is None
+    assert [row.name for row in seen["rows"]] == ["ctx"]
+    assert seen["ran"] is True
+    # The view can probe and reload through the app (lessweb's reconnect).
+    assert callable(seen["kwargs"]["tester"])
+    assert callable(seen["kwargs"]["reloader"])
+
+
 def test_unknown_command_hints(monkeypatch, tmp_path, capsys):
     rc, _ = _run_tui(monkeypatch, tmp_path, "/nope\n/exit\n", ["unused"])
     assert rc == 0
@@ -1569,6 +1896,12 @@ def test_goal_edit_and_steer_remain_available_while_work_runs_in_background(
             prompt_async=prompt_async, app=SimpleNamespace(invalidate=lambda: None)
         ),
     )
+    # ``patch_stdout`` builds a prompt_toolkit output, which wants a real
+    # console (on Windows pytest gets ``NoConsoleScreenBufferError``); the
+    # goal/steer routing under test does not depend on stdout patching.
+    monkeypatch.setattr(
+        "cli.tui.input.patch_stdout", lambda **_kwargs: contextlib.nullcontext()
+    )
     _configure_fake_goal_provider(monkeypatch, tmp_path)
     try:
         rc, _provider = _run_tui(
@@ -1970,8 +2303,7 @@ def test_file_refs_fenced_to_workspace(tmp_path):
     assert "secret" not in out  # escape attempt is not attached
 
 
-@pytest.mark.asyncio
-async def test_interactive_ctrl_c_becomes_a_turn_interrupt_request(monkeypatch) -> None:
+def test_interactive_ctrl_c_becomes_a_turn_interrupt_request(monkeypatch) -> None:
     """Ctrl-C at the prompt interrupts the turn; it must not end the session.
 
     ``patch_stdout`` is stubbed out: it builds a prompt_toolkit output, which
@@ -2135,22 +2467,99 @@ def test_picker_shift_tab_cycles_the_highlighted_variant():
     assert picker._variant_of(plain) is None
 
 
+def test_compact_picker_renders_one_line_per_row_with_a_marker():
+    from prompt_toolkit.utils import get_cwidth
+
+    from cli.tui.picker import Picker, PickerItem, PickerScope
+
+    items = [
+        PickerItem(("c", "a"), "conn/alpha", "current · 131K ctx", selected=True),
+        PickerItem(("c", "b"), "conn/beta", "200K ctx"),
+        PickerItem(("c", "long"), "模" * 30, "long title"),
+    ]
+    picker = Picker(
+        [PickerScope("models", items)], title="Select model", compact=True
+    )
+    flat = "".join(text for _style, text in picker._row_fragments())
+
+    assert flat.count("\n") == 2  # one line per row, no indented detail line
+    assert "❯ ●" in flat and "○" in flat
+    assert "conn/alpha" in flat and "current · 131K ctx" in flat
+    assert "…" in flat  # a 60-cell title is cut to the 40-cell column
+    assert picker._rows_height() == 3
+    # The title column is padded with prompt_toolkit's width table.
+    first_line = flat.split("\n", 1)[0]
+    assert get_cwidth(first_line) >= get_cwidth("conn/alpha")
+
+
+def test_compact_picker_shows_six_rows_and_pages_the_rest():
+    from cli.tui.picker import Picker, PickerItem, PickerScope
+
+    items = [PickerItem(i, f"row {i}", f"detail {i}") for i in range(8)]
+    picker = Picker([PickerScope("s", items)], title="Pick", compact=True)
+    assert picker._rows_height() == 7  # six rows plus the pager
+
+    for _ in range(7):
+        picker._move(1)
+    assert picker._selected == 7
+    assert picker._window_start == 2
+    flat = "".join(text for _style, text in picker._row_fragments())
+    assert "2 above" in flat and "0 below" in flat
+
+    # The non-compact picker (used by /resume) keeps its second detail line.
+    normal = Picker([PickerScope("s", items)], title="Pick")
+    normal_flat = "".join(text for _style, text in normal._row_fragments())
+    assert "\n     detail 0" in normal_flat
+
+
+def test_compact_picker_keeps_the_filter_and_the_variant():
+    from cli.tui.picker import Picker, PickerItem, PickerScope, PickerVariant
+
+    ladder = (PickerVariant("auto", "auto"), PickerVariant("high", "high"))
+    items = [
+        PickerItem(1, "alpha", "131K ctx", variants=ladder, initial_variant=1),
+        PickerItem(2, "beta", ""),
+    ]
+    picker = Picker(
+        [PickerScope("s", items)],
+        title="Pick",
+        compact=True,
+        variant_hint="effort",
+    )
+    picker._buffer.text = "alpha"
+    flat = "".join(text for _style, text in picker._row_fragments())
+    assert "alpha" in flat and "effort high" in flat
+    assert "beta" not in flat
+
+
 def test_model_picker_offers_the_full_directory_and_switches(monkeypatch):
     from types import SimpleNamespace
 
     import cli.tui.commands as commands_mod
+    from core.providers.reasoning import ModelReasoningCapabilities
 
     seen: dict[str, Any] = {}
 
     class FakePicker:
-        def __init__(self, scopes, *, title, initial_scope=0, variant_hint="variant"):
-            seen["scopes"] = scopes
-            seen["variant_hint"] = variant_hint
+        def __init__(
+            self, scopes, *, title, initial_scope=0, variant_hint="variant", **kwargs
+        ):
+            seen.setdefault("pickers", []).append(
+                {
+                    "scopes": scopes,
+                    "title": title,
+                    "variant_hint": variant_hint,
+                    "compact": kwargs.get("compact"),
+                }
+            )
 
         async def run(self):
             from cli.tui.picker import PickerChoice
 
-            return PickerChoice(value=("openrouter", "model-b"), variant="high")
+            # First the model dropdown, then the reasoning dropdown.
+            if len(seen["pickers"]) == 1:
+                return PickerChoice(value=("openrouter", "model-b"), variant="high")
+            return PickerChoice(value="xhigh", variant=None)
 
     monkeypatch.setattr(commands_mod, "Picker", FakePicker)
 
@@ -2190,14 +2599,25 @@ def test_model_picker_offers_the_full_directory_and_switches(monkeypatch):
         switch_model=switch_model,
         model="model-b",
         requested_reasoning_effort="high",
-        reasoning_options=lambda model_id, connection_id=None: (),
+        reasoning_capabilities=lambda model_id, connection_id=None: ModelReasoningCapabilities(
+            supported_efforts=("high", "xhigh"), default_enabled=True
+        ),
+        reasoning_options=lambda model_id, connection_id=None: ("high", "xhigh"),
         model_catalog_note=lambda: None,
     )
     status = asyncio.run(commands_mod._cmd_model(app, ""))
-    assert seen["switch"] == ("openrouter", "model-b", "high")
+    # The second dropdown supplies the effort; the row's Shift+Tab only
+    # pre-answers it (the fake's "high" is preselected, "xhigh" confirmed).
+    assert seen["switch"] == ("openrouter", "model-b", "xhigh")
     assert "model switched to model-b" in status
 
-    items = list(seen["scopes"][0].items)
+    pickers = seen["pickers"]
+    assert len(pickers) == 2
+    items = list(pickers[0]["scopes"][0].items)
+    # The dropdown mode, with the committed route carrying the ● marker.
+    assert pickers[0]["compact"] is True
+    assert items[0].selected is True
+    assert all(not item.selected for item in items[1:])
     # The current route is pinned first with its published ladder.
     assert items[0].value == ("openrouter", "model-a")
     assert "current" in items[0].detail and "131K ctx" in items[0].detail
@@ -2213,6 +2633,188 @@ def test_model_picker_offers_the_full_directory_and_switches(monkeypatch):
         ("poe", "gpt-x"),
     ]
     assert items[1].variants == ()
+
+    # The reasoning step: the chosen model's ladder, preselected from the row.
+    assert pickers[1]["title"] == "Select reasoning effort"
+    assert pickers[1]["compact"] is True
+    effort_items = list(pickers[1]["scopes"][0].items)
+    # The current level is pinned first so the cursor starts on it; Off is
+    # always offered for a non-mandatory reasoning mode.
+    assert [item.value for item in effort_items] == ["high", "auto", "xhigh", "none"]
+    assert [item.selected for item in effort_items] == [True, False, False, False]
+
+
+def test_model_picker_cancel_at_the_reasoning_step_keeps_the_model(monkeypatch):
+    from types import SimpleNamespace
+
+    import cli.tui.commands as commands_mod
+    from core.providers.reasoning import ModelReasoningCapabilities
+
+    seen: dict[str, Any] = {}
+    calls: list[int] = []
+
+    class FakePicker:
+        def __init__(self, scopes, *, title, initial_scope=0, variant_hint="variant", **kwargs):
+            calls.append(1)
+
+        async def run(self):
+            from cli.tui.picker import PickerChoice
+
+            if len(calls) == 1:
+                return PickerChoice(value=("openrouter", "model-b"))
+            return None  # Esc at the reasoning step
+
+    monkeypatch.setattr(commands_mod, "Picker", FakePicker)
+
+    async def switch_model(model, *, connection_id=None, reasoning_effort=None):
+        seen["switch"] = (connection_id, model, reasoning_effort)
+
+    async def refresh_execution_state():
+        return None
+
+    app = SimpleNamespace(
+        reader=SimpleNamespace(interactive=True),
+        console=SimpleNamespace(print=lambda *a, **k: None),
+        refresh_execution_state=refresh_execution_state,
+        connection_model_catalog=lambda: [
+            ("openrouter", [{"id": "model-b", "name": "model-b", "reasoning": None}])
+        ],
+        thread_client=SimpleNamespace(
+            execution_profile=SimpleNamespace(
+                connection_id="openrouter", model_id="model-a"
+            ),
+            has_active_turn=lambda: False,
+        ),
+        switch_model=switch_model,
+        model="model-a",
+        requested_reasoning_effort="high",
+        reasoning_capabilities=lambda model_id, connection_id=None: ModelReasoningCapabilities(
+            supported_efforts=("high", "xhigh"), default_enabled=True
+        ),
+        reasoning_options=lambda model_id, connection_id=None: ("high", "xhigh"),
+        model_catalog_note=lambda: None,
+    )
+
+    assert asyncio.run(commands_mod._cmd_model(app, "")) is None
+    assert "switch" not in seen  # cancelling the effort never switches
+
+
+def test_model_picker_skips_the_reasoning_step_without_a_ladder(monkeypatch):
+    from types import SimpleNamespace
+
+    import cli.tui.commands as commands_mod
+
+    calls: list[int] = []
+    seen: dict[str, Any] = {}
+
+    class FakePicker:
+        def __init__(self, scopes, *, title, initial_scope=0, variant_hint="variant", **kwargs):
+            calls.append(1)
+
+        async def run(self):
+            from cli.tui.picker import PickerChoice
+
+            return PickerChoice(value=("poe", "gpt-x"))
+
+    monkeypatch.setattr(commands_mod, "Picker", FakePicker)
+
+    async def switch_model(model, *, connection_id=None, reasoning_effort=None):
+        seen["switch"] = (connection_id, model, reasoning_effort)
+
+    async def refresh_execution_state():
+        return None
+
+    app = SimpleNamespace(
+        reader=SimpleNamespace(interactive=True),
+        console=SimpleNamespace(print=lambda *a, **k: None),
+        refresh_execution_state=refresh_execution_state,
+        connection_model_catalog=lambda: [
+            ("poe", [{"id": "gpt-x", "name": "GPT X", "reasoning": None}])
+        ],
+        thread_client=SimpleNamespace(
+            execution_profile=SimpleNamespace(connection_id="poe", model_id="gpt-x"),
+            has_active_turn=lambda: False,
+        ),
+        switch_model=switch_model,
+        model="gpt-x",
+        requested_reasoning_effort="high",
+        reasoning_capabilities=lambda model_id, connection_id=None: None,
+        reasoning_options=lambda model_id, connection_id=None: (),
+        model_catalog_note=lambda: None,
+    )
+
+    assert asyncio.run(commands_mod._cmd_model(app, "")) is not None
+    assert calls == [1]  # only the model dropdown opened
+    assert seen["switch"] == ("poe", "gpt-x", "auto")
+
+
+def test_model_picker_offers_auto_off_when_levels_are_unpublished(monkeypatch):
+    from types import SimpleNamespace
+
+    import cli.tui.commands as commands_mod
+    from core.providers.reasoning import ModelReasoningCapabilities
+
+    pickers: list[int] = []
+    seen: dict[str, Any] = {}
+
+    class FakePicker:
+        def __init__(self, scopes, *, title, initial_scope=0, variant_hint="variant", **kwargs):
+            pickers.append(1)
+            seen.setdefault("titles", []).append(title)
+            seen.setdefault("scopes", []).append(scopes)
+
+        async def run(self):
+            from cli.tui.picker import PickerChoice
+
+            if len(pickers) == 1:
+                return PickerChoice(value=("deepseek", "deepseek-v4-flash"))
+            return PickerChoice(value="none")
+
+    monkeypatch.setattr(commands_mod, "Picker", FakePicker)
+
+    async def switch_model(model, *, connection_id=None, reasoning_effort=None):
+        seen["switch"] = (connection_id, model, reasoning_effort)
+
+    async def refresh_execution_state():
+        return None
+
+    app = SimpleNamespace(
+        reader=SimpleNamespace(interactive=True),
+        console=SimpleNamespace(print=lambda *a, **k: None),
+        refresh_execution_state=refresh_execution_state,
+        connection_model_catalog=lambda: [
+            (
+                "deepseek",
+                [
+                    {
+                        "id": "deepseek-v4-flash",
+                        "name": "deepseek-v4-flash",
+                        "reasoning": None,
+                    }
+                ],
+            )
+        ],
+        thread_client=SimpleNamespace(
+            execution_profile=SimpleNamespace(
+                connection_id="deepseek", model_id="deepseek-v4-flash"
+            ),
+            has_active_turn=lambda: False,
+        ),
+        switch_model=switch_model,
+        model="deepseek-v4-flash",
+        requested_reasoning_effort="auto",
+        # Reasoning exists as a toggle, but the vendor publishes no levels.
+        reasoning_capabilities=lambda model_id, connection_id=None: ModelReasoningCapabilities(
+            default_enabled=True
+        ),
+        model_catalog_note=lambda: None,
+    )
+
+    assert asyncio.run(commands_mod._cmd_model(app, "")) is not None
+    assert seen["titles"] == ["Select model", "Select reasoning effort"]
+    effort_items = list(seen["scopes"][1][0].items)
+    assert [item.value for item in effort_items] == ["auto", "none"]
+    assert seen["switch"] == ("deepseek", "deepseek-v4-flash", "none")
 
 
 def test_resume_picker_marks_current_session_and_resumes_choice(monkeypatch):
@@ -2371,3 +2973,135 @@ def test_a_picker_row_is_found_by_the_value_you_would_type():
     # A value that is not shown, such as a Skill's id, does not match.
     skill = PickerItem(value="sk_0a1b2c3d4e5f", title="Review")
     assert not skill.matches("sk_") and not skill.matches("a")
+
+
+# -- status gauge and Shift+Tab ------------------------------------------------
+
+
+def test_last_input_tokens_keeps_the_latest_request_across_turns():
+    renderer = EventRenderer(Console(file=io.StringIO(), color_system=None, width=120))
+    renderer.on_event(Event("1", ModelUsageRecorded(1, {"prompt_tokens": 12400})))
+    assert renderer.last_input_tokens == 12400
+
+    # A new Turn must not clear the gauge: the context is still there.
+    renderer.on_event(Event("2", TurnStarted()))
+    assert renderer.last_input_tokens == 12400
+
+    renderer.on_event(Event("3", ModelUsageRecorded(2, {"input_tokens": 20000})))
+    assert renderer.last_input_tokens == 20000
+
+
+def test_status_footer_shows_model_effort_access_context_and_hints():
+    from types import SimpleNamespace
+
+    from core.domain.execution_security import ExecutionAccessPreset
+
+    app = object.__new__(tui_app.TuiApp)
+    app.console = Console(file=io.StringIO(), color_system=None, width=200)
+    app.renderer = EventRenderer(app.console)
+    app.renderer.last_input_tokens = 12400
+    app.model = "gpt-x"
+    app._requested_reasoning_effort = "high"
+    app._pending_access = None
+    app._requested_context_window = 128000
+    app.thread_client = SimpleNamespace(
+        access_preset_override=ExecutionAccessPreset.READ_ONLY
+    )
+
+    text = "".join(fragment for _style, fragment in app._status_fragments())
+
+    # The renderer's line plus a second toolbar line of Session facts.
+    assert "Transcript:" in text and "\n" in text
+    for expected in (
+        "gpt-x",
+        "effort High",
+        "plan",
+        "12.4k/128k",
+        "Enter send",
+        "@ files",
+    ):
+        assert expected in text
+
+
+def test_status_footer_drops_hints_before_state_on_a_narrow_terminal():
+    from types import SimpleNamespace
+
+    from core.domain.execution_security import ExecutionAccessPreset
+
+    app = object.__new__(tui_app.TuiApp)
+    app.console = Console(file=io.StringIO(), color_system=None, width=60)
+    app.renderer = EventRenderer(app.console)
+    app.model = "gpt-x"
+    app._requested_reasoning_effort = "high"
+    app._pending_access = None
+    app._requested_context_window = 128000
+    app.thread_client = SimpleNamespace(
+        access_preset_override=ExecutionAccessPreset.READ_ONLY
+    )
+
+    footer = "".join(fragment for _style, fragment in app._footer_fragments())
+
+    assert "gpt-x" in footer and "plan" in footer
+    # Hints go from the right until the line fits; state survives.
+    assert "Ctrl+O detail" not in footer
+    assert cell_len(footer.strip()) <= 60
+
+
+def test_shift_tab_cycle_never_escalates_to_full_access():
+    from core.domain.execution_security import ExecutionAccessPreset
+
+    assert tui_app._next_access_preset(None) is ExecutionAccessPreset.READ_ONLY
+    assert (
+        tui_app._next_access_preset(ExecutionAccessPreset.ASK)
+        is ExecutionAccessPreset.READ_ONLY
+    )
+    assert (
+        tui_app._next_access_preset(ExecutionAccessPreset.READ_ONLY)
+        is ExecutionAccessPreset.ASK
+    )
+    assert (
+        tui_app._next_access_preset(ExecutionAccessPreset.FULL_ACCESS)
+        is ExecutionAccessPreset.ASK
+    )
+
+
+def test_cycle_access_commits_without_a_running_loop():
+    from types import SimpleNamespace
+
+    from core.domain.execution_security import ExecutionAccessPreset
+
+    calls = []
+    refreshes = []
+    app = object.__new__(tui_app.TuiApp)
+    app._pending_access = None
+    app.thread_client = SimpleNamespace(
+        access_preset_override=ExecutionAccessPreset.ASK,
+        set_access_preset=calls.append,
+    )
+    app.reader = SimpleNamespace(refresh=lambda: refreshes.append(1))
+
+    app.cycle_access()
+
+    assert calls == [ExecutionAccessPreset.READ_ONLY]
+    assert app._pending_access is None
+    assert refreshes == [1]
+
+
+def test_commit_access_serializes_and_refreshes_the_prompt():
+    from types import SimpleNamespace
+
+    from core.domain.execution_security import ExecutionAccessPreset
+
+    calls = []
+    refreshes = []
+    app = object.__new__(tui_app.TuiApp)
+    app._access_lock = None
+    app._pending_access = ExecutionAccessPreset.READ_ONLY
+    app.thread_client = SimpleNamespace(set_access_preset=calls.append)
+    app.reader = SimpleNamespace(refresh=lambda: refreshes.append(1))
+
+    asyncio.run(app._commit_access(ExecutionAccessPreset.READ_ONLY))
+
+    assert calls == [ExecutionAccessPreset.READ_ONLY]
+    assert app._pending_access is None
+    assert refreshes == [1]

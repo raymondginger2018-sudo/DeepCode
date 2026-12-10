@@ -9,11 +9,31 @@ import subprocess
 from typing import Any
 
 
+def hidden_console_kwargs() -> dict[str, Any]:
+    """Spawn kwargs that keep a Windows child from opening a console window.
+
+    The app-server runs without a console (it is started with
+    ``CREATE_NO_WINDOW``), and a console-less parent that spawns a console
+    program without this flag makes Windows allocate a fresh console — on
+    Windows 11 that surfaces as a visible Windows Terminal window, one flash
+    per hook command or shell call. ``CREATE_NO_WINDOW`` gives the child a
+    hidden console that its own descendants inherit, so nothing pops.
+    """
+
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
 def subprocess_group_kwargs() -> dict[str, Any]:
     """Put a child in a process group owned by DeepCode."""
 
     if os.name == "nt":
-        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        return {
+            "creationflags": (
+                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+            )
+        }
     return {"start_new_session": True}
 
 
@@ -109,6 +129,7 @@ async def _terminate_windows_tree(process: asyncio.subprocess.Process) -> None:
             "/F",
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
         await killer.wait()
     except OSError:

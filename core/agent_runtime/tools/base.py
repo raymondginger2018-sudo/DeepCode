@@ -62,6 +62,12 @@ def sanitize_description(
     their historical 8,000-character allowance) reuse the same rules.
     """
     text = str(description or "").strip()
+    # Tool descriptions are model-visible and, for MCP, attacker-influenced.
+    # Strip invisible instruction carriers before length handling.
+    from core.unicode_guard import strip_instruction_chars
+
+    text, _removed = strip_instruction_chars(text)
+    text = text.strip()
     if len(text) <= max_chars:
         return text or f"{name} tool (no description provided)"
     # Truncate at the last sentence end within the cap.
@@ -82,6 +88,7 @@ class ToolResult(str):
 
     is_error: bool
     metadata: dict[str, Any]
+    attachments: tuple[dict[str, Any], ...]
 
     def __new__(
         cls,
@@ -89,10 +96,12 @@ class ToolResult(str):
         *,
         is_error: bool = False,
         metadata: dict[str, Any] | None = None,
+        attachments: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
     ) -> "ToolResult":
         result = super().__new__(cls, content)
         result.is_error = is_error
         result.metadata = dict(metadata or {})
+        result.attachments = tuple(attachments or ())
         return result
 
     def with_content(self, content: str) -> "ToolResult":
@@ -100,6 +109,7 @@ class ToolResult(str):
             content,
             is_error=self.is_error,
             metadata=self.metadata,
+            attachments=self.attachments,
         )
 
 
@@ -261,6 +271,17 @@ class Tool(ABC):
         return False
 
     @property
+    def deferred(self) -> bool:
+        """Whether the model must load this tool's schema before calling it.
+
+        Deferred tools are announced by name only. The model calls
+        ``tool_search`` to fetch the full parameters, which keeps a large
+        MCP surface out of the fixed prompt. A tool that must be callable on
+        turn 1 (``read``, ``bash``) stays non-deferred.
+        """
+        return False
+
+    @property
     def timeout_s(self) -> float | None:
         """Wall-clock budget for one ``execute()`` call, or ``None`` for none.
 
@@ -284,6 +305,18 @@ class Tool(ABC):
     @property
     def concurrency_safe(self) -> bool:
         return self.read_only and not self.exclusive
+
+    @property
+    def cancels_siblings_on_error(self) -> bool:
+        """Whether this tool's failure should cancel the rest of its batch.
+
+        Shell commands often carry an implicit dependency chain (a failed
+        ``mkdir`` makes every later command pointless), so a shell failure is
+        a batch-level stop. Read/search/web tools are independent by nature:
+        one failure must not nuke the evidence the others already produced.
+        Skills, agents and MCP tools inherit the conservative default.
+        """
+        return False
 
     @property
     def exclusive(self) -> bool:

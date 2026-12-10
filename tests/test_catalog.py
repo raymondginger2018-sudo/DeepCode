@@ -155,3 +155,59 @@ def test_unseeded_point_release_does_not_inherit_v3(model_id, expected_source):
 
     assert info.source == expected_source
     assert info.input_cost_per_1m != v3.input_cost_per_1m
+
+
+def test_deepseek_flash_declares_image_input_and_pro_does_not():
+    # Vendor API reference (read 2026-11-30): image input is a Flash-only
+    # capability. The declaration is what lets the provider fast-fail a
+    # doomed request instead of sending it, stripping the image, and retrying.
+    flash = catalog.resolve_model_info("deepseek-flash")
+    alias = catalog.resolve_model_info("deepseek-v4-flash")
+    vision_alias = catalog.resolve_model_info("deepseek-v4-flash-vision-exp")
+    pro = catalog.resolve_model_info("deepseek-v4-pro")
+
+    assert flash.input_modalities == ("text", "image")
+    assert alias.input_modalities == ("text", "image")
+    assert vision_alias.input_modalities == ("text", "image")
+    assert pro.input_modalities == ("text",)
+
+
+def test_unseeded_pro_point_release_keeps_text_only():
+    # Pro must win over the generic V4 rule, or a new pro release would inherit
+    # Flash's image capability (and be sent images it cannot read).
+    info = catalog.resolve_model_info("deepseek-v4-pro-1231")
+
+    assert info.source == "family:deepseek-v4-pro"
+    assert info.input_modalities == ("text",)
+
+
+def test_catalog_models_without_a_claim_stay_ungated():
+    # None means "no claim", so unrelated families keep working unchanged.
+    assert catalog.resolve_model_info("gpt-5").input_modalities is None
+
+
+def test_snapshot_modalities_override_and_default_to_the_seed(tmp_path, monkeypatch):
+    monkeypatch.setattr(catalog, "_SNAPSHOT", {})
+    snap = tmp_path / "models.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "models": {
+                    # models.dev nested shape.
+                    "deepseek-flash": {
+                        "limit": {"context": 1_000_000, "output": 384_000},
+                        "modalities": {"input": ["text"]},
+                    },
+                    # No modality key: the seed's verified claim must survive.
+                    "deepseek-v4-pro": {
+                        "limit": {"context": 1_000_000, "output": 384_000}
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert catalog.load_catalog_snapshot(snap) == 2
+    assert catalog.resolve_model_info("deepseek-flash").input_modalities == ("text",)
+    assert catalog.resolve_model_info("deepseek-v4-pro").input_modalities == ("text",)

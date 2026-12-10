@@ -31,9 +31,12 @@ global default.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+
+from loguru import logger
 
 from core.providers.reasoning import ModelReasoningCapabilities
 
@@ -54,6 +57,12 @@ class ModelInfo:
     a separate resolver so that one model id yields one answer through one
     cascade: a family rule that grants ``deepseek-r2`` the right context
     window grants it the right effort levels in the same step.
+
+    ``input_modalities`` is the set of content types the model accepts
+    (``("text",)`` or ``("text", "image")``), or ``None`` when the catalog
+    makes no claim. ``None`` means "do not gate": a provider with no modality
+    declaration must keep working exactly as before, so only rows verified
+    against vendor docs declare it.
     """
 
     id: str
@@ -63,6 +72,7 @@ class ModelInfo:
     output_cost_per_1m: float | None = None
     source: str = "seed"
     reasoning: ModelReasoningCapabilities | None = None
+    input_modalities: tuple[str, ...] | None = None
 
 
 # --------------------------------------------------------------------------
@@ -121,6 +131,16 @@ _REASONING_TOGGLE = ModelReasoningCapabilities(default_enabled=True)
 _REASONING_ALWAYS_ON = ModelReasoningCapabilities(
     default_enabled=True,
     mandatory=True,
+)
+#: DeepSeek V4 thinking mode publishes three named levels and a switch
+#: (docs: api-docs.deepseek.com/guides/thinking_mode — low/high/max, with
+#: ``none`` disabling it; default ``high``). This is not a guessing branch:
+#: the vendor documents the ladder, and V3's binary toggle stays separate.
+_REASONING_DEEPSEEK_V4 = ModelReasoningCapabilities(
+    supported_efforts=("low", "high", "max"),
+    default_effort="high",
+    default_enabled=True,
+    supports_summary=True,
 )
 
 # Bedrock exposes the same Claude release through direct, geography-scoped,
@@ -267,14 +287,37 @@ _SEED: dict[str, ModelInfo] = {
     # ``deepseek-flash`` is the vendor's current name for V4.1-Flash;
     # ``deepseek-v4-flash`` is a retired alias that still resolves and is billed
     # at the Flash price (vendor footnote 1) — same row, both ids.
+    # Vision: the vendor's API reference (read 2026-11-30) lists image input
+    # for ``deepseek-flash`` only; ``deepseek-v4-pro`` accepts text only. The
+    # capability is declared here so the provider can refuse a doomed
+    # image request up front instead of failing, stripping the image, and
+    # retrying blind (see BaseProvider.validate_request_capabilities).
     "deepseek-flash": ModelInfo(
-        "deepseek-flash", 1_000_000, 384_000, 0.30, 1.20, reasoning=_REASONING_TOGGLE
+        "deepseek-flash",
+        1_000_000,
+        384_000,
+        0.30,
+        1.20,
+        reasoning=_REASONING_DEEPSEEK_V4,
+        input_modalities=("text", "image"),
     ),
     "deepseek-v4-flash": ModelInfo(
-        "deepseek-v4-flash", 1_000_000, 384_000, 0.30, 1.20, reasoning=_REASONING_TOGGLE
+        "deepseek-v4-flash",
+        1_000_000,
+        384_000,
+        0.30,
+        1.20,
+        reasoning=_REASONING_DEEPSEEK_V4,
+        input_modalities=("text", "image"),
     ),
     "deepseek-v4-pro": ModelInfo(
-        "deepseek-v4-pro", 1_000_000, 384_000, 1.32, 3.96, reasoning=_REASONING_TOGGLE
+        "deepseek-v4-pro",
+        1_000_000,
+        384_000,
+        1.32,
+        3.96,
+        reasoning=_REASONING_DEEPSEEK_V4,
+        input_modalities=("text",),
     ),
     # Alibaba Qwen.
     "qwen3-max": ModelInfo(
@@ -358,6 +401,9 @@ _FAMILY_RULES: tuple[tuple[str, ModelInfo], ...] = (
     # vendor's current name gets its own rule so ``deepseek-flash-*`` cannot
     # fall to v3 either.
     ("deepseek-flash", _SEED["deepseek-flash"]),
+    # Pro before the generic V4 rule: an unseen pro point release must not
+    # inherit Flash's image capability (or its cheaper rate).
+    ("deepseek-v4-pro", _SEED["deepseek-v4-pro"]),
     ("deepseek-v4", _SEED["deepseek-v4-flash"]),
     ("deepseek", _SEED["deepseek-v3"]),
     ("qwen", _SEED["qwen3-max"]),
@@ -418,6 +464,54 @@ def max_output_tokens_for(model_id: str | None) -> int:
     return resolve_model_info(model_id).max_output_tokens
 
 
+def resolve_generation_max_tokens(
+    configured: int | None, model_id: str | None
+) -> int:
+    """Output budget for one generation request, Claude-Code-shaped.
+
+    ``None`` — the default in ``AgentDefaults`` — means "whatever the model
+    publishes", so a 384K-output model is not cut off at a stale 8K cap. An
+    explicit ``agents.*.max_tokens`` still pins the value, and
+    ``DEEPCODE_MAX_OUTPUT_TOKENS`` overrides both — the same escape hatch
+    Claude Code exposes as ``CLAUDE_CODE_MAX_OUTPUT_TOKENS``.
+
+    The result is a *request* budget: callers that also know a context
+    window still clamp it there.
+    """
+    override = os.environ.get("DEEPCODE_MAX_OUTPUT_TOKENS", "").strip()
+    if override:
+        try:
+            value = int(override)
+        except ValueError:
+            logger.warning(
+                "Ignoring DEEPCODE_MAX_OUTPUT_TOKENS={!r}: not an integer",
+                override,
+            )
+        else:
+            if value > 0:
+                return value
+    if isinstance(configured, int) and configured > 0:
+        return configured
+    return max_output_tokens_for(model_id)
+
+
+def coerce_input_modalities(entry: dict[str, Any]) -> tuple[str, ...] | None:
+    """Read input modalities in either the flat or the models.dev shape."""
+    raw: Any = entry.get("input_modalities")
+    if raw is None:
+        raw = entry.get("inputModalities")
+    if raw is None:
+        nested = entry.get("modalities")
+        if isinstance(nested, dict):
+            raw = nested.get("input")
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        return None
+    values = tuple(str(item).strip().lower() for item in raw if str(item).strip())
+    return values or None
+
+
 def _coerce_info(model_id: str, entry: dict[str, Any]) -> ModelInfo | None:
     """Build a :class:`ModelInfo` from one models.dev-shaped JSON entry.
 
@@ -425,6 +519,10 @@ def _coerce_info(model_id: str, entry: dict[str, Any]) -> ModelInfo | None:
     ``limit.output`` / ``cost.input`` / ``cost.output``) or a flat shape
     (``context_window`` / ``max_output_tokens`` / ``input_cost_per_1m`` /
     ``output_cost_per_1m``). Returns ``None`` if no context window is present.
+
+    Modalities fall back to the built-in cascade when the snapshot omits them,
+    so refreshing numbers from models.dev cannot silently re-enable image
+    input on a model the seed knows to be text-only.
     """
     limit = entry.get("limit") if isinstance(entry.get("limit"), dict) else {}
     cost = entry.get("cost") if isinstance(entry.get("cost"), dict) else {}
@@ -432,13 +530,18 @@ def _coerce_info(model_id: str, entry: dict[str, Any]) -> ModelInfo | None:
     if not context:
         return None
     output = entry.get("max_output_tokens", limit.get("output")) or 4096
+    key = _normalize(model_id)
+    modalities = coerce_input_modalities(entry)
+    if modalities is None:
+        modalities = resolve_model_info(key).input_modalities
     return ModelInfo(
-        id=_normalize(model_id),
+        id=key,
         context_window=int(context),
         max_output_tokens=int(output),
         input_cost_per_1m=entry.get("input_cost_per_1m", cost.get("input")),
         output_cost_per_1m=entry.get("output_cost_per_1m", cost.get("output")),
         source="snapshot",
+        input_modalities=modalities,
     )
 
 

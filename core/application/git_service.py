@@ -10,6 +10,7 @@ import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from core.agent_runtime.processes import hidden_console_kwargs
 from core.application.errors import (
     ConflictError,
     FileChangedError,
@@ -352,6 +353,7 @@ class GitService:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 env=environment,
+                **hidden_console_kwargs(),
             )
         except OSError as exc:
             raise GitUnavailableError(f"Git command could not run: {exc}") from exc

@@ -8,13 +8,27 @@ conversation history and maps developer priority to each provider safely.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Iterable
 
 from core.agent_runtime.helpers import estimate_message_tokens
 from core.skills.models import SkillProviderKind, SkillRecord, SkillTurnSnapshot
 
 CATALOG_CONTEXT_FRACTION = 0.02
+# Per-deployment override for how much of the window the Skills catalog may
+# claim (e.g. a workspace with a large Skill library). Read once at import, so
+# it is a restart-level switch like the other DEEPCODE_* environment knobs.
+# Values outside (0, 1] or unparseable are ignored, keeping the default.
+_override_fraction = os.environ.get("DEEPCODE_SKILL_CATALOG_FRACTION", "").strip()
+if _override_fraction:
+    try:
+        _parsed_fraction = float(_override_fraction)
+    except ValueError:
+        _parsed_fraction = 0.0
+    if 0.0 < _parsed_fraction <= 1.0:
+        CATALOG_CONTEXT_FRACTION = _parsed_fraction
 UNKNOWN_CONTEXT_CHAR_BUDGET = 8_000
 _DESCRIPTION_LIMITS = (1_000, 240, 120, 0)
 
@@ -83,12 +97,24 @@ def render_skill_catalog(
     Unknown windows use the documented 8,000-character fallback. Descriptions
     are shortened before entries are omitted; full ``SKILL.md`` content remains
     available through explicit selection or the ``skill`` tool.
+
+    The rendered text depends only on the records and the window, and a Turn
+    asks for it once per model request, so the ordered form is memoized. A
+    catalog change produces new ``SkillRecord`` objects (a new revision), so
+    stale entries can never be served for changed Skills.
     """
 
     ordered = tuple(records)
     if not ordered:
         return ""
+    return _render_ordered_catalog(ordered, context_window_tokens)
 
+
+@lru_cache(maxsize=8)
+def _render_ordered_catalog(
+    ordered: tuple[SkillRecord, ...],
+    context_window_tokens: int | None,
+) -> str:
     token_budget = (
         max(1, int(context_window_tokens * CATALOG_CONTEXT_FRACTION))
         if context_window_tokens and context_window_tokens > 0

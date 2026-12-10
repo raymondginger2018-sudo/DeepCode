@@ -11,9 +11,12 @@ state (switch sessions, rebuild the agent) through the app's public methods.
 
 from __future__ import annotations
 
+import os
+import platform
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from cli.execution_options import parse_context_window
@@ -64,6 +67,96 @@ async def _cmd_help(app, args: str) -> str | None:
             lines.append(f"  {'':<{column}}  {description}")
     lines.append("")
     return "\n".join(lines)
+
+
+async def _cmd_status(app, args: str) -> str | None:
+    """One-screen snapshot of the live Session (Claude Code `/status`)."""
+    profile = app.thread_client.execution_profile
+    return "\n".join(
+        [
+            f"session    {app.thread_client.session_id}",
+            f"workspace  {app.workspace}",
+            f"model      {profile.model_id}",
+            f"effort     {effort_label(app.requested_reasoning_effort)}",
+            f"access     {app._access_label()}",
+            f"context    {app._context_usage_label()}",
+        ]
+    )
+
+
+async def _cmd_doctor(app, args: str) -> str | None:
+    """Best-effort local health check (Claude Code `/doctor`)."""
+    workspace_ok = os.path.isdir(app.workspace) and os.access(app.workspace, os.W_OK)
+    issues: list[str] = []
+    if not workspace_ok:
+        issues.append(f"workspace is missing or read-only: {app.workspace}")
+    lines = [
+        f"python     {platform.python_version()} ({platform.system()} {platform.release()})",
+        f"workspace  {app.workspace} ({'writable' if workspace_ok else 'not writable'})",
+        f"session    {app.thread_client.session_id}",
+        f"model      {app.model}",
+        f"access     {app._access_label()}",
+        f"context    {app._context_usage_label()}",
+    ]
+    try:
+        skills = app.thread_client.skills.list(app.thread_client.project.id).skills
+        lines.append(f"skills     {len(skills)} discovered")
+    except (OSError, RuntimeError, ValueError) as exc:
+        lines.append("skills     unavailable")
+        issues.append(f"skill discovery failed: {exc}")
+    lines.append("")
+    if issues:
+        lines.append(f"Warnings ({len(issues)}):")
+        lines.extend(f"  · {issue}" for issue in issues)
+    else:
+        lines.append("All checks passed.")
+    return "\n".join(lines)
+
+
+async def _cmd_export(app, args: str) -> str | None:
+    """Write the visible conversation to a Markdown file in the workspace."""
+    from core.sessions.transcript import is_compaction_checkpoint, is_context_note
+
+    stored = app.bridge.store.get_session(app.thread_client.session_id)
+    if stored is None:
+        return "no active conversation to export"
+    visible = [
+        message
+        for message in stored.messages
+        if message.role in ("user", "assistant")
+        and message.content
+        and not is_context_note(message)
+        and not is_compaction_checkpoint(message)
+    ]
+    now = datetime.now(UTC)
+    lines = [
+        "# Deep Code conversation",
+        "",
+        f"- Session: {stored.session_id}",
+    ]
+    if stored.title:
+        lines.append(f"- Title: {stored.title}")
+    lines.extend(
+        [
+            f"- Workspace: {app.workspace}",
+            f"- Exported: {now.isoformat()}",
+            "",
+            "---",
+            "",
+        ]
+    )
+    for message in visible:
+        lines.extend([f"## {message.role}", "", str(message.content).strip(), ""])
+    filename = (
+        f"deepcode-conversation-{stored.session_id[:12]}-"
+        f"{now.strftime('%Y%m%d-%H%M%S')}.md"
+    )
+    target = Path(app.workspace) / filename
+    try:
+        target.write_text("\n".join(lines), encoding="utf-8")
+    except OSError as exc:
+        return f"export failed: {exc}"
+    return f"exported {len(visible)} messages to {target}"
 
 
 async def _cmd_new(app, args: str) -> str | None:
@@ -347,6 +440,7 @@ def _route_item(
         detail=" · ".join(details),
         variants=variants,
         initial_variant=initial,
+        selected=current,
     )
 
 
@@ -360,6 +454,56 @@ def route_title(connection_id: str, model_id: str) -> str:
     if not connection_id or model_id.startswith(f"{connection_id}/"):
         return model_id
     return f"{connection_id}/{model_id}"
+
+
+async def _reasoning_via_picker(
+    app,
+    *,
+    connection_id: str | None,
+    model_id: str,
+    current_effort: str | None,
+) -> str | None:
+    """The second dropdown step: the chosen model's reasoning ladder.
+
+    lessweb asks for the thinking level right after the model. A model that
+    publishes no levels has nothing to choose, so the step is skipped and
+    the session's effort is kept — the pre-step behaviour.
+    """
+    capabilities = app.reasoning_capabilities(
+        model_id, connection_id=connection_id
+    )
+    if capabilities is None or capabilities.mandatory:
+        # No reasoning mode at all (or one that cannot be switched off):
+        # there is nothing to choose, so keep the session's effort.
+        return current_effort or "auto"
+    efforts = [str(level) for level in capabilities.supported_efforts]
+    # Off is always offered for a reasoning mode that is not mandatory —
+    # lessweb's "No thinking" (DeepSeek V4 spells it ``none``).
+    efforts.append("none")
+    variants, initial = _effort_ladder(efforts, current_effort)
+    if not variants:  # defensive: a capability with neither levels nor Off
+        return current_effort or "auto"
+    selected_value = str(variants[initial].value)
+    items = [
+        PickerItem(
+            variant.value,
+            variant.label,
+            detail="current" if str(variant.value) == selected_value else "",
+            selected=str(variant.value) == selected_value,
+            keywords=str(variant.value),
+        )
+        for variant in variants
+    ]
+    # Pin the current level first, like the model list pins the current
+    # route: the cursor then starts on the committed choice.
+    items.insert(0, items.pop(initial))
+    chosen = await Picker(
+        [PickerScope("reasoning", items)],
+        title="Select reasoning effort",
+        variant_hint="effort",
+        compact=True,
+    ).run()
+    return None if chosen is None else str(chosen.value)
 
 
 async def _model_via_picker(app) -> str | None:
@@ -408,10 +552,23 @@ async def _model_via_picker(app) -> str | None:
         [PickerScope("model directory", items)],
         title="Select model",
         variant_hint="effort",
+        compact=True,
     ).run()
     if chosen is None:
         return None
     connection_id, model_id = chosen.value
+    # The row's Shift+Tab ladder is a shortcut that pre-answers this step;
+    # the explicit dropdown is where the choice is confirmed.
+    effort = await _reasoning_via_picker(
+        app,
+        connection_id=connection_id or None,
+        model_id=model_id,
+        current_effort=str(chosen.variant) if chosen.variant else "auto",
+    )
+    if effort is None:
+        # Esc at the reasoning step cancels the whole switch, exactly like
+        # closing the model dropdown did.
+        return None
     # Commit model and effort together (dsh's pairing). A route without a
     # ladder resets to auto: carrying a named effort onto a model that
     # rejects it would fail the switch.
@@ -419,7 +576,7 @@ async def _model_via_picker(app) -> str | None:
         app,
         connection_id or None,
         model_id,
-        reasoning_effort=str(chosen.variant) if chosen.variant else "auto",
+        reasoning_effort=effort,
         change_effort=True,
     )
 
@@ -826,6 +983,8 @@ REGISTRY: dict[str, Command] = {
     c.name: c
     for c in (
         Command("help", "/help", "show this help", _cmd_help),
+        Command("status", "/status", "show session, model, and context status", _cmd_status),
+        Command("doctor", "/doctor", "check this installation and workspace", _cmd_doctor),
         Command(
             "reconnect", "/reconnect", "Reconnect to the shared service", _cmd_reconnect
         ),
@@ -936,6 +1095,12 @@ REGISTRY: dict[str, Command] = {
             "/compact",
             "summarize older Turns to free context",
             _cmd_compact,
+        ),
+        Command(
+            "export",
+            "/export",
+            "write the conversation to a Markdown file",
+            _cmd_export,
         ),
         Command("exit", "/exit", "quit (Ctrl+D also works)", _cmd_exit),
     )

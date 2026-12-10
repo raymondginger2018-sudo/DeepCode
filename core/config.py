@@ -53,6 +53,7 @@ from pydantic_settings import BaseSettings
 from core.agent_runtime.tools.mcp import MCPServerConfig
 from core.mcp.models import McpServerDefinition
 from core.providers.base import GenerationSettings, LLMProvider
+from core.providers.catalog import resolve_generation_max_tokens
 from core.providers.egress import (
     WARN,
     describe_denial,
@@ -103,7 +104,11 @@ class AgentDefaults(_Base):
     connection: str | None = None
     provider: str = "auto"  # "auto" or registry name (e.g. "openai", "anthropic")
     model: str = "openai/gpt-4o-mini"
-    max_tokens: int = 8192
+    # Output budget. ``None`` = the model's published maximum (Claude Code's
+    # default); an explicit number still pins it, and
+    # ``DEEPCODE_MAX_OUTPUT_TOKENS`` overrides both. A fixed 8K default cut
+    # large writes off mid-tool-call on models that publish far more.
+    max_tokens: int | None = None
     temperature: float = 0.1
     reasoning_effort: str | None = None
     # Agent preset id applied to NEW Sessions that do not pick one
@@ -116,13 +121,27 @@ class AgentDefaults(_Base):
     max_tokens_policy: str | None = None
     # Runner ergonomics (mirror nanobot's AgentDefaults).
     max_tool_iterations: int = 200
-    max_tool_result_chars: int = 16_000
+    # One tool result above this is spilled to disk and previewed in context.
+    # 25k chars ≈ 6k tokens; Claude-Code-shaped rather than the old 16k/60k
+    # pair (which never actually reached the live session).
+    max_tool_result_chars: int = 25_000
     context_window_tokens: int = 65_536
     # Model-free microcompact pass: when True, stale tool results are replaced
     # by a placeholder under the runner's pressure gate before the summarizer
-    # runs (see core.agent_runtime.microcompact). Off by default — existing
-    # runs are unchanged.
-    microcompact: bool = False
+    # runs (see core.agent_runtime.microcompact). On by default: like Claude
+    # Code, already-consumed output stops being re-sent once the session is
+    # under pressure, while the latest batch and recent results stay verbatim.
+    microcompact: bool = True
+    # Model-free middle-prune of oversized tool results (dsh's pruner, see
+    # core.agent_runtime.pruner): a result longer than the threshold keeps its
+    # head and tail with the middle elided, so the re-derivable bulk stops
+    # crowding every request. head + marker + tail must stay under the
+    # threshold, or the pass would never converge. Set the threshold to 0 to
+    # disable the pass; the runner's built-in 8192/4096/1024 values apply when
+    # no host overrides them.
+    tool_result_prune_threshold_chars: int = 8192
+    tool_result_prune_head_chars: int = 4096
+    tool_result_prune_tail_chars: int = 1024
 
 
 class AgentPhase(_Base):
@@ -149,7 +168,7 @@ class ResolvedAgentSettings:
     connection: str | None
     provider: str
     model: str
-    max_tokens: int
+    max_tokens: int | None
     temperature: float
     reasoning_effort: str | None
     base_max_tokens: int | None
@@ -438,10 +457,16 @@ class GoalConfig(_Base):
       with no file changes in between, the Goal is moved to ``blocked``
       (instead of letting the model burn Turns retrying); after
       ``MAX_TOTAL_REJECTIONS`` (10) it is blocked whatever changed.
+    - ``evidence_pins``: keep a replayable digest of each judged completion
+      claim under ``$DEEPCODE_HOME/goals/evidence_pins.jsonl``. It records the
+      objective, each requirement's finding and each check's exit code —
+      never the reviewer's prose or command output. Only written while a
+      completion verifier is on; set false to stop the writes.
     """
 
     completion_verifier: Literal["off", "rule", "reviewer"] = "off"
     max_rejections: int = Field(default=3, ge=1)
+    evidence_pins: bool = True
 
 
 class DictationConfig(_Base):
@@ -1320,7 +1345,9 @@ def make_llm_provider(
 
     provider.generation = GenerationSettings(
         temperature=settings.temperature,
-        max_tokens=settings.max_tokens,
+        max_tokens=resolve_generation_max_tokens(
+            settings.max_tokens, chosen_model
+        ),
         reasoning_effort=settings.reasoning_effort,
     )
     return provider

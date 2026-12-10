@@ -19,6 +19,15 @@ from core.plugins.domain import (
     PluginSnapshot,
 )
 from core.plugins.host import LocalPluginHost
+from core.plugins.marketplace import (
+    LocalMarketplaceRegistry,
+    Marketplace,
+    MarketplaceError,
+    MarketplaceNotFoundError,
+    MarketplacePluginEntry,
+    MarketplaceRegisteredError,
+    load_marketplace,
+)
 from core.plugins.resolver import resolve_plugin
 
 
@@ -65,9 +74,42 @@ class PluginDiscovery:
     revision: str
 
 
+@dataclass(frozen=True, slots=True)
+class MarketplacePluginInfo:
+    name: str
+    description: str
+    version: str | None
+    source: str
+    path: str | None
+    error: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class MarketplaceInfo:
+    name: str
+    path: str
+    owner: str | None
+    plugins: tuple[MarketplacePluginInfo, ...]
+    diagnostics: tuple[str, ...]
+    error: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class MarketplaceDiscovery:
+    marketplaces: tuple[MarketplaceInfo, ...]
+
+
 class PluginService:
-    def __init__(self, host: LocalPluginHost) -> None:
+    def __init__(
+        self,
+        host: LocalPluginHost,
+        *,
+        marketplaces: LocalMarketplaceRegistry | None = None,
+    ) -> None:
         self.host = host
+        self.marketplaces_registry = marketplaces or LocalMarketplaceRegistry(
+            host.registry.path.parent / "marketplaces.json"
+        )
 
     def list(self) -> PluginDiscovery:
         return _discovery(self.host.snapshot())
@@ -111,6 +153,95 @@ class PluginService:
             raise InvalidArgumentError(str(exc)) from exc
         return current
 
+    def marketplaces(self) -> MarketplaceDiscovery:
+        return _marketplace_discovery(self.marketplaces_registry.list())
+
+    def add_marketplace(self, source: str) -> MarketplaceDiscovery:
+        try:
+            self.marketplaces_registry.add(source)
+        except MarketplaceRegisteredError as exc:
+            raise ConflictError(str(exc)) from exc
+        except (MarketplaceError, OSError, ValueError) as exc:
+            raise InvalidArgumentError(str(exc)) from exc
+        return self.marketplaces()
+
+    def remove_marketplace(self, selector: str) -> MarketplaceDiscovery:
+        try:
+            self.marketplaces_registry.remove(selector)
+        except MarketplaceNotFoundError as exc:
+            raise PluginNotFoundError(str(exc)) from exc
+        except (MarketplaceError, OSError, ValueError) as exc:
+            raise InvalidArgumentError(str(exc)) from exc
+        return self.marketplaces()
+
+    def install(
+        self,
+        plugin: str,
+        marketplace: str | None = None,
+    ) -> PluginDiscovery:
+        """Install one marketplace plugin entry into the shared registry."""
+
+        name = (plugin or "").strip()
+        marketplace_name = (marketplace or "").strip() or None
+        if not name:
+            raise InvalidArgumentError("Plugin name must not be empty")
+        if marketplace_name is None and "@" in name:
+            name, _, marketplace_name = name.rpartition("@")
+            name = name.strip()
+            marketplace_name = marketplace_name.strip() or None
+
+        registrations = self.marketplaces_registry.list()
+        if marketplace_name is not None and not any(
+            item.name == marketplace_name for item in registrations
+        ):
+            raise InvalidArgumentError(
+                f"Marketplace is not registered: {marketplace_name}"
+            )
+        candidates: list[tuple[Marketplace, MarketplacePluginEntry]] = []
+        for registration in registrations:
+            if marketplace_name is not None and registration.name != marketplace_name:
+                continue
+            try:
+                loaded = load_marketplace(registration.path)
+            except MarketplaceError:
+                continue
+            entry = next(
+                (item for item in loaded.plugins if item.name == name),
+                None,
+            )
+            if entry is not None:
+                candidates.append((loaded, entry))
+        if not candidates:
+            where = (
+                f" in marketplace {marketplace_name!r}"
+                if marketplace_name is not None
+                else ""
+            )
+            raise PluginNotFoundError(f"Plugin is not listed{where}: {name}")
+        if len(candidates) > 1:
+            names = ", ".join(loaded.name for loaded, _ in candidates)
+            raise InvalidArgumentError(
+                f"Plugin {name!r} is listed by multiple marketplaces ({names}); "
+                "use /plugin install <name>@<marketplace>"
+            )
+        loaded, entry = candidates[0]
+        if entry.path is None:
+            raise InvalidArgumentError(
+                entry.error or f"Marketplace plugin {name!r} has no local source"
+            )
+        if not entry.path.is_dir():
+            raise InvalidArgumentError(
+                f"Marketplace plugin directory is unavailable: {entry.path}"
+            )
+        try:
+            resolved = resolve_plugin(entry.path)
+            self.host.registry.add(resolved)
+            return _discovery(self.host.refresh())
+        except PluginAlreadyRegisteredError as exc:
+            raise ConflictError(str(exc)) from exc
+        except ValueError as exc:
+            raise InvalidArgumentError(str(exc)) from exc
+
     def subscribe_changes(self, listener: Callable[[PluginDiscovery], None]) -> int:
         return self.host.subscribe(lambda snapshot: listener(_discovery(snapshot)))
 
@@ -119,6 +250,50 @@ class PluginService:
 
     def close(self) -> None:
         self.host.close()
+
+
+def _marketplace_discovery(
+    registrations,
+) -> MarketplaceDiscovery:
+    marketplaces: list[MarketplaceInfo] = []
+    for registration in registrations:
+        try:
+            loaded = load_marketplace(registration.path)
+        except (MarketplaceError, OSError, ValueError) as exc:
+            marketplaces.append(
+                MarketplaceInfo(
+                    name=registration.name,
+                    path=str(registration.path),
+                    owner=None,
+                    plugins=(),
+                    diagnostics=(),
+                    error=str(exc)[:2_000],
+                )
+            )
+            continue
+        marketplaces.append(_marketplace_info(loaded))
+    return MarketplaceDiscovery(tuple(marketplaces))
+
+
+def _marketplace_info(marketplace: Marketplace) -> MarketplaceInfo:
+    return MarketplaceInfo(
+        name=marketplace.name,
+        path=str(marketplace.root),
+        owner=marketplace.owner,
+        plugins=tuple(_marketplace_plugin_info(item) for item in marketplace.plugins),
+        diagnostics=marketplace.diagnostics,
+    )
+
+
+def _marketplace_plugin_info(entry: MarketplacePluginEntry) -> MarketplacePluginInfo:
+    return MarketplacePluginInfo(
+        name=entry.name,
+        description=entry.description,
+        version=entry.version,
+        source=entry.source,
+        path=str(entry.path) if entry.path is not None else None,
+        error=entry.error,
+    )
 
 
 def _discovery(snapshot: PluginSnapshot) -> PluginDiscovery:
@@ -184,6 +359,9 @@ def _diagnostic_info(diagnostic: PluginDiagnostic) -> PluginDiagnosticInfo:
 
 
 __all__ = [
+    "MarketplaceDiscovery",
+    "MarketplaceInfo",
+    "MarketplacePluginInfo",
     "PluginComponentInfo",
     "PluginDiagnosticInfo",
     "PluginDiscovery",

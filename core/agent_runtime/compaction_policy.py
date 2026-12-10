@@ -1,7 +1,7 @@
 """When to rewrite the context: a boundary clock instead of a pressure gauge.
 
 Today the only clock is pressure. ``runner._maybe_compact`` fires when the
-estimated prompt crosses ``COMPACT_TRIGGER_FRACTION`` (0.9) of the budget, which
+estimated prompt crosses ``COMPACT_TRIGGER_FRACTION`` (0.85) of the budget, which
 has one structural flaw: *the moment the window is nearly full is the worst
 moment to summarise*. The writable history is at its largest (so the rewrite is
 at its most expensive), and the compaction lands mid-subtask, so the summary has
@@ -45,6 +45,8 @@ import json
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
+
+from core.agent_runtime.compaction import COMPACT_TRIGGER_FRACTION
 
 __all__ = [
     "PLAN_TOOL_NAME",
@@ -367,9 +369,10 @@ class CompactionClock:
        by ``safety_margin``. Hold otherwise.
     """
 
-    # Mirrors ``compaction.COMPACT_TRIGGER_FRACTION``; passed in rather than
-    # imported so the two cannot silently disagree about what "full" means.
-    trigger_fraction: float = 0.9
+    # The pressure backstop must agree with ``runner._maybe_compact``'s own
+    # gate — two different ideas of "full" is how a clock ends up holding at
+    # 0.88 and letting the summarizer trigger at 0.85 instead.
+    trigger_fraction: float = COMPACT_TRIGGER_FRACTION
     min_reclaimed_tokens: int = 2_000
     safety_margin: float = 1.15
     min_boundary_strength: float = 1.0

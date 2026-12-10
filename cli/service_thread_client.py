@@ -70,10 +70,18 @@ class ServiceThreadClient:
         event_sink=None,
         database=None,
         surface="cli",
+        additional_directories=(),
     ):
         if max_iterations is not None:
             raise ValueError("--max-iterations is not supported by the shared service")
         self.workspace = str(Path(workspace or Path.cwd()).expanduser().resolve())
+        # ``--add-dir`` roots, persisted on each new Session this client
+        # creates so the service-side build applies the same write fence.
+        self.additional_directories = tuple(
+            str(Path(value).expanduser().resolve())
+            for value in additional_directories
+            if isinstance(value, str) and value.strip()
+        )
         self._event_sink = event_sink
         self._domain_task = None
         self._renderer = ServiceEventRenderer()
@@ -133,6 +141,7 @@ class ServiceThreadClient:
                         "connectionId": connection_id,
                         "model": model,
                         "reasoningEffort": reasoning_effort,
+                        "additionalDirectories": list(self.additional_directories),
                     },
                 )
                 self._replace_thread(from_view(Thread, value["thread"]))
@@ -378,6 +387,7 @@ class ServiceThreadClient:
                 "model": current.model,
                 "reasoningEffort": current.reasoning_effort,
                 "contextWindow": current.context_window,
+                "additionalDirectories": list(self.additional_directories),
             },
         )
         self._replace_thread(from_view(Thread, value["thread"]))

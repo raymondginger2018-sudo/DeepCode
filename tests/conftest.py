@@ -26,10 +26,14 @@ def _isolate_session_store(tmp_path, monkeypatch):
     for name in credential_environment_names:
         monkeypatch.delenv(name, raising=False)
     import core.compat.runtime as runtime_module
+    import core.private_storage as private_storage
     import core.sessions.store as store_module
 
     monkeypatch.setattr(store_module, "_DEFAULT_STORE", None)
     monkeypatch.setattr(runtime_module, "_runtime", None)
+    # One test's abandoned icacls spawn must not silently switch ACL hardening
+    # off for the tests after it.
+    monkeypatch.setattr(private_storage, "_spawn_stalled_until", 0.0)
     yield
 
 

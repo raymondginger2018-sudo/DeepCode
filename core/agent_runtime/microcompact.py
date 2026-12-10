@@ -37,9 +37,15 @@ Three invariants the clear must keep:
 A result that was spilled to disk keeps its ``Full output saved to:`` line
 ahead of the placeholder, so the model can still find the full output again.
 
-The pass defaults to **off** (``None`` policy) so existing runs are
-byte-for-byte unchanged until a host opts in via the user-facing
-``agents.defaults.microcompact`` switch.
+The runner-spec default remains an unarmed ``None`` policy, so a direct
+``AgentRunSpec`` caller sees byte-for-byte unchanged behaviour. The
+application's default agent preset arms it through
+``agents.defaults.microcompact`` (default **on**): the runner then invokes a
+clear only after its own pressure gate has already decided the turn needs
+one, and passes ``force=True`` so the policy does not re-gate with its
+chars/4 estimate what the provider's real token count already armed. The
+policy's own ``pressure_ratio``/``idle_timeout_s`` arms therefore only apply
+to callers that hand :func:`apply_microcompact` their own budget.
 """
 
 from __future__ import annotations
@@ -170,12 +176,21 @@ class MicrocompactPolicy:
 
     The trigger (token pressure) lives entirely in ``AgentRunner._maybe_compact``;
     this policy only carries the *shape* of the clear — how much recency to keep
-    and how small a saving is not worth the bookkeeping.
+    and how small a saving is not worth the bookkeeping. The pressure/idle
+    fields are used only when a caller hands :func:`apply_microcompact` its own
+    ``context_budget_tokens``/``idle_seconds``; a legacy two-argument call has
+    already decided to fire and skips the gate.
     """
 
     # How many of the most recent tool results are kept verbatim (on top of the
     # entire latest tool batch, which is always kept).
     keep_recent_tool_results: int = 5
+    # Token pressure (fraction of the budget) that arms the pass when the
+    # caller supplies ``context_budget_tokens`` (ZCode's 0.9).
+    pressure_ratio: float = 0.9
+    # Dual trigger: fire on an idle timeout even below pressure when the caller
+    # supplies ``idle_seconds`` (ZCode's ``microcompactIdleTimeoutMs``).
+    idle_timeout_s: float | None = 3600.0
     # Never spend a pass to clear less than this — the saving must repay the
     # bookkeeping (scored against the ~4 chars/token estimate).
     min_savings_tokens: float = 256.0
@@ -185,6 +200,10 @@ class MicrocompactPolicy:
     def __post_init__(self) -> None:
         if self.keep_recent_tool_results < 0:
             raise ValueError("keep_recent_tool_results must be >= 0")
+        if not 0.0 < self.pressure_ratio <= 1.0:
+            raise ValueError("pressure_ratio must be in (0, 1]")
+        if self.idle_timeout_s is not None and self.idle_timeout_s <= 0:
+            raise ValueError("idle_timeout_s must be positive when provided")
         if self.min_savings_tokens < 0:
             raise ValueError("min_savings_tokens must be >= 0")
 
@@ -202,19 +221,57 @@ class MicrocompactResult:
         return self.cleared > 0
 
 
+def _should_fire(
+    policy: MicrocompactPolicy,
+    *,
+    current_tokens: float,
+    context_budget_tokens: float | None,
+    idle_seconds: float | None,
+) -> bool:
+    """Whether a dual-trigger arm (pressure or idle) is armed."""
+    if (
+        context_budget_tokens
+        and context_budget_tokens > 0
+        and current_tokens >= policy.pressure_ratio * context_budget_tokens
+    ):
+        return True
+    return bool(
+        policy.idle_timeout_s is not None
+        and idle_seconds is not None
+        and idle_seconds >= policy.idle_timeout_s
+    )
+
+
 def apply_microcompact(
     messages: Sequence[dict[str, Any]],
     policy: MicrocompactPolicy,
+    *,
+    context_budget_tokens: float | None = None,
+    idle_seconds: float | None = None,
+    force: bool = False,
 ) -> MicrocompactResult:
     """Clear old tool results to the placeholder, keeping the recent ``N`` and
     the entire latest tool batch, and preserving any saved-output path line.
 
-    The caller (``AgentRunner._maybe_compact``) has already decided there is
-    token pressure using the provider's real token count, so this function does
-    no estimation of its own and always applies the clear (subject to the
-    ``min_savings_tokens`` floor). Non-tool messages and media blocks pass
-    through untouched; the caller's history is never mutated in place.
+    A legacy two-argument call comes from a caller that already decided there
+    is pressure (``AgentRunner._maybe_compact`` does), so it applies the clear
+    directly. Passing ``context_budget_tokens`` (the runner's budget) or
+    ``idle_seconds`` opts into the dual-trigger gate instead; ``force`` skips
+    that gate for an explicit host request. Non-tool messages and media blocks
+    pass through untouched; the caller's history is never mutated in place.
     """
+    if not force and (context_budget_tokens is not None or idle_seconds is not None):
+        current_tokens = estimate_tokens(
+            "\n".join(_content_text(m.get("content")) for m in messages)
+        )
+        if not _should_fire(
+            policy,
+            current_tokens=current_tokens,
+            context_budget_tokens=context_budget_tokens,
+            idle_seconds=idle_seconds,
+        ):
+            return MicrocompactResult(list(messages), 0, 0.0)
+
     tool_index = [i for i, msg in enumerate(messages) if _is_tool_result(msg)]
     if not tool_index:
         return MicrocompactResult(list(messages), 0, 0.0)

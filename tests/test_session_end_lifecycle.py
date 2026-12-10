@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -38,6 +40,11 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _path_for_shell(path) -> str:
+    """A path the hook's shell reads literally, on any platform."""
+    return shlex.quote(Path(path).as_posix())
+
+
 def _handler(event, command, *, matcher=None, order=0, timeout=30):
     return Handler(
         event_name=event,
@@ -50,7 +57,8 @@ def _handler(event, command, *, matcher=None, order=0, timeout=30):
     )
 
 
-def _engine(handlers, cwd="/tmp"):
+def _engine(handlers, cwd=None):
+    cwd = cwd or tempfile.gettempdir()
     return HooksEngine(handlers, cwd, session_id="sess-1")
 
 
@@ -90,7 +98,7 @@ class _FakeTools:
 
 def test_session_end_fires_exactly_once_on_shutdown(tmp_path):
     count = tmp_path / "count.txt"
-    eng = _engine([_handler("SessionEnd", f"echo x >> {count}")])
+    eng = _engine([_handler("SessionEnd", f"echo x >> {_path_for_shell(count)}")])
     session = _session(eng)
 
     asyncio.run(session.submit(Shutdown()))
@@ -106,7 +114,7 @@ def test_session_end_fires_exactly_once_on_shutdown(tmp_path):
 
 def test_session_end_fires_from_real_close_path(tmp_path):
     count = tmp_path / "count.txt"
-    eng = _engine([_handler("SessionEnd", f"echo x >> {count}")])
+    eng = _engine([_handler("SessionEnd", f"echo x >> {_path_for_shell(count)}")])
     session = _session(eng)
 
     asyncio.run(session.aclose())
@@ -120,8 +128,8 @@ def test_session_end_reason_matcher(tmp_path):
     other_hits = tmp_path / "other.txt"
     eng = _engine(
         [
-            _handler("SessionEnd", f"echo x >> {shutdown_hits}", matcher="other"),
-            _handler("SessionEnd", f"echo x >> {other_hits}", matcher="complete"),
+            _handler("SessionEnd", f"echo x >> {_path_for_shell(shutdown_hits)}", matcher="other"),
+            _handler("SessionEnd", f"echo x >> {_path_for_shell(other_hits)}", matcher="complete"),
         ]
     )
     session = _session(eng)
@@ -144,7 +152,7 @@ def test_session_end_hook_failure_non_fatal():
 
 def test_session_end_is_not_emitted_for_subagent_session(tmp_path):
     count = tmp_path / "count.txt"
-    eng = _engine([_handler("SessionEnd", f"echo x >> {count}")])
+    eng = _engine([_handler("SessionEnd", f"echo x >> {_path_for_shell(count)}")])
     session = _session(eng)
     session._agent_context = ("child-1", "subagent")
 
@@ -184,7 +192,7 @@ def test_session_end_discovery_uses_bounded_exit_timeout(tmp_path):
 
 def test_normal_turn_does_not_trigger_session_end(tmp_path):
     count = tmp_path / "count.txt"
-    eng = _engine([_handler("SessionEnd", f"echo x >> {count}")])
+    eng = _engine([_handler("SessionEnd", f"echo x >> {_path_for_shell(count)}")])
     session = _session(eng)
 
     async def _noop_user_input(op):

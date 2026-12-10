@@ -71,6 +71,12 @@ class ToolCallRequest:
     extra_content: dict[str, Any] | None = None
     provider_specific_fields: dict[str, Any] | None = None
     function_provider_specific_fields: dict[str, Any] | None = None
+    # Set when the provider's wire payload could not be decoded into a JSON
+    # object. Such a call is never runnable: the runner tombstones it and asks
+    # the model to retry (Claude Code's ``malformed_tool_use_retry``). This
+    # holds a short reason only — never the raw payload, which may contain a
+    # credential by accident.
+    arguments_error: str | None = None
 
     def to_openai_tool_call(self) -> dict[str, Any]:
         """Serialize to an OpenAI-style tool_call payload."""
@@ -294,7 +300,9 @@ class LLMProvider(ABC):
                     for block in content
                 ):
                     raise ProviderCapabilityError(
-                        "The selected model is declared not to support image input"
+                        "The selected model does not support image input; "
+                        "switch to an image-capable model or remove the attached "
+                        "image(s)"
                     )
 
     def __init__(self, api_key: str | None = None, api_base: str | None = None):
@@ -612,7 +620,16 @@ class LLMProvider(ABC):
         tool_choice: str | dict[str, Any] | None = None,
         on_content_delta: Callable[[str], Awaitable[None]] | None = None,
         on_reasoning_delta: ReasoningDeltaCallback | None = None,
+        on_tool_call_ready: Callable[[Any], Awaitable[None]] | None = None,
     ) -> LLMResponse:
+        """Non-streaming fallback.
+
+        ``on_tool_call_ready`` exists for transports that can hand a parsed
+        tool call to the caller before the response finishes. This fallback
+        has no such moment, so it reports every call once, after the fact;
+        callers that act early must still see the same calls they later find
+        in the response.
+        """
         response = await self.chat(
             messages=messages,
             tools=tools,
@@ -638,6 +655,9 @@ class LLMProvider(ABC):
             )
         if on_content_delta and response.content and response.finish_reason != "error":
             await on_content_delta(response.content)
+        if on_tool_call_ready is not None:
+            for tool_call in response.tool_calls:
+                await on_tool_call_ready(tool_call)
         return response
 
     async def _safe_chat_stream(self, **kwargs: Any) -> LLMResponse:
@@ -687,6 +707,7 @@ class LLMProvider(ABC):
         tool_choice: str | dict[str, Any] | None = None,
         on_content_delta: Callable[[str], Awaitable[None]] | None = None,
         on_reasoning_delta: ReasoningDeltaCallback | None = None,
+        on_tool_call_ready: Callable[[Any], Awaitable[None]] | None = None,
         retry_mode: str = "standard",
         on_retry_wait: Callable[[str], Awaitable[None]] | None = None,
     ) -> LLMResponse:
@@ -707,6 +728,7 @@ class LLMProvider(ABC):
             tool_choice=tool_choice,
             on_content_delta=on_content_delta,
             on_reasoning_delta=on_reasoning_delta,
+            on_tool_call_ready=on_tool_call_ready,
         )
         return await self._run_with_retry(
             self._safe_chat_stream,

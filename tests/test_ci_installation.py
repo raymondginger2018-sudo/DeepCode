@@ -5,6 +5,8 @@ import subprocess
 
 import yaml
 
+from core.harness.sandbox import default_shell
+
 
 def test_windows_installation_stops_on_the_first_failed_command(tmp_path):
     root = Path(__file__).resolve().parents[1]
@@ -23,8 +25,10 @@ python() {
     touch continued-after-failure
 }
 """ + step["run"]
+    # Resolve the harness shell rather than PATH's ``bash``: on native Windows
+    # that name is the WSL launcher, which cannot run a bare script.
     result = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        [default_shell(), "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
         cwd=tmp_path,
         capture_output=True,
     )

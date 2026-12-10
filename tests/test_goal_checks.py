@@ -637,9 +637,16 @@ def test_settings_switch_the_completion_verifier(tmp_path) -> None:
     from core.application.settings_service import SettingsService
 
     service = SettingsService(store=ConfigStore(tmp_path / "deepcode_config.json"))
-    assert service.read()["goal"] == {"completionVerifier": "off", "maxRejections": 3}
+    assert service.read()["goal"] == {
+        "completionVerifier": "off",
+        "maxRejections": 3,
+        "evidencePins": True,
+    }
     updated = service.update({"goal": {"completionVerifier": "reviewer"}})
     assert updated["goal"]["completionVerifier"] == "reviewer"
+    assert service.update({"goal": {"evidencePins": False}})[
+        "goal"
+    ]["evidencePins"] is False
     with pytest.raises(InvalidArgumentError):
         service.update({"goal": {"completionVerifier": "always"}})
     with pytest.raises(InvalidArgumentError):
@@ -678,7 +685,10 @@ def test_check_commands_are_split_and_shell_syntax_runs_in_bash() -> None:
 async def test_a_failing_stage_fails_a_piped_check(tmp_path) -> None:
     from cli.goal_runner import parse_check_command
 
-    command = parse_check_command(f'"{PY}" -c "raise SystemExit(1)" | cat')
+    # Piped checks run in bash, where ``\`` escapes the next character, so the
+    # interpreter is spelled with forward slashes on every platform.
+    quoted = Path(PY).as_posix()
+    command = parse_check_command(f'"{quoted}" -c "raise SystemExit(1)" | cat')
     (run,) = await run_checks((GoalCheckSpec("x", command),), cwd=str(tmp_path))
     assert run.exit_code == 1
 

@@ -24,6 +24,7 @@ from typing import Any
 
 from loguru import logger
 
+from core.agent_runtime.pruner import ToolResultPruner
 from core.agent_runtime.tools.model_notes import with_hook_context
 from core.compat import DeepCodeRuntime, get_runtime
 from core.domain.execution_profile import ExecutionProfile
@@ -44,7 +45,7 @@ from core.providers.catalog import resolve_model_info
 # permission posture follow the session's mode and are appended by
 # core.harness.collaboration; the memory guidance by core.harness.memory.
 SYSTEM_PROMPT = """\
-You are DeepCode, a coding agent working in the user's workspace directory. You work alongside the user like a careful senior engineer: you do the work, keep them informed, and tell them plainly what happened. Use the tools provided for this turn. Core tools include read, write, edit, apply_patch, bash, grep, glob, web_fetch, and update_plan; optional capabilities such as Skills, delegation, or goals appear only when enabled.
+You are DeepCode, a coding agent working in the user's workspace directory. You work alongside the user like a careful senior engineer: you do the work, keep them informed, and tell them plainly what happened. Use the tools provided for this turn. Core tools include read, write, edit, apply_patch, notebook_edit, bash, bash_output, bash_kill, grep, glob, web_fetch, web_search, and update_plan; optional capabilities such as Skills, delegation, or goals appear only when enabled.
 
 Instructions from the user in this conversation come first. Project instruction files (AGENTS.md, DEEPCODE.md, CLAUDE.md) come next, and a file in a deeper directory wins for the files under it. These defaults apply where neither says otherwise.
 
@@ -57,8 +58,11 @@ Instructions from the user in this conversation come first. Project instruction 
 ## Using tools
 - Navigate with grep and glob, inspect with read, change files with edit (or write for new files), and use apply_patch when one change spans several files or must land all-or-nothing. Run commands and tests with bash.
 - Do not edit files through bash (`sed -i`, inline Python, heredoc scripts): those changes skip diagnostics and the user cannot review them as diffs. Do not read files with `cat` or `sed -n` either; use read, which handles large files.
+- read also opens images (.png .jpg .jpeg .gif .webp .bmp): the picture is attached to your context for the current turn, so describe and reason about what you see. For a PDF, read returns per-page text and attaches pages that have no text layer (scans, figure plates); pass pages (for example `pages: "1-5"` or `pages: "3"`) to choose pages. Images are not kept in the saved transcript, so read a file again in a later turn if you still need to look at it.
+- To find information without a known URL, call web_search; use web_fetch only once you know the page. Quote or link the source when you use it.
 - Read large files in parts, around the lines you need, rather than all at once.
 - Keep command output small: filter with `tail`, `head`, or `grep` instead of printing whole files or logs.
+- For a dev server, watcher, or long build, run bash with run_in_background=true. It returns a shell_id immediately. Read new output with bash_output (optionally filter it), and stop the process tree with bash_kill when done. Never leave such a process running at the end of the task.
 - Independent reads and searches can run in parallel.
 
 ## Keep the user informed
@@ -78,7 +82,7 @@ Bad:
 - A separate message before every single file read.
 
 ## Planning
-Use update_plan for work with several distinct steps, or when the order matters. Skip it for a quick, single-step task. Keep one step in_progress at a time, mark steps done as you finish them, and revise the plan when you learn something that changes it.
+Use update_plan for work with several distinct steps, or when the order matters. Skip it for a quick, single-step task. Keep one step in_progress at a time. As soon as a step finishes, call update_plan before starting the next one: mark that step completed, mark the next step in_progress, and leave the rest unchanged. Do not batch progress until the end. Revise the plan when you learn something that changes it.
 
 Good steps are concrete and checkable:
 1. Reproduce the crash when saving with an empty inventory
@@ -160,7 +164,19 @@ _DELEGATION_PROMPT = (
 # worth batching in a loop. Meta tools (plan, delegation, hooks, memory) are
 # intentionally not exposed to the code.
 _CODE_MODE_TOOLS = frozenset(
-    {"read", "write", "edit", "apply_patch", "bash", "grep", "glob"}
+    {
+        "read",
+        "write",
+        "edit",
+        "apply_patch",
+        "notebook_edit",
+        "bash",
+        "bash_output",
+        "bash_kill",
+        "grep",
+        "glob",
+        "web_search",
+    }
 )
 
 
@@ -448,6 +464,8 @@ def build_agent_session(
     system_prompt: str = SYSTEM_PROMPT,
     approval_callback: Any | None = None,
     ask_user_callback: Any | None = None,
+    process_observer: Any | None = None,
+    checkpoint_capture: Any | None = None,
     allow_spawn: bool = True,
     injection_callback: Any | None = None,
     context_note_sink: Any | None = None,
@@ -469,6 +487,10 @@ def build_agent_session(
     # Which project hook declarations may run (``ProjectHookApproval``).
     # ``None`` gates nothing; application Turns always pass one.
     project_hook_approval: Any | None = None,
+    # Extra roots the write fence accepts for this Session. Merged with
+    # ``permissions.additionalDirectories`` from the Claude settings files
+    # (Claude Code ``--add-dir`` parity).
+    additional_directories: tuple[str, ...] = (),
     plugin_mcp_servers: tuple[Any, ...] = (),
     mcp_status_observer: Any | None = None,
     # Caller-supplied tools registered after the standard set — e.g. a
@@ -498,6 +520,41 @@ def build_agent_session(
     """
     workspace = os.path.abspath(workspace)
     os.makedirs(workspace, exist_ok=True)
+
+    # Claude Code ``permissions.additionalDirectories`` and ``--add-dir`` widen
+    # the write fence beyond the workspace. Merge both sources once so the
+    # top-level tools and any sub-agent inherit the same roots. The settings
+    # files are already trust-gated by the loader.
+    from core.harness.claude_settings import (
+        load_claude_permission_settings,
+        load_claude_runtime_settings,
+    )
+
+    claude_permissions = load_claude_permission_settings(
+        workspace, project_trusted=project_trusted
+    )
+    claude_runtime = load_claude_runtime_settings(
+        workspace, project_trusted=project_trusted
+    )
+    resolved_additional_directories: tuple[str, ...]
+    _directories: list[str] = []
+    _seen_directories: set[str] = set()
+    for value in (*claude_permissions.additional_directories, *additional_directories):
+        if not isinstance(value, str) or not value.strip():
+            continue
+        candidate = Path(
+            os.path.expandvars(os.path.expanduser(value.strip()))
+        )
+        if not candidate.is_absolute():
+            candidate = Path(workspace) / candidate
+        try:
+            resolved = str(candidate.resolve())
+        except OSError:
+            resolved = str(candidate)
+        if resolved not in _seen_directories:
+            _seen_directories.add(resolved)
+            _directories.append(resolved)
+    resolved_additional_directories = tuple(_directories)
 
     active_runtime = runtime or get_runtime()
     resolver = getattr(active_runtime, "resolve_execution_profile", None)
@@ -553,6 +610,7 @@ def build_agent_session(
         default_mode=default_permission_mode,
         mode_override=permission_mode_override,
         execution_security_profile=resolved_security_profile,
+        project_trusted=project_trusted,
     )
 
     # Record what is actually enforcing for this session. The four knobs
@@ -608,6 +666,12 @@ def build_agent_session(
         # without this nudge the model never reaches for them and every task
         # runs serially. Same condition that creates the AgentControl.
         stable_parts.append(_DELEGATION_PROMPT)
+    # Claude Code ``includeCoAuthoredBy``: only an explicit ``true`` adds the
+    # trailer instruction. The project file's value follows project trust,
+    # like every other project-level Claude setting.
+    attribution_instruction = claude_runtime.commit_attribution_instruction()
+    if attribution_instruction:
+        stable_parts.append(attribution_instruction)
     stable_text = "\n\n".join(stable_parts)
     if stable_text and dynamic_text:
         full_system_prompt: str | list[dict[str, Any]] = [
@@ -637,8 +701,11 @@ def build_agent_session(
             runtime_input_sink=runtime_input_sink,
             context_note_sink=context_note_sink,
             transcript_sink=subagent_transcript_sink,
+            # Sub-agent writes belong to the parent Turn's code undo.
+            checkpoint_capture=checkpoint_capture,
             project_trusted=project_trusted,
             project_hook_approval=project_hook_approval,
+            additional_directories=resolved_additional_directories,
         )
 
     # External-command hooks (C3): discover Claude-Code-compatible hooks.json in
@@ -674,6 +741,9 @@ def build_agent_session(
         goal_runtime=goal_runtime,
         execution_security_profile=resolved_security_profile,
         read_only_workspace=read_only_workspace,
+        process_observer=process_observer,
+        checkpoint_capture=checkpoint_capture,
+        additional_directories=resolved_additional_directories,
     )
     for extra_tool in extra_tools:
         tool_registry.register(extra_tool)
@@ -742,9 +812,41 @@ def build_agent_session(
     # model-free stale-tool-result clear in the runner's pressure gate. Read
     # defensively so a config without the field still constructs the session.
     agents_cfg = getattr(getattr(active_runtime, "config", None), "agents", None)
-    microcompact_enabled = bool(
-        getattr(getattr(agents_cfg, "defaults", None), "microcompact", False)
-    )
+    agents_defaults = getattr(agents_cfg, "defaults", None)
+    microcompact_enabled = bool(getattr(agents_defaults, "microcompact", True))
+    # Token budget for a single tool result in the model-visible history
+    # (0/None/unparseable → the session's own default). This is the knob that
+    # keeps long sessions from re-sending megabytes of old tool output.
+    try:
+        _configured_result_chars = int(
+            getattr(agents_defaults, "max_tool_result_chars", 0) or 0
+        )
+    except (TypeError, ValueError):
+        _configured_result_chars = 0
+    # Middle-prune policy for oversized results (agents.defaults.tool_result_
+    # prune_*). A 0 threshold disables the pass; a malformed triple falls back
+    # to the runner's defaults rather than failing session construction.
+    try:
+        _prune_threshold = int(
+            getattr(agents_defaults, "tool_result_prune_threshold_chars", 8192) or 0
+        )
+        _prune_head = int(
+            getattr(agents_defaults, "tool_result_prune_head_chars", 4096) or 0
+        )
+        _prune_tail = int(
+            getattr(agents_defaults, "tool_result_prune_tail_chars", 1024) or 0
+        )
+        configured_pruner = (
+            ToolResultPruner(
+                threshold_chars=_prune_threshold,
+                head_chars=_prune_head,
+                tail_chars=_prune_tail,
+            )
+            if _prune_threshold > 0
+            else None
+        )
+    except (TypeError, ValueError):
+        configured_pruner = ToolResultPruner()
 
     session = AgentSession(
         provider,
@@ -774,6 +876,8 @@ def build_agent_session(
         skill_runtime=skill_runtime,
         context_window_tokens=resolved_execution.context_window,
         microcompact=microcompact_enabled,
+        max_tool_result_chars=_configured_result_chars or None,
+        tool_result_pruner=configured_pruner,
         workspace=workspace,
         execution_profile=resolved_execution,
         tool_filter=_compose_tool_filters(
@@ -809,6 +913,18 @@ def build_agent_session(
             max_rejections=goal_cfg.max_rejections if goal_cfg is not None else 3,
             settle=session.settle_events,
         )
+        # A pin is only meaningful for a claim a verifier actually judged, so
+        # it follows the verifier switch instead of adding a second opt-in.
+        pins_enabled = (
+            mode != "off"
+            and (goal_cfg.evidence_pins if goal_cfg is not None else True)
+        )
+        if pins_enabled:
+            from core.agent_runtime.evidence_pin import default_pin_path
+
+            goal_runtime.configure_evidence_pins(default_pin_path())
+        else:
+            goal_runtime.configure_evidence_pins(None)
     if control is not None:
         # `session.history` is a @property (a list), so it must be wrapped in a
         # callable — passing its value would make fork_turns call a list.

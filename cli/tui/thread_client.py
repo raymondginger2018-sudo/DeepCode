@@ -52,10 +52,12 @@ class TuiThreadClient:
         resume_id: str | None = None,
         store: SessionStore | None = None,
         event_sink: Callable[[Event], None] | None = None,
+        additional_directories: tuple[str, ...] = (),
     ) -> None:
         self.workspace = workspace
         self.store = store or get_default_store()
         self._event_sink = event_sink
+        self.additional_directories = tuple(additional_directories)
         self._event_loop: asyncio.AbstractEventLoop | None = None
         self._thread_event_token: str | None = None
         self._domain_token: str | None = None
@@ -65,6 +67,7 @@ class TuiThreadClient:
             default_permission_mode=PermissionMode.DEFAULT,
             streaming=streaming,
             max_iterations=max_iterations,
+            additional_directories=self.additional_directories,
         )
         self.application = DeepCodeApplication.open(
             session_factory=self._factory,
@@ -329,6 +332,7 @@ class TuiThreadClient:
             reasoning_effort=self._requested.reasoning_effort,
             context_window=self._requested.context_window,
             workspace_path=self.workspace,
+            additional_directories=self.additional_directories,
         )
         self._replace_thread(thread)
         return self.thread
@@ -470,6 +474,7 @@ class TuiThreadClient:
                 reasoning_effort=self._requested.reasoning_effort,
                 context_window=self._requested.context_window,
                 workspace_path=self.workspace,
+                additional_directories=self.additional_directories,
             )
         thread = self.application.threads.resume(
             resume_id,

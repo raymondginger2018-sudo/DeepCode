@@ -404,6 +404,7 @@ class SessionRuntimeRegistry:
         session_id: str,
         *,
         execution_profile: ExecutionProfile | None = None,
+        instructions: str | None = None,
     ) -> dict[str, Any]:
         """Summarize the resident model context in place (`/compact`).
 
@@ -413,7 +414,8 @@ class SessionRuntimeRegistry:
 
         ``execution_profile`` is the Thread's *current* resolved selection;
         when given, a stale idle runtime is rebuilt first (see
-        :meth:`_refresh_idle_runtime`).
+        :meth:`_refresh_idle_runtime`). ``instructions`` is the optional
+        ``/compact <focus>`` text, appended to the summarization prompt.
         """
         runtime = self._runtimes.get(session_id)
         if runtime is None:
@@ -441,7 +443,11 @@ class SessionRuntimeRegistry:
                     "This Session's runtime does not support manual compaction."
                 )
             try:
-                report = await compact()
+                report = (
+                    await compact(instructions=instructions or None)
+                    if instructions
+                    else await compact()
+                )
             except RuntimeError as exc:
                 # The agent refuses with a stable reason ("No compactable
                 # history yet.", "would not shrink", a failed summary). As a
@@ -526,6 +532,18 @@ class SessionRuntimeRegistry:
             "model": model,
             "approval_callback": approvals,
         }
+        if _accepts_keyword(create, "session_id"):
+            create_kwargs["session_id"] = canonical.session_id
+        if _accepts_keyword(create, "additional_directories"):
+            # ``--add-dir`` roots are persisted on the canonical Session so a
+            # resumed Session keeps the fence it was started with.
+            stored_dirs = canonical.metadata.get("additional_directories")
+            if isinstance(stored_dirs, (list, tuple)):
+                create_kwargs["additional_directories"] = tuple(
+                    str(value)
+                    for value in stored_dirs
+                    if isinstance(value, str) and value.strip()
+                )
         if agent_preset is not None and _accepts_keyword(create, "agent_preset"):
             create_kwargs["agent_preset"] = agent_preset
         if project_hook_approval is not None and _accepts_keyword(

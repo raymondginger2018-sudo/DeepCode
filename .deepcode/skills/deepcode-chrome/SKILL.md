@@ -45,7 +45,7 @@ tags: [chrome, browser, automation, mcp]
 "deepcode-chrome": {
   "command": "python",
   "args": [
-    "F:/DEEPCODE/.deepcode/skills/deepcode-chrome/chrome_bridge.py",
+    "C:/deepcode/.deepcode/skills/deepcode-chrome/chrome_bridge.py",
     "--mcp"
   ]
 }

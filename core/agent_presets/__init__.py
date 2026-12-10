@@ -36,7 +36,7 @@ here — the composition is the preset author's visible, explicit choice.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -131,9 +131,14 @@ class AgentPresetSnapshot:
     tools: tuple[str, ...] | None = None
     disallowed_tools: tuple[str, ...] | None = None
     allow_spawn: bool | None = None
+    # Claude Code output style baked into this composition (see
+    # core.harness.output_styles). Stored by value like the persona.
+    output_style: str | None = None
+    output_style_prompt: str = ""
+    output_style_keep: bool = True
 
     def to_metadata(self) -> dict[str, Any]:
-        return {
+        value = {
             "id": self.id,
             "prompt": self.prompt,
             "promptMode": self.prompt_mode,
@@ -145,6 +150,11 @@ class AgentPresetSnapshot:
             ),
             "allowSpawn": self.allow_spawn,
         }
+        if self.output_style is not None or self.output_style_prompt:
+            value["outputStyle"] = self.output_style
+            value["outputStylePrompt"] = self.output_style_prompt
+            value["outputStyleKeep"] = self.output_style_keep
+        return value
 
     @classmethod
     def from_metadata(cls, value: Any) -> AgentPresetSnapshot | None:
@@ -166,6 +176,8 @@ class AgentPresetSnapshot:
             disallowed_tools = tuple(str(name) for name in raw_disallowed)
         mode = value.get("promptMode")
         allow_spawn = value.get("allowSpawn")
+        style_name = value.get("outputStyle")
+        style_keep = value.get("outputStyleKeep")
         return cls(
             id=value["id"],
             prompt=str(value.get("prompt") or ""),
@@ -173,6 +185,22 @@ class AgentPresetSnapshot:
             tools=tools,
             disallowed_tools=disallowed_tools,
             allow_spawn=allow_spawn if isinstance(allow_spawn, bool) else None,
+            output_style=(
+                style_name if isinstance(style_name, str) and style_name else None
+            ),
+            output_style_prompt=str(value.get("outputStylePrompt") or ""),
+            output_style_keep=style_keep if isinstance(style_keep, bool) else True,
+        )
+
+    def with_output_style(
+        self, *, name: str | None, prompt: str, keep: bool
+    ) -> AgentPresetSnapshot:
+        """Return this composition plus (or without) an output style."""
+        return replace(
+            self,
+            output_style=name if prompt else None,
+            output_style_prompt=prompt,
+            output_style_keep=keep,
         )
 
     def fingerprint(self) -> tuple[Any, ...]:
@@ -184,15 +212,27 @@ class AgentPresetSnapshot:
             self.tools,
             self.disallowed_tools,
             self.allow_spawn,
+            self.output_style,
+            self.output_style_prompt,
+            self.output_style_keep,
         )
 
     def compose_system_prompt(self, base: str) -> str:
-        if not self.prompt:
-            return base
-        if self.prompt_mode == PROMPT_MODE_REPLACE:
-            return self.prompt
-        # Same section shape the sub-agent composer uses (control.py).
-        return f"{base}\n\n## Persona\n{self.prompt}"
+        prompt = base
+        if self.prompt:
+            if self.prompt_mode == PROMPT_MODE_REPLACE:
+                prompt = self.prompt
+            else:
+                # Same section shape the sub-agent composer uses (control.py).
+                prompt = f"{base}\n\n## Persona\n{self.prompt}"
+        if not self.output_style_prompt:
+            return prompt
+        if self.output_style_keep:
+            return f"{prompt}\n\n{self.output_style_prompt}"
+        # Claude replace semantics: the style owns the base prompt, but a
+        # preset persona is an explicit user choice and stays attached.
+        persona = f"## Persona\n{self.prompt}" if self.prompt else ""
+        return self.output_style_prompt + (f"\n\n{persona}" if persona else "")
 
     def tool_filter(self) -> Any | None:
         """AgentRunSpec-contract narrowing filter, or None when unrestricted.
@@ -243,7 +283,45 @@ def discover_preset_roots(workspace: str | Path | None = None) -> list[PresetRoo
     home = Path.home()
     roots.append(PresetRoot(home / ".agents" / "presets", TRUST_USER))
     roots.append(PresetRoot(home / ".claude" / "agents", TRUST_USER))
+    roots.extend(_plugin_preset_roots())
     roots.append(PresetRoot(_BUILTIN_DIR, TRUST_SYSTEM))
+    return roots
+
+
+def _plugin_preset_roots() -> list[PresetRoot]:
+    """Agent files contributed by active Claude/Agent plugins.
+
+    Installed plugins are user-scope packages, so their agents rank below the
+    user's own files and above the shipped built-ins. Discovery stays inert:
+    only ``agents`` resources from already-validated packages are listed.
+    """
+
+    try:
+        from core.plugins.domain import PluginComponentKind, PluginComponentStatus
+        from core.plugins.registry import LocalPluginRegistry
+        from core.plugins.resolver import resolve_plugin
+
+        registrations = LocalPluginRegistry().list()
+    except Exception:
+        return []
+    roots: list[PresetRoot] = []
+    for registration in registrations:
+        if not registration.enabled:
+            continue
+        try:
+            plugin = resolve_plugin(registration.source.path)
+        except (OSError, ValueError):
+            continue
+        component = plugin.package.component(PluginComponentKind.AGENTS)
+        if (
+            component is None
+            or component.status is not PluginComponentStatus.READY
+            or component.resource is None
+        ):
+            continue
+        roots.append(
+            PresetRoot(plugin.root / component.resource.value, TRUST_USER)
+        )
     return roots
 
 

@@ -34,7 +34,7 @@ from core.providers.catalog import known_model_ids, resolve_model_info
 from core.providers.registry import PROVIDERS
 
 _ALLOWED_ROOTS = {"agents", "providers", "security", "goal"}
-_GOAL_FIELDS = {"completionVerifier", "maxRejections"}
+_GOAL_FIELDS = {"completionVerifier", "maxRejections", "evidencePins"}
 _AGENT_SECTIONS = {"defaults", "planning", "implementation"}
 _AGENT_FIELDS = {
     "connection",

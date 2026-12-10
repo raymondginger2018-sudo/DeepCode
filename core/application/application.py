@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 
 from pathlib import Path
@@ -36,6 +37,8 @@ from core.application.goal_extension import GoalExtension
 from core.application.legacy_session_importer import LegacySessionImporter
 from core.application.llm_configuration_service import LLMConfigurationService
 from core.application.mcp_service import McpService
+from core.application.process_service import ProcessService
+from core.application.user_input_service import UserInputService
 from core.application.plugin_service import PluginService
 from core.application.project_service import ProjectService
 from core.application.session_deletion_service import SessionDeletionService
@@ -63,6 +66,8 @@ from core.sessions import (
 )
 from core.skills.host import SkillWorkspaceRegistry
 
+logger = logging.getLogger(__name__)
+
 
 class DeepCodeApplication:
     """Own product services without depending on CLI, JSON-RPC, or Tauri."""
@@ -88,6 +93,8 @@ class DeepCodeApplication:
         self.session_store = session_store or get_default_store()
         self._application_lease: ApplicationLease | None = None
         self.broker = EventBroker(default_capacity=event_queue_capacity)
+        self.user_inputs = UserInputService(database, self.broker)
+        self.processes = ProcessService()
         self.event_relay = DurableEventRelay(
             database,
             self.broker,
@@ -120,6 +127,21 @@ class DeepCodeApplication:
         if isinstance(effective_session_factory, ConfiguredAgentSessionFactory):
             effective_session_factory.configure_mcp_status_observer(
                 self.mcp.publish_runtime_status
+            )
+            effective_session_factory.configure_user_input_ask(
+                lambda thread_id, turn_id, question, options: self.user_inputs.ask(
+                    thread_id, turn_id, question, options
+                )
+            )
+            effective_session_factory.configure_process_observer(
+                lambda thread_id, turn_id: self.processes.observe(thread_id, turn_id)
+            )
+            from core.harness import checkpoints as _checkpoints
+
+            effective_session_factory.configure_checkpoint_capture(
+                lambda thread_id, turn_id: _checkpoints.capture_for(
+                    thread_id, turn_id
+                )
             )
         self.diagnostics = DiagnosticsService(
             database,
@@ -267,6 +289,44 @@ class DeepCodeApplication:
         self.threads.forget(thread_id)
         self.turns.discard_session_runtime(thread_id)
 
+    def _prune_expired_sessions(self) -> None:
+        """Apply Claude Code ``cleanupPeriodDays`` once per application start.
+
+        Only the recovery owner runs the sweep, so concurrent surfaces cannot
+        race the same transcripts. The key is opt-in: with no explicit
+        positive value nothing is deleted. Deletions go through
+        :meth:`SessionDeletionService.delete`, which refuses Sessions still
+        open in another surface and writes the same tombstone as a manual
+        deletion.
+        """
+
+        from core.harness.claude_settings import load_claude_runtime_settings
+        from core.sessions.retention import prune_expired_sessions
+
+        try:
+            settings = load_claude_runtime_settings(None, project_trusted=False)
+        except Exception:  # noqa: BLE001 - retention must never block startup
+            logger.warning("retention: cannot read Claude settings", exc_info=True)
+            return
+        days = settings.cleanup_period_days
+        if days is None or days <= 0:
+            return
+        try:
+            removed = prune_expired_sessions(
+                self.session_store,
+                days,
+                deleter=self.deletions.delete,
+            )
+        except Exception:  # noqa: BLE001 - a damaged store must not block startup
+            logger.warning("retention: cleanupPeriodDays sweep failed", exc_info=True)
+            return
+        if removed:
+            logger.info(
+                "retention: removed %s session(s) older than %s day(s)",
+                removed,
+                days,
+            )
+
     @classmethod
     def open(
         cls,
@@ -319,7 +379,7 @@ class DeepCodeApplication:
             application.execution_coordinator.start(background=False)
             if lease.recovery_owner:
                 application.deletions.recover_pending()
-                application.threads.reconcile()
+                application.threads.reconcile(force=True)
                 application.workflows.recover_incomplete()
                 application.turns.recover_incomplete(
                     resume_queued=application.turns.may_resume_queued_after_restart
@@ -330,6 +390,7 @@ class DeepCodeApplication:
             if lease.recovery_owner:
                 application.goals.recover_incomplete()
                 application.automations.reconcile_runs()
+                application._prune_expired_sessions()
             lease.downgrade()
             application.execution_coordinator.start_background()
             if application.run_automation_scheduler:

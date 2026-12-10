@@ -121,6 +121,14 @@ _DURABLE_STATE_POLL_INTERVAL = 0.1
 # the last one repeats until it lands. Each attempt already waits out
 # SQLite's busy timeout.
 _FINISH_RETRY_DELAYS_S = (0.5, 2.0, 10.0)
+# One prompt may carry a few screenshots, not an album.
+MAX_TURN_IMAGES = 8
+
+
+def _checkpoints_enabled() -> bool:
+    """Per-file code checkpoints; on unless explicitly disabled."""
+    value = os.environ.get("DEEPCODE_CHECKPOINTS", "").strip().lower()
+    return value not in {"0", "false", "no", "off"}
 
 logger = logging.getLogger(__name__)
 # Readable reasons for the agent's own stops, kept on the failed Turn.
@@ -360,6 +368,7 @@ class TurnService:
         connection_id: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
+        images: tuple[str, ...] = (),
         event_observer: Callable[[Event], None] | None = None,
         client_surface: ClientSurface = ClientSurface.INTERNAL,
         input_source: TurnInputSource = TurnInputSource.START,
@@ -373,6 +382,7 @@ class TurnService:
             submission = self._submit(
                 thread_id,
                 prompt=prompt,
+                images=images,
                 skill_ids=self._merge_goal_skills(skill_ids, association),
                 connection_id=connection_id,
                 model=model,
@@ -470,6 +480,7 @@ class TurnService:
         connection_id: str | None = None,
         model: str | None = None,
         reasoning_effort: str | None = None,
+        images: tuple[str, ...] = (),
         execution_permission_mode: ExecutionPermissionMode | None = None,
         event_observer: Callable[[Event], None] | None = None,
         client_surface: ClientSurface = ClientSurface.INTERNAL,
@@ -480,6 +491,7 @@ class TurnService:
             submission = self._submit(
                 thread_id,
                 prompt=prompt,
+                images=images,
                 skill_ids=self._merge_goal_skills(skill_ids, association),
                 connection_id=connection_id,
                 model=model,
@@ -507,6 +519,7 @@ class TurnService:
         thread_id: str,
         *,
         prompt: str,
+        images: tuple[str, ...] = (),
         skill_ids: tuple[str, ...],
         connection_id: str | None,
         model: str | None,
@@ -531,7 +544,12 @@ class TurnService:
         ) = None,
     ) -> _TurnSubmission[ParticipantResultT]:
         clean_prompt = prompt.strip()
-        if not clean_prompt:
+        clean_images = tuple(str(url) for url in images if str(url).strip())
+        if len(clean_images) > MAX_TURN_IMAGES:
+            raise InvalidArgumentError(
+                f"a turn may attach at most {MAX_TURN_IMAGES} images"
+            )
+        if not clean_prompt and not clean_images:
             raise EmptyInputError("turn prompt must not be empty")
         try:
             clean_skill_ids = tuple(
@@ -612,6 +630,7 @@ class TurnService:
                 )
             self._refuse_if_running_elsewhere(thread_id)
             self._validate_workspace(thread, project.canonical_path)
+            checkpoints_enabled = _checkpoints_enabled()
             turns = TurnRepository(connection)
             items = ItemRepository(connection)
             if input_message_id is not None:
@@ -707,6 +726,22 @@ class TurnService:
                         context_window=thread.context_window,
                     ),
                 )
+            # Refuse a doomed image turn at admission: the provider would
+            # otherwise send the request, fail on the image, strip it and
+            # retry blind — the user paid for a request that could never see
+            # what they attached. Tool-produced images are handled separately
+            # (the runner omits them and tells the model), because a tool
+            # returning a screenshot must not abort an otherwise valid turn.
+            if (
+                clean_images
+                and execution_profile.input_modalities is not None
+                and "image" not in execution_profile.input_modalities
+            ):
+                raise InvalidArgumentError(
+                    f"model '{execution_profile.model_id}' does not accept image "
+                    "input; remove the attached image(s) or switch to an "
+                    "image-capable model"
+                )
             goal_turns = (
                 turns.list_for_goal(thread_id, goal_id) if goal_id is not None else ()
             )
@@ -751,6 +786,8 @@ class TurnService:
                 summary=clean_prompt[:160],
                 payload={
                     "text": clean_prompt,
+                    **({"imageUrls": list(clean_images)} if clean_images else {}),
+                    **({"checkpoint": turn.id} if checkpoints_enabled else {}),
                     "skillIds": list(clean_skill_ids),
                     "skills": [],
                     "executionProfile": execution_profile.to_dict(),
@@ -845,10 +882,17 @@ class TurnService:
             raise ConflictError(
                 "only a completed, failed, or interrupted Turn can retry"
             )
+        original_images = tuple(
+            str(url)
+            for item in snapshot.items
+            if item.kind is ItemKind.USER_MESSAGE and item.ordinal == 1
+            for url in item.payload.get("imageUrls", ())
+        )
         with self._goal_submission(original.thread_id) as association:
             submission = self._submit(
                 original.thread_id,
                 prompt=original.prompt,
+                images=original_images,
                 skill_ids=self._merge_goal_skills(original.skill_ids, association),
                 connection_id=None,
                 model=None,
@@ -1249,12 +1293,155 @@ class TurnService:
             raise ConflictError("cannot clear context while a Turn is active")
         self.session_runtimes.clear_live_history(thread_id)
 
-    async def compact_live_context(self, thread_id: str) -> dict[str, Any]:
+    def restore_checkpoint(self, thread_id: str, snapshot_id: str) -> dict[str, int]:
+        """Revert workspace files to a Turn's per-file checkpoint.
+
+        ``snapshot_id`` is the Turn id (what the user item carries). A legacy
+        short git revision is still accepted for workspaces that used the old
+        whole-tree snapshots.
+        """
+        if self.active_for_thread(thread_id) is not None:
+            raise ConflictError("cannot restore code while a Turn is active")
+        with self.database.read() as connection:
+            thread = ThreadRepository(connection).get(thread_id)
+        if thread is None:
+            raise ThreadNotFoundError(f"thread not found: {thread_id}")
+        if snapshot_id.startswith("turn_"):
+            from core.harness import checkpoints
+
+            return {"restored": checkpoints.restore(thread_id, snapshot_id)}
+        from core.harness.snapshot import Snapshotter
+
+        Snapshotter(thread.workspace_path).restore(snapshot_id)
+        return {"restored": -1}
+
+    def truncate_context(self, thread_id: str, before_message_id: str) -> dict[str, int]:
+        """Rewind a thread to just before one of its user messages.
+
+        Deletes the target Turn and everything after it (items, approvals,
+        workflows cascade), truncates the canonical Session transcript to the
+        matching prefix, and clears the resident model context. Code files are
+        untouched — use ``restore_checkpoint`` for those.
+        """
+        with self.database.read() as connection:
+            thread = ThreadRepository(connection).get(thread_id)
+            if thread is None:
+                raise ThreadNotFoundError(f"thread not found: {thread_id}")
+            item = ItemRepository(connection).get(before_message_id)
+            if (
+                item is None
+                or item.thread_id != thread_id
+                or item.kind is not ItemKind.USER_MESSAGE
+            ):
+                raise InvalidArgumentError(
+                    "undo target must be a user message in this thread"
+                )
+            target = TurnRepository(connection).get(item.turn_id)
+            if target is None:
+                raise InvalidArgumentError("undo target Turn is missing")
+        if self.active_for_thread(thread_id) is not None:
+            raise ConflictError("cannot rewind while a Turn is active")
+
+        with self.database.transaction() as connection:
+            removed_ids = {
+                str(row[0])
+                for row in connection.execute(
+                    "SELECT id FROM turns WHERE thread_id = ? AND ordinal >= ?",
+                    (thread_id, target.ordinal),
+                ).fetchall()
+            }
+            if not removed_ids:
+                return {"removedTurns": 0, "keptMessages": 0}
+            placeholders = ",".join("?" for _ in removed_ids)
+            connection.execute(
+                f"UPDATE resource_leases SET holder_turn_id = NULL, "
+                f"holder_turn_epoch = NULL WHERE holder_turn_id IN ({placeholders})",
+                tuple(removed_ids),
+            )
+            connection.execute(
+                "DELETE FROM turns WHERE thread_id = ? AND ordinal >= ?",
+                (thread_id, target.ordinal),
+            )
+            threads = ThreadRepository(connection)
+            current = threads.get(thread_id)
+            if current is not None:
+                threads.update(
+                    replace(
+                        current, status=ThreadStatus.IDLE, updated_at=utc_now()
+                    )
+                )
+
+        keep_messages = 0
+        canonical = self.session_store.get_session(thread_id)
+        if canonical is not None:
+            for message in canonical.messages:
+                metadata = message.metadata or {}
+                if metadata.get("turnId") in removed_ids:
+                    break
+                keep_messages += 1
+            self.session_store.truncate_history(thread_id, keep_messages)
+        try:
+            self.session_runtimes.clear_live_history(thread_id)
+        except ConflictError:
+            pass
+        return {"removedTurns": len(removed_ids), "keptMessages": keep_messages}
+
+    def edit_message(self, thread_id: str, item_id: str, text: str) -> dict[str, Any]:
+        """Edit the text of one historical assistant message.
+
+        Rewrites the canonical Session record (so the next Turn reads the
+        edited text) and the item the UI renders. Only final assistant text is
+        editable: thinking and tool-call payloads are not part of the canonical
+        transcript, and user prompts are immutable.
+        """
+        with self.database.read() as connection:
+            thread = ThreadRepository(connection).get(thread_id)
+            if thread is None:
+                raise ThreadNotFoundError(f"thread not found: {thread_id}")
+            item = ItemRepository(connection).get(item_id)
+            if item is None or item.thread_id != thread_id:
+                raise InvalidArgumentError("message not found in this thread")
+        if item.kind is not ItemKind.ASSISTANT_MESSAGE:
+            raise InvalidArgumentError("only assistant messages can be edited")
+        if item.status is not ItemStatus.COMPLETED:
+            raise InvalidArgumentError("only completed messages can be edited")
+        if self.active_for_thread(thread_id) is not None:
+            raise ConflictError("cannot edit history while a Turn is active")
+        previous = item.payload.get("text")
+        if not self.session_store.edit_message_content(
+            thread_id,
+            turn_id=item.turn_id,
+            role="assistant",
+            content=text,
+            previous_content=previous if isinstance(previous, str) else None,
+        ):
+            raise InvalidArgumentError(
+                "this message has no canonical transcript record to edit"
+            )
+        updated = replace(
+            item,
+            payload={**item.payload, "text": text},
+            updated_at=utc_now(),
+        )
+        with self.database.transaction() as connection:
+            ItemRepository(connection).update(updated)
+        try:
+            self.session_runtimes.mark_stale(thread_id)
+        except ConflictError:
+            pass
+        return {"item": item_view(updated)}
+
+    async def compact_live_context(
+        self, thread_id: str, instructions: str | None = None
+    ) -> dict[str, Any]:
         """Summarize resident model context on demand (`/compact`).
 
         Canonical Session data is never rewritten — this is `/clear`'s gentler
         sibling: older turns collapse into a model-written handoff summary
         while recent user input survives verbatim.
+
+        ``instructions`` is the optional focus text from ``/compact <focus>``:
+        it is appended to the summarization prompt, not treated as a new turn.
         """
         if self.active_for_thread(thread_id) is not None:
             raise ConflictError("Compaction is unavailable while a Turn is active.")
@@ -1277,9 +1464,12 @@ class TurnService:
         return await self.session_runtimes.compact_live_history(
             thread_id,
             execution_profile=execution_profile,
+            instructions=instructions,
         )
 
-    def run_compaction(self, thread_id: str) -> dict[str, Any]:
+    def run_compaction(
+        self, thread_id: str, instructions: str | None = None
+    ) -> dict[str, Any]:
         """`/compact` from a request thread, run on the Turn worker loop.
 
         The resident agent's provider connections belong to that loop.
@@ -1289,7 +1479,9 @@ class TurnService:
         request too.
         """
         try:
-            return self.registry.call(lambda: self.compact_live_context(thread_id))
+            return self.registry.call(
+                lambda: self.compact_live_context(thread_id, instructions)
+            )
         except ExecutionRegistryClosed as exc:
             raise ConflictError(
                 "Compaction is unavailable while DeepCode is shutting down."
@@ -1411,12 +1603,25 @@ class TurnService:
                 arguments: dict,
                 reason: str | None,
             ) -> bool:
+                async def notify_waiting(
+                    pending_tool: str, pending_reason: str | None
+                ) -> None:
+                    notify = getattr(session, "run_notification_hook", None)
+                    if notify is not None:
+                        await notify(
+                            f"Approval needed for {pending_tool}"
+                            + (f": {pending_reason}" if pending_reason else ""),
+                            title="DeepCode needs permission",
+                            notification_type="permission_prompt",
+                        )
+
                 return await self.approvals.request(
                     thread_id=turn.thread_id,
                     turn_id=turn.id,
                     tool_name=tool_name,
                     arguments=arguments,
                     reason=reason,
+                    on_waiting=notify_waiting,
                 )
 
             skill_invocations: dict[str, SkillInvocation] = {}
@@ -1500,9 +1705,15 @@ class TurnService:
                 turn.thread_id,
                 turn_id=turn.id,
             )
+            initial_image_urls = (
+                tuple(str(url) for url in initial_item.payload.get("imageUrls", ()))
+                if initial_item is not None
+                else ()
+            )
             async for event in session.run_stream(
                 UserInput(
                     text=turn.prompt,
+                    images=initial_image_urls,
                     skills=tuple(
                         SkillSelection(skill_id=skill_id) for skill_id in turn.skill_ids
                     ),

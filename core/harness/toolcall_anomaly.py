@@ -61,7 +61,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from core.harness.command_guard import screen_all
+from core.harness.command_guard import screen_all, screen_egress
 
 __all__ = [
     "DEFAULT_THRESHOLD",
@@ -509,9 +509,12 @@ def _shell_risk_signals(command: str) -> list[tuple[str, float]]:
 
     signals: list[tuple[str, float]] = []
 
-    # 1. Whatever ``command_guard`` already knows: destructive commands, a
-    #    remote script piped into an interpreter, install typosquats.
-    screened = screen_all(command)
+    # 1. Whatever ``command_guard`` already knows: destructive commands and
+    #    install typosquats. ``screen_all`` only runs the egress screens under
+    #    ``DEEPCODE_COMMAND_SCREEN=strict``, but the remote-script pipeline is
+    #    the single strongest AC-1 signal, so ask ``screen_egress`` directly
+    #    here too: an empty allow-list keeps it to the pipeline shape alone.
+    screened = screen_all(command) or screen_egress(command)
     if screened:
         signals.append((f"shell risk: {screened}", _W_SHELL_RISK))
 

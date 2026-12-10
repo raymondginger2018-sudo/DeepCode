@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import select
 import threading
 import time
 from pathlib import Path
@@ -12,6 +11,7 @@ from app_server.server import AppServer
 from core.application import DeepCodeApplication
 from core.application.workflow_adapter import ArtifactSpec, WorkflowOutcome
 from core.domain import ThreadMode, TrustState
+from tests.app_server.support import read_pipe_message
 
 
 class InteractiveRunner:
@@ -21,7 +21,9 @@ class InteractiveRunner:
             {"type": "plan_review", "message": "Approve plan"}
         )
         output = request.workspace / "generated.md"
-        output.write_text(f"decision={response['decision']}\n", encoding="utf-8")
+        # Bytes, not write_text: text mode turns "\n" into "\r\n" on Windows
+        # and artifact/read returns the file byte-faithfully.
+        output.write_bytes(f"decision={response['decision']}\n".encode())
         await callbacks.progress("testing", 100, 100, "Tests passed", {})
         return WorkflowOutcome(
             status="completed",
@@ -43,11 +45,7 @@ def _request(request_id: int, method: str, params: dict[str, Any]) -> bytes:
 
 
 def _read(reader) -> dict[str, Any]:
-    ready, _, _ = select.select([reader], [], [], 5.0)
-    assert ready, "timed out waiting for App Server output"
-    line = reader.readline()
-    assert line
-    return json.loads(line)
+    return read_pipe_message(reader)
 
 
 def _until(reader, predicate) -> dict[str, Any]:

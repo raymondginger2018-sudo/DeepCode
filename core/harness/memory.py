@@ -48,6 +48,11 @@ from core.agent_runtime.tools.base import Tool, tool_parameters
 _MEMORY_SUBDIR = ".deepcode/memory"
 _INDEX_FILE = "MEMORY.md"
 _PROJECT_FILES = ("AGENTS.md", "DEEPCODE.md", "CLAUDE.md")
+# Claude Code layers that may sit beside the primary file and load *in
+# addition* to it: the gitignored local override and the ``.claude`` copy.
+_CLAUDE_EXTRA_FILES = ("CLAUDE.local.md", ".claude/CLAUDE.md", ".claude/CLAUDE.local.md")
+# ``@path`` imports are expanded recursively; Claude Code caps the chain.
+_MAX_IMPORT_DEPTH = 5
 # Markers that identify the enclosing project root when the workspace is a
 # subdirectory (mirrors the reference agent walking up to the repo root).
 _PROJECT_ROOT_MARKERS = (".git",)
@@ -138,6 +143,74 @@ def _read_capped(path: Path, cap: int) -> str:
     return text[:cap] + "\n" + _TRUNCATION_MARK if len(text) > cap else text
 
 
+# ``@path`` imports are a Claude Code memory feature. They are expanded only
+# for files inside the project root: an untrusted repository must not be able
+# to pull ``@~/.ssh/id_rsa`` into the system prompt through its CLAUDE.md.
+_IMPORT_RE = re.compile(r"(?<![\w@])@([^\s]+)")
+
+
+def _expand_imports(
+    body: str,
+    base_dir: Path,
+    *,
+    allowed_root: Path,
+    depth: int = 0,
+    seen: set[Path] | None = None,
+) -> str:
+    """Inline ``@path`` imports, bounded by depth, cycles and the project root."""
+    if depth >= _MAX_IMPORT_DEPTH or "@" not in body:
+        return body
+    seen = set() if seen is None else seen
+    allowed_root = allowed_root.resolve()
+    out: list[str] = []
+    fenced = False
+    for line in body.splitlines():
+        marker = line.lstrip()
+        if marker.startswith("```") or marker.startswith("~~~"):
+            fenced = not fenced
+            out.append(line)
+            continue
+        if fenced or "@" not in line:
+            out.append(line)
+            continue
+        def repl(match: re.Match[str]) -> str:
+            token = match.group(1).strip("\"'<>()[]{}.,;:!?")
+            if not token or token.startswith("@"):
+                return match.group(0)
+            try:
+                candidate = Path(os.path.expanduser(token))
+            except (OSError, RuntimeError):
+                return match.group(0)
+            if not candidate.is_absolute():
+                candidate = base_dir / candidate
+            try:
+                resolved = candidate.resolve()
+                resolved.relative_to(allowed_root)
+            except (OSError, ValueError):
+                return match.group(0)
+            if resolved in seen or not resolved.is_file():
+                return match.group(0)
+            seen.add(resolved)
+            imported = _read_capped(resolved, _MAX_INJECT_CHARS)
+            if not imported.strip():
+                return match.group(0)
+            label = resolved.relative_to(allowed_root).as_posix()
+            nested = _expand_imports(
+                imported,
+                resolved.parent,
+                allowed_root=allowed_root,
+                depth=depth + 1,
+                seen=seen,
+            )
+            return (
+                f"{match.group(0)}\n\n"
+                f"## Imported from {label}\n\n{nested}"
+            )
+
+        out.append(_IMPORT_RE.sub(repl, line))
+    return "\n".join(out)
+
+
 def _escape_reminder(text: str) -> str:
     """Keep repository text from closing the instruction frame."""
     return text.replace(_REMINDER_CLOSE, _REMINDER_CLOSE_ESCAPED)
@@ -214,13 +287,15 @@ def project_instructions(workspace: str | Path) -> str:
             chain.append(cursor)
         search_dirs = list(reversed(chain))  # root first → workspace last
 
+    allowed_root = root or workspace
     collected: list[tuple[str, str]] = []
     for directory in search_dirs:
+        chosen: Path | None = None
         for name in _PROJECT_FILES:
             candidate = directory / name
             if candidate.is_file() and not _instruction_excluded(
                 candidate,
-                root=root or workspace,
+                root=allowed_root,
             ):
                 try:
                     body = candidate.read_text(
@@ -229,9 +304,47 @@ def project_instructions(workspace: str | Path) -> str:
                 except OSError:
                     body = ""
                 if body:
+                    chosen = candidate
                     label = name if directory == workspace else f"{directory}/{name}"
-                    collected.append((label, body))
-                break  # one file per directory: AGENTS.md > DEEPCODE.md > CLAUDE.md
+                    collected.append(
+                        (
+                            label,
+                            _expand_imports(
+                                body,
+                                directory,
+                                allowed_root=allowed_root,
+                                seen={candidate.resolve()},
+                            ),
+                        )
+                    )
+                break  # primary file per directory: AGENTS.md > DEEPCODE.md > CLAUDE.md
+        # Claude Code also layers CLAUDE.local.md and .claude/CLAUDE.md beside
+        # the primary file; load those in addition (never twice).
+        for name in _CLAUDE_EXTRA_FILES:
+            candidate = directory / name
+            if candidate == chosen or not candidate.is_file():
+                continue
+            if _instruction_excluded(candidate, root=allowed_root):
+                continue
+            try:
+                body = candidate.read_text(
+                    encoding="utf-8", errors="replace"
+                ).strip()
+            except OSError:
+                continue
+            if body:
+                label = name if directory == workspace else f"{directory}/{name}"
+                collected.append(
+                    (
+                        label,
+                        _expand_imports(
+                            body,
+                            directory,
+                            allowed_root=allowed_root,
+                            seen={candidate.resolve()},
+                        ),
+                    )
+                )
     kept = _allocate_instruction_bodies(collected, _MAX_INJECT_CHARS)
     blocks = [
         f"## Project instructions (from {label})\n\n{body}" for label, body in kept

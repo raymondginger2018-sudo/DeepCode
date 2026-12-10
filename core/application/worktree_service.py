@@ -9,6 +9,7 @@ import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from core.agent_runtime.processes import hidden_console_kwargs
 from core.application.errors import (
     ConflictError,
     GitUnavailableError,
@@ -420,6 +421,7 @@ class WorktreeService:
                 errors="replace",
                 timeout=60,
                 env={**os.environ, "LC_ALL": "C"},
+                **hidden_console_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise GitUnavailableError(f"Git worktree command failed: {exc}") from exc

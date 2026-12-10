@@ -513,6 +513,93 @@ def test_rule_reasons_name_the_users_rule():
     )
 
 
+# ---- persistent "always allow" is stored as Session-scope keys --------------
+#
+# The Ink prompt's "always allow" for a command persists one key per simple
+# command (``cmd:git status``), the same kind a Session grant uses, rather than
+# a glob over the command text -- a glob would also cover a suffix chained onto
+# the command. The engine is the only reader, so these tests pin the contract.
+
+
+def test_scope_key_grant_covers_that_command_and_its_arguments_only():
+    engine = make_engine(
+        "default", rules_config={"bash": {"cmd:git status": "allow"}}
+    )
+    assert _decide(engine, "bash", command="git status") is ALLOW
+    assert _decide(engine, "bash", command="git status --short") is ALLOW
+    assert _decide(engine, "bash", command="git push") is ASK
+
+
+def test_scope_key_grant_does_not_leak_into_a_compound_command():
+    engine = make_engine(
+        "default", rules_config={"bash": {"cmd:git status": "allow"}}
+    )
+    assert _decide(engine, "bash", command="git status && rm -rf /") is ASK
+
+
+def test_scope_key_grant_needs_every_segment_granted():
+    engine = make_engine(
+        "default",
+        rules_config={"bash": {"cmd:git status": "allow", "cmd:tail": "allow"}},
+    )
+    assert _decide(engine, "bash", command="git status | tail -5") is ALLOW
+    assert _decide(engine, "bash", command="git status | tee out.txt") is ASK
+
+
+def test_scope_key_grant_covers_an_exact_line_key():
+    engine = make_engine(
+        "default",
+        rules_config={"bash": {"cmd=python -c 'print(1)'": "allow"}},
+    )
+    assert _decide(engine, "bash", command="python -c 'print(1)'") is ALLOW
+    assert _decide(engine, "bash", command="python -c 'print(2)'") is ASK
+
+
+def test_scope_key_grant_does_not_apply_to_other_tools():
+    engine = make_engine(
+        "default", rules_config={"bash": {"cmd:git status": "allow"}}
+    )
+    assert _decide(engine, "mcp_shell_run", command="git status") is ASK
+
+
+def test_deny_scope_key_wins_over_allow_keys():
+    engine = make_engine(
+        "default",
+        rules_config={"bash": {"cmd:git status": "allow", "cmd:rm": "deny"}},
+    )
+    assert _decide(engine, "bash", command="git status && rm -rf x") is ASK
+    assert _decide(engine, "bash", command="rm -rf x") is ASK
+
+
+def test_scope_key_allow_does_not_override_the_denylist(tmp_path):
+    (tmp_path / ".env").write_text("SECRET=1", encoding="utf-8")
+    engine = make_engine(
+        "default",
+        rules_config={"bash": {"cmd:cat": "allow"}},
+        cwd=str(tmp_path),
+    )
+    # A shell command naming ``.env`` is ordinary build work -- the sandbox,
+    # not this grant, is what keeps it away from the home stores. A file-tool
+    # read of the same secret stays a hard deny that no rule can lift.
+    assert _decide(engine, "read_file", file_path=str(tmp_path / ".env")) is DENY
+
+
+def test_scope_key_allow_still_asks_for_a_symlink_alias(tmp_path):
+    victim, bait = _symlink_fixture(tmp_path)
+    engine = make_engine(
+        "default",
+        rules_config={"bash": {"cmd:cp": "allow"}},
+        cwd=str(tmp_path),
+    )
+    decision, reason = engine.evaluate(
+        "bash", {"command": f"cp {bait.name} backup.mp4"}
+    )
+    # An always-allow grant covers the command, never the hidden target: the
+    # alias still raises a named ask before anything runs.
+    assert decision is PermissionDecision.ASK, reason
+    assert "video.mp4" in reason or victim.name in reason
+
+
 # ---- shell command paths must reach the sensitive-path check ----------------
 #
 # An approval prompt shows the command text, so an innocent-looking symlink can
@@ -647,6 +734,12 @@ def test_dot_dot_after_a_linked_directory_is_followed(tmp_path):
     """``cache/../credentials`` opens a file beside the link's target."""
     import os
 
+    if os.name == "nt":
+        # Windows normalizes ``..`` lexically while walking the path, before it
+        # follows the link, so ``cache/../x`` is ``<workspace>/x`` there and
+        # never touches the link's target. The POSIX rule has no equivalent to
+        # test on this host.
+        pytest.skip("Windows resolves '..' before following the link")
     store = tmp_path / "home" / ".aws"
     (store / "sso").mkdir(parents=True)
     (store / "credentials").write_text("[default]", encoding="utf-8")

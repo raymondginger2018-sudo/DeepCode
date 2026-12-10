@@ -83,14 +83,14 @@ class _TtyStdin(io.StringIO):
         return True
 
 
-async def _prompt(monkeypatch, tmp_path, keys: list[str]):
+async def _prompt(monkeypatch, tmp_path, keys: list[str], **reader_kwargs):
     monkeypatch.setattr(sys, "stdin", _TtyStdin())
     monkeypatch.setattr(tui_input, "_HISTORY_PATH", tmp_path / "history")
     with (
         create_pipe_input() as pipe,
         create_app_session(input=pipe, output=DummyOutput()),
     ):
-        reader = InputReader(str(tmp_path))
+        reader = InputReader(str(tmp_path), **reader_kwargs)
         task = asyncio.create_task(reader.read())
         for chunk in keys:
             await asyncio.sleep(0.1)
@@ -350,3 +350,93 @@ def test_goal_wait_reports_the_goal_and_reason_it_ended_with() -> None:
 
     assert result.message.startswith("Goal complete")
     assert "Reason: Shipped." in result.message
+
+
+# -- Enter / newline and Shift+Tab --------------------------------------------
+
+
+def test_ctrl_j_inserts_a_newline_and_enter_still_submits(monkeypatch, tmp_path) -> None:
+    line = asyncio.run(
+        _prompt(monkeypatch, tmp_path, ["first", "\n", "second", "\r"])
+    )
+    assert line == "first\nsecond"
+    # Enter alone still submits, as every prompt in the repo expects.
+    assert asyncio.run(_prompt(monkeypatch, tmp_path, ["plain", "\r"])) == "plain"
+
+
+def test_shift_tab_runs_the_access_cycle(monkeypatch, tmp_path) -> None:
+    calls: list[int] = []
+    line = asyncio.run(
+        _prompt(
+            monkeypatch,
+            tmp_path,
+            ["\x1b[Z", "ok\r"],
+            cycle_access=lambda: calls.append(1),
+        )
+    )
+    assert line == "ok"
+    assert calls == [1]
+
+
+def test_shift_enter_maps_to_control_j_but_other_enters_do_not() -> None:
+    from prompt_toolkit.keys import Keys
+
+    shift = SimpleNamespace(KeyDown=True, VirtualKeyCode=0x0D, ControlKeyState=0x0010)
+    assert tui_input._shift_enter_keypress(shift).key == Keys.ControlJ
+
+    plain = SimpleNamespace(KeyDown=True, VirtualKeyCode=0x0D, ControlKeyState=0)
+    assert tui_input._shift_enter_keypress(plain) is None
+
+    ctrl = SimpleNamespace(KeyDown=True, VirtualKeyCode=0x0D, ControlKeyState=0x0018)
+    assert tui_input._shift_enter_keypress(ctrl) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="win32 console input")
+def test_shift_enter_patch_is_idempotent() -> None:
+    from prompt_toolkit.input import win32
+    from prompt_toolkit.keys import Keys
+
+    tui_input._install_windows_shift_enter()
+    first = win32.ConsoleInputReader._event_to_key_presses
+    tui_input._install_windows_shift_enter()
+    assert win32.ConsoleInputReader._event_to_key_presses is first
+
+    press = win32.ConsoleInputReader._event_to_key_presses(
+        object(),
+        SimpleNamespace(KeyDown=True, VirtualKeyCode=0x0D, ControlKeyState=0x0010),
+    )
+    assert press[0].key == Keys.ControlJ
+
+
+# -- slash / skill completion -------------------------------------------------
+
+
+def test_command_completion_shows_the_registry_help(tmp_path) -> None:
+    from cli.tui.commands import REGISTRY
+
+    completer = TuiCompleter(str(tmp_path))
+    items = list(completer.get_completions(Document("/rsm"), None))
+    resume = next(item for item in items if item.text == "resume")
+    assert resume.display_text == "/resume"
+    assert resume.display_meta_text == REGISTRY["resume"].help
+
+
+def test_command_completion_still_works_after_a_newline(tmp_path) -> None:
+    completer = TuiCompleter(str(tmp_path))
+    texts = [c.text for c in completer.get_completions(Document("hello\n/mod"), None)]
+    assert "model" in texts
+
+
+def test_skill_completion_fuzzy_matches_with_a_description(tmp_path) -> None:
+    completer = TuiCompleter(str(tmp_path))
+    completer.set_skill_provider(
+        lambda: (
+            SimpleNamespace(
+                name="review", description="Review a change", status="active"
+            ),
+        )
+    )
+    items = list(completer.get_completions(Document("$rvi"), None))
+    assert [item.text for item in items] == ["review"]
+    assert items[0].display_text == "$review"
+    assert items[0].display_meta_text == "Review a change"

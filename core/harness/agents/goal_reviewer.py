@@ -269,6 +269,8 @@ def verdict_from_result(result: dict[str, Any]) -> GoalVerdict:
         if str(entry).strip()
     ] or [entry for entry in unmet if entry]
     missing = missing[:_LIST_MAX_ITEMS]
+    if verdict != "pass" and not summary and not missing:
+        raise ValueError("the reviewer returned no reason for a non-pass verdict")
     checked_list = result.get("checked")
     if not isinstance(checked_list, list):
         checked_list = []

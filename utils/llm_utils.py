@@ -59,11 +59,19 @@ def get_token_limits(config: DeepCodeConfig | None = None) -> Tuple[int, int]:
 
     ``base`` defaults to ``agents.defaults.maxTokens`` (or
     ``baseMaxTokens`` if explicitly set). ``retry`` defaults to
-    ``retryMaxTokens`` or 75% of base.
+    ``retryMaxTokens`` or 75% of base. An unset ``maxTokens`` now means "the
+    model's published limit", so this legacy path resolves it the same way
+    the runtime does instead of multiplying ``None``.
     """
     cfg = _resolve_config(config)
     defaults = cfg.agents.defaults
     base = defaults.base_max_tokens or defaults.max_tokens
+    if base is None:
+        # Same policy as core.agent_runtime: DEEPCODE_MAX_OUTPUT_TOKENS wins,
+        # then an explicit pin, then the model's published maximum.
+        from core.providers.catalog import resolve_generation_max_tokens
+
+        base = resolve_generation_max_tokens(None, defaults.model)
     retry = defaults.retry_max_tokens or max(1, int(base * 0.75))
     return base, retry
 

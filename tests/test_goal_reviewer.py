@@ -44,7 +44,9 @@ def test_read_only_tools_cannot_change_the_workspace(monkeypatch, tmp_path, fenc
         definition["function"]["name"] for definition in registry.get_definitions()
     }
     assert names == (
-        {"read", "grep", "glob", "bash"} if fenced else {"read", "grep", "glob"}
+        {"read", "grep", "glob", "recall_tool_result", "bash"}
+        if fenced
+        else {"read", "grep", "glob", "recall_tool_result"}
     )
 
 
@@ -145,6 +147,41 @@ def test_a_pass_with_an_unmet_requirement_is_a_fail():
     )
 
 
+def test_a_non_pass_verdict_needs_a_reason():
+    with pytest.raises(ValueError, match="no reason"):
+        verdict_from_result(
+            {
+                "verdict": "fail",
+                "summary": "",
+                "requirements": [_req("CSV export", True)],
+            }
+        )
+
+
+def test_a_non_pass_verdict_accepts_an_unmet_requirement_as_the_reason():
+    verdict = verdict_from_result(
+        {
+            "verdict": "fail",
+            "summary": "",
+            "requirements": [_req("CSV", True), _req("CSV export", False)],
+        }
+    )
+    assert not verdict.confirmed
+    assert "Still missing:\n- CSV export (contradicted)" in verdict.justification
+
+
+def test_a_non_pass_verdict_accepts_a_summary_as_the_reason():
+    verdict = verdict_from_result(
+        {
+            "verdict": "fail",
+            "summary": "The parser rejects empty input.",
+            "requirements": [_req("CSV", True)],
+        }
+    )
+    assert not verdict.confirmed
+    assert "The parser rejects empty input." in verdict.justification
+
+
 def test_a_verdict_without_checked_requirements_is_refused():
     with pytest.raises(ValueError, match="no requirements"):
         verdict_from_result({"verdict": "pass", "summary": "Fine.", "requirements": []})
@@ -234,7 +271,9 @@ def test_read_only_commands_get_no_network(monkeypatch, tmp_path):
     )
     assert seen["read_only"] is True and seen["allow_network"] is False
     asyncio.run(shell.BashTool(str(tmp_path)).execute(command="true"))
-    assert seen["read_only"] is False and seen["allow_network"] is True
+    # ``None`` = let the sandbox default apply, so DEEPCODE_SANDBOX_NO_NETWORK
+    # (and the Windows egress proxy) can actually gate bash too.
+    assert seen["read_only"] is False and seen["allow_network"] is None
 
 
 @pytest.mark.parametrize("finding", ["contradicted", "incomplete", "weak", "missing"])

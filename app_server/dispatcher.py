@@ -40,6 +40,7 @@ from core.application.views import (
     goal_outcome_view,
     hook_discovery_view,
     item_view,
+    marketplace_discovery_view,
     mcp_inventory_view,
     mcp_oauth_flow_view,
     mcp_preset_inventory_view,
@@ -73,6 +74,7 @@ from core.domain.message_provenance import ClientSurface
 from core.domain.project import TrustState
 from core.domain.thread import ThreadMode
 from core.domain.thread_goal import KEEP_TIME_BUDGET, GoalCheck
+from core.harness.output_styles import write_output_style_setting
 from core.skills.models import MAX_SELECTED_SKILLS, SkillScope
 from core.version import __version__
 
@@ -242,6 +244,8 @@ class Dispatcher:
             rpc_methods.PRESET_LIST: self._preset_list,
             rpc_methods.PRESET_CURRENT: self._preset_current,
             rpc_methods.PRESET_SELECT: self._preset_select,
+            rpc_methods.OUTPUT_STYLE_LIST: self._output_style_list,
+            rpc_methods.OUTPUT_STYLE_SELECT: self._output_style_select,
             rpc_methods.SKILLS_LIST: self._skills_list,
             rpc_methods.SKILL_READ: self._skill_read,
             rpc_methods.SKILLS_IMPORT: self._skills_import,
@@ -252,6 +256,10 @@ class Dispatcher:
             rpc_methods.PLUGINS_ADD: self._plugins_add,
             rpc_methods.PLUGINS_SET_ENABLED: self._plugins_set_enabled,
             rpc_methods.PLUGINS_REMOVE: self._plugins_remove,
+            rpc_methods.PLUGINS_INSTALL: self._plugins_install,
+            rpc_methods.PLUGIN_MARKETPLACES: self._plugin_marketplaces,
+            rpc_methods.PLUGIN_MARKETPLACE_ADD: self._plugin_marketplace_add,
+            rpc_methods.PLUGIN_MARKETPLACE_REMOVE: self._plugin_marketplace_remove,
             rpc_methods.HOOKS_LIST: self._hooks_list,
             rpc_methods.HOOKS_APPROVE: self._hooks_approve,
             rpc_methods.MCP_LIST: self._mcp_list,
@@ -278,6 +286,9 @@ class Dispatcher:
             rpc_methods.THREAD_EXECUTION_READ: self._thread_execution_read,
             rpc_methods.THREAD_CONTEXT_CLEAR: self._thread_context_clear,
             rpc_methods.THREAD_CONTEXT_COMPACT: self._thread_context_compact,
+            rpc_methods.THREAD_CONTEXT_TRUNCATE: self._thread_context_truncate,
+            rpc_methods.THREAD_MESSAGE_EDIT: self._thread_message_edit,
+            rpc_methods.THREAD_CHECKPOINT_RESTORE: self._thread_checkpoint_restore,
             rpc_methods.TURN_LIST: self._turn_list,
             rpc_methods.MODEL_REASONING: self._model_reasoning,
             rpc_methods.THREAD_RENAME: self._thread_rename,
@@ -311,6 +322,11 @@ class Dispatcher:
             rpc_methods.ARTIFACT_LIST: self._artifact_list,
             rpc_methods.ARTIFACT_READ: self._artifact_read,
             rpc_methods.APPROVAL_RESPOND: self._approval_respond,
+            rpc_methods.USERINPUT_RESPOND: self._userinput_respond,
+            rpc_methods.PROCESS_LIST: self._process_list,
+            rpc_methods.PROCESS_ADJUST_TIMEOUT: self._process_adjust_timeout,
+            rpc_methods.PROCESS_BACKGROUND: self._process_background,
+            rpc_methods.PERMISSION_GRANT: self._permission_grant,
             rpc_methods.EVENT_REPLAY: self._event_replay,
             rpc_methods.FILE_LIST: self._file_list,
             rpc_methods.FILE_READ: self._file_read,
@@ -595,6 +611,54 @@ class Dispatcher:
         )
         return {"agentPreset": stored.get("id") if isinstance(stored, dict) else None}
 
+    def _output_style_list(self, params: Params) -> dict[str, Any]:
+        """Claude ``/output-style`` roster for one project, plus selection.
+
+        ``selected`` is the settings-file default; ``current`` is what the
+        given Session actually runs with (they differ after a mid-session
+        switch that has not been persisted yet).
+        """
+        params.only("projectId", "threadId")
+        result = self.application.threads.list_output_styles(
+            str(params.string("projectId"))
+        )
+        current = result["selected"]
+        thread_id = params.string("threadId", required=False)
+        if thread_id is not None:
+            session = self.application.session_store.get_session(str(thread_id))
+            stored = (
+                session.metadata.get(PRESET_METADATA_KEY) if session is not None else None
+            )
+            if isinstance(stored, dict):
+                current = stored.get("outputStyle") or "default"
+        return {
+            "styles": [
+                {
+                    "name": style.name,
+                    "description": style.description,
+                    "keepCodingInstructions": style.keep_coding_instructions,
+                    "source": style.source,
+                }
+                for style in result["styles"]
+            ],
+            "selected": result["selected"],
+            "current": current,
+        }
+
+    def _output_style_select(self, params: Params) -> dict[str, Any]:
+        params.only("threadId", "style")
+        style = params.string("style")
+        # Validate first: an unknown style must fail before it is persisted,
+        # otherwise a typo would poison the shared Claude settings file.
+        thread = self.application.threads.set_output_style(
+            str(params.string("threadId")), style
+        )
+        try:
+            write_output_style_setting(style)
+        except OSError as exc:
+            raise InvalidParams(f"cannot persist output style: {exc}") from exc
+        return {"thread": thread_view(thread), "style": style}
+
     def _skills_list(self, params: Params) -> dict[str, Any]:
         params.only("projectId", "refresh")
         discovery = self.application.skills.list(
@@ -689,6 +753,32 @@ class Dispatcher:
         params.only("pluginId")
         removed = self.application.plugins.remove(str(params.string("pluginId")))
         return {"removed": True, "plugin": plugin_info_view(removed)}
+
+    def _plugins_install(self, params: Params) -> dict[str, Any]:
+        params.only("plugin", "marketplace")
+        discovery = self.application.plugins.install(
+            str(params.string("plugin")),
+            marketplace=params.string("marketplace", required=False),
+        )
+        return self._plugin_discovery_view(discovery)
+
+    def _plugin_marketplaces(self, params: Params) -> dict[str, Any]:
+        params.only()
+        return marketplace_discovery_view(self.application.plugins.marketplaces())
+
+    def _plugin_marketplace_add(self, params: Params) -> dict[str, Any]:
+        params.only("source")
+        discovery = self.application.plugins.add_marketplace(
+            str(params.string("source"))
+        )
+        return marketplace_discovery_view(discovery)
+
+    def _plugin_marketplace_remove(self, params: Params) -> dict[str, Any]:
+        params.only("marketplace")
+        discovery = self.application.plugins.remove_marketplace(
+            str(params.string("marketplace"))
+        )
+        return marketplace_discovery_view(discovery)
 
     @staticmethod
     def _plugin_discovery_view(discovery) -> dict[str, Any]:
@@ -963,6 +1053,11 @@ class Dispatcher:
             "workspacePath",
             "parentThreadId",
             "agentPreset",
+            "additionalDirectories",
+            "allowedTools",
+            "disallowedTools",
+            "appendSystemPrompt",
+            "outputStyle",
         )
         raw_mode = params.string("mode", required=False) or ThreadMode.CODE
         try:
@@ -1011,6 +1106,19 @@ class Dispatcher:
             workspace_path=workspace_path,
             parent_thread_id=params.string("parentThreadId", required=False),
             agent_preset=params.string("agentPreset", required=False),
+            additional_directories=params.string_array(
+                "additionalDirectories", maximum=50
+            ),
+            allowed_tools=params.string_array("allowedTools", maximum=500)
+            if "allowedTools" in params.values
+            else None,
+            disallowed_tools=params.string_array("disallowedTools", maximum=500)
+            if "disallowedTools" in params.values
+            else None,
+            append_system_prompt=params.string(
+                "appendSystemPrompt", required=False, allow_empty=True
+            ),
+            output_style=params.string("outputStyle", required=False),
         )
         return {"thread": thread_view(thread)}
 
@@ -1057,8 +1165,39 @@ class Dispatcher:
         return {}
 
     def _thread_context_compact(self, params: Params) -> dict[str, Any]:
-        params.only("threadId")
-        return self.application.turns.run_compaction(str(params.string("threadId")))
+        params.only("threadId", "instructions")
+        # ``/compact <focus>``: optional extra guidance for the summarizer.
+        # Bounded so a pasted document cannot turn the summary request into
+        # a second conversation; the kernel prompt states it is guidance.
+        raw = params.string("instructions", required=False)
+        instructions = (raw or "").strip()[:4000] or None
+        return self.application.turns.run_compaction(
+            str(params.string("threadId")), instructions
+        )
+
+    def _thread_context_truncate(self, params: Params) -> dict[str, Any]:
+        params.only("threadId", "beforeMessageId")
+        return self.application.turns.truncate_context(
+            str(params.string("threadId")),
+            str(params.string("beforeMessageId")),
+        )
+
+    def _thread_message_edit(self, params: Params) -> dict[str, Any]:
+        params.only("threadId", "itemId", "text")
+        text = params.string("text", allow_empty=True)
+        return self.application.turns.edit_message(
+            str(params.string("threadId")),
+            str(params.string("itemId")),
+            "" if text is None else text,
+        )
+
+    def _thread_checkpoint_restore(self, params: Params) -> dict[str, Any]:
+        params.only("threadId", "snapshotId")
+        self.application.turns.restore_checkpoint(
+            str(params.string("threadId")),
+            str(params.string("snapshotId")),
+        )
+        return {"ok": True}
 
     def _turn_list(self, params: Params) -> dict[str, Any]:
         params.only("threadId", "limit", "offset", "state")
@@ -1462,6 +1601,7 @@ class Dispatcher:
         params.only(
             "threadId",
             "prompt",
+            "images",
             "skills",
             "connectionId",
             "model",
@@ -1472,6 +1612,7 @@ class Dispatcher:
         snapshot = self.application.turns.start(
             str(params.string("threadId")),
             prompt=str(params.string("prompt", allow_empty=True)),
+            images=params.string_array("images", maximum=8),
             message_id=str(params.string("messageId", allow_empty=True)),
             skill_ids=params.string_array(
                 "skills",
@@ -1489,6 +1630,7 @@ class Dispatcher:
         params.only(
             "threadId",
             "prompt",
+            "images",
             "skills",
             "connectionId",
             "model",
@@ -1499,6 +1641,7 @@ class Dispatcher:
         snapshot = self.application.turns.enqueue(
             str(params.string("threadId")),
             prompt=str(params.string("prompt", allow_empty=True)),
+            images=params.string_array("images", maximum=8),
             message_id=str(params.string("messageId", allow_empty=True)),
             skill_ids=params.string_array(
                 "skills",
@@ -1664,6 +1807,71 @@ class Dispatcher:
             message=params.string("message", required=False),
         )
         return {"approval": approval_view(approval)}
+
+    def _userinput_respond(self, params: Params) -> dict[str, Any]:
+        """Answer one pending request_user_input question."""
+        params.only("requestId", "answer")
+        accepted = self.application.user_inputs.respond(
+            str(params.string("requestId")),
+            str(params.string("answer", allow_empty=True)),
+        )
+        if not accepted:
+            raise InvalidParams(
+                "user input request is unknown, answered, or expired"
+            )
+        return {"ok": True}
+
+    def _process_list(self, params: Params) -> dict[str, Any]:
+        params.only("threadId")
+        return {
+            "processes": self.application.processes.list(
+                str(params.string("threadId"))
+            )
+        }
+
+    def _process_adjust_timeout(self, params: Params) -> dict[str, Any]:
+        params.only("threadId", "processId", "deltaMs")
+        info = self.application.processes.adjust(
+            str(params.string("threadId")),
+            str(params.string("processId")),
+            # A delta may shrink the remaining budget, so a negative value is
+            # legal; the bound keeps it within an hour either way.
+            int(params.integer("deltaMs", default=0, minimum=-3_600_000, maximum=3_600_000)),
+        )
+        if info is None:
+            raise InvalidParams("unknown or finished live process")
+        return {"process": info}
+
+    def _process_background(self, params: Params) -> dict[str, Any]:
+        """Promote a running foreground command to a background shell (Ctrl+B)."""
+
+        params.only("threadId", "processId")
+        info = self.application.processes.request_background(
+            str(params.string("threadId")),
+            str(params.string("processId")),
+        )
+        if info is None:
+            raise InvalidParams("unknown or finished live process")
+        return {"process": info}
+
+    def _permission_grant(self, params: Params) -> dict[str, Any]:
+        """Persist one "always allow" rule on the thread's project settings."""
+        params.only("threadId", "tool", "pattern", "action")
+        thread = self.application.threads.read(str(params.string("threadId")))
+        tool = str(params.string("tool")).strip()
+        pattern = str(params.string("pattern"))
+        action = str(params.string("action", required=False) or "allow").lower()
+        if not tool:
+            raise InvalidParams("tool must not be empty")
+        if action not in {"allow", "ask", "deny"}:
+            raise InvalidParams("action must be allow, ask, or deny")
+        patch = {"security": {"permissions": {tool: {pattern: action}}}}
+        settings = self.application.settings.update(
+            patch,
+            scope="project",
+            project_id=thread.project_id,
+        )
+        return {"settings": settings}
 
     def _event_replay(self, params: Params) -> dict[str, Any]:
         params.only("threadId", "after", "limit", "through")

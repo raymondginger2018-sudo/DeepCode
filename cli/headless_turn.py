@@ -59,6 +59,7 @@ def run_headless_turn(
         default_permission_mode=PermissionMode.DEFAULT,
         streaming=False,
         max_iterations=options.max_iterations,
+        additional_directories=options.additional_directories,
     )
     application = DeepCodeApplication.open(
         session_factory=factory,
@@ -109,6 +110,7 @@ def run_headless_turn(
                 access_preset_override=options.access_preset,
                 workspace_path=requested_workspace,
                 agent_preset=options.agent_preset,
+                additional_directories=options.additional_directories,
             )
         else:
             session_id = options.resume_id.strip()

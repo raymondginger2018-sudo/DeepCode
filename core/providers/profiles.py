@@ -13,7 +13,10 @@ from typing import TYPE_CHECKING, Any
 from core.config import ConfigError, ManualModelConfig, enforce_provider_egress
 from core.domain.execution_profile import ExecutionProfile, ExecutionSelection
 from core.providers.base import GenerationSettings, LLMProvider
-from core.providers.catalog import resolve_model_info
+from core.providers.catalog import (
+    resolve_generation_max_tokens,
+    resolve_model_info,
+)
 from core.providers.credentials import CredentialStore
 from core.providers.protocol_config import ProviderCompat, protocol_adapter
 from core.providers.reasoning import (
@@ -216,7 +219,10 @@ class ConnectionResolver:
             max_output_tokens = entry.max_output_tokens or max_output_tokens
         if published_context_window < 1 or max_output_tokens < 1:
             raise ConfigError(f"Invalid model limits for '{model}'")
-        max_tokens = min(settings.max_tokens, max_output_tokens)
+        max_tokens = min(
+            resolve_generation_max_tokens(settings.max_tokens, model),
+            max_output_tokens,
+        )
         context_window = published_context_window
         if normalized.context_window is not None:
             if normalized.context_window > published_context_window:
@@ -224,11 +230,17 @@ class ConnectionResolver:
                     f"Context window cap {normalized.context_window} exceeds "
                     f"the published {published_context_window} token window for '{model}'"
                 )
-            if normalized.context_window <= max_tokens:
+            # An explicitly pinned budget that does not fit under the cap is a
+            # contradiction the user must resolve. An automatic budget simply
+            # yields to the cap: the cap is the tighter promise.
+            if settings.max_tokens is not None and (
+                normalized.context_window <= max_tokens
+            ):
                 raise ConfigError(
                     f"Context window cap must exceed the {max_tokens} token "
                     "generation limit"
                 )
+            max_tokens = min(max_tokens, max(1, normalized.context_window - 1))
             context_window = normalized.context_window
         capabilities = reasoning_capabilities or infer_reasoning_capabilities(
             model,
@@ -302,9 +314,12 @@ class ConnectionResolver:
             config_revision=self.connection_revision(connection),
             protocol=connection.protocol,
             provider_revision=revision,
+            # A manual declaration wins; otherwise the built-in catalog's
+            # verified claim (text-only vs text+image) flows through so the
+            # provider can refuse a doomed image request before sending it.
             input_modalities=tuple(entry.input_modalities)
             if entry is not None and entry.input_modalities is not None
-            else None,
+            else info.input_modalities,
             tool_calling=entry.tool_calling if entry is not None else None,
             reasoning_supported=reasoning_supported,
         )

@@ -81,6 +81,28 @@ def add_workspace_trust_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_additional_directory_argument(parser: argparse.ArgumentParser) -> None:
+    """Add Claude Code's ``--add-dir``: writable roots beyond the workspace.
+
+    Values are persisted on the Session so a resume keeps the same fence;
+    ``permissions.additionalDirectories`` in the Claude settings files is the
+    equivalent that needs no flag.
+    """
+
+    parser.add_argument(
+        "--add-dir",
+        dest="additional_directories",
+        action="append",
+        default=[],
+        metavar="DIR",
+        help=(
+            "Allow file writes inside DIR beyond the workspace (repeatable). "
+            "Equivalent to Claude Code's --add-dir and the "
+            "permissions.additionalDirectories setting."
+        ),
+    )
+
+
 def add_permission_mode_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--permission-mode",
@@ -110,6 +132,7 @@ def parse_access_preset(value: str | None) -> ExecutionAccessPreset | None:
 
 __all__ = [
     "add_access_preset_argument",
+    "add_additional_directory_argument",
     "add_permission_mode_argument",
     "add_reasoning_effort_argument",
     "add_workspace_trust_argument",

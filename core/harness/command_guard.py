@@ -123,6 +123,28 @@ def _is_disk_write(cmd: str, args: list[str]) -> bool:
     return False
 
 
+def _is_windows_destructive_delete(cmd: str, args: list[str]) -> bool:
+    """Catch recursive cmd.exe deletion and explicit PowerShell removals."""
+
+    if cmd in {"del", "erase", "rd", "rmdir"}:
+        return any(arg.lower() == "/s" for arg in args)
+    return cmd in {"remove-item", "format-volume"}
+
+
+def _is_git_clean(cmd: str, args: list[str]) -> bool:
+    """A forced git clean removes ignored and untracked files."""
+
+    if cmd != "git":
+        return False
+    lowered = [arg.lower() for arg in args]
+    if "clean" not in lowered[:3]:
+        return False
+    return any(
+        arg.startswith("-") and any(letter in arg[1:] for letter in "fdx")
+        for arg in lowered
+    )
+
+
 # Programs that run the rest of their argv as another command, each with the
 # options that take a separate value, so the value is not mistaken for the
 # command. ``timeout`` also takes a duration before it. ``sudo`` is refused on
@@ -163,6 +185,8 @@ _COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
 # Shells whose ``-c`` argument is a script of its own, screened like a command
 # line up to this many levels deep.
 _SHELLS = frozenset({"bash", "sh", "zsh", "dash"})
+_CMD_SHELLS = frozenset({"cmd", "cmd.exe"})
+_POWERSHELLS = frozenset({"powershell", "powershell.exe", "pwsh", "pwsh.exe"})
 _SHELL_OPTION_VALUES = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
 _MAX_SHELL_NESTING = 4
 
@@ -234,6 +258,33 @@ def _shell_script(tokens: list[str]) -> str | None:
     return args[0] if reads_script and args else None
 
 
+def _cmd_script(tokens: list[str]) -> str | None:
+    """The command after cmd.exe's /c or /k switch."""
+
+    if _program(tokens[0]) not in _CMD_SHELLS:
+        return None
+    args = tokens[1:]
+    for index, arg in enumerate(args):
+        if arg.lower() in {"/c", "/k"} and index + 1 < len(args):
+            return " ".join(args[index + 1 :])
+    return None
+
+
+def _powershell_script(tokens: list[str]) -> str | None:
+    """The script after PowerShell's -Command switch."""
+
+    if _program(tokens[0]) not in _POWERSHELLS:
+        return None
+    args = tokens[1:]
+    for index, arg in enumerate(args):
+        lowered = arg.lower()
+        if lowered in {"-command", "-c"} and index + 1 < len(args):
+            return " ".join(args[index + 1 :])
+        if lowered.startswith("-command:") and arg.partition(":")[2]:
+            return arg.partition(":")[2]
+    return None
+
+
 def _command_argvs(command: str) -> list[list[str]]:
     """The argv of each simple command, split on unquoted control operators."""
 
@@ -265,6 +316,10 @@ def _command_argvs(command: str) -> list[list[str]]:
 def _classify(cmd: str, args: list[str]) -> str | None:
     if _is_recursive_force_rm(cmd, args):
         return "recursive force remove (rm -rf)"
+    if _is_windows_destructive_delete(cmd, args):
+        return f"recursive or forced Windows delete ({cmd})"
+    if _is_git_clean(cmd, args):
+        return "discard untracked and ignored files (git clean)"
     if _is_reckless_chmod(cmd, args):
         return "world-writable permissions (chmod 777)"
     if _is_disk_write(cmd, args):
@@ -301,7 +356,11 @@ def _screen_command(command: str, *, depth: int) -> str | None:
         tokens = _unwrap(tokens)
         if not tokens or tokens[0].lower().endswith(_SCRIPT_SUFFIXES):
             continue
-        script = _shell_script(tokens)
+        script = (
+            _shell_script(tokens)
+            or _cmd_script(tokens)
+            or _powershell_script(tokens)
+        )
         if script is not None:
             if depth < _MAX_SHELL_NESTING:
                 reason = _screen_command(script, depth=depth + 1)

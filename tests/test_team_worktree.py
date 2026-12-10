@@ -254,3 +254,58 @@ def test_isolated_agent_commits_do_not_enter_a_nested_repository(tmp_path):
 
     assert result.clean, result.detail
     assert not ran.exists(), ran.read_text()
+
+
+def test_merge_reports_base_paths_before_writing(tmp_path):
+    """The code-undo hook sees the BASE originals, not the worker's state."""
+    m = _mgr(tmp_path)
+    (m.base / "a.py").write_text("A = 0\n")
+    wt = Path(m.create("w1"))
+    (wt / "a.py").write_text("A = 1\n")
+    (wt / "b.py").write_text("B = 1\n")
+
+    seen = {}
+
+    def before(paths):
+        seen["names"] = {Path(p).name for p in paths}
+        seen["a"] = (m.base / "a.py").read_text()
+        seen["b_exists"] = (m.base / "b.py").exists()
+
+    r = m.merge("w1", before_merge=before)
+    assert r.clean
+    assert seen["names"] == {"a.py", "b.py"}
+    assert seen["a"] == "A = 0\n"  # captured before the merge overwrote it
+    assert seen["b_exists"] is False  # a file that did not exist before
+    assert (m.base / "a.py").read_text() == "A = 1\n"
+    m.cleanup_all()
+
+
+def test_merge_survives_a_failing_before_merge_hook(tmp_path):
+    m = _mgr(tmp_path)
+    wt = Path(m.create("w1"))
+    (wt / "a.py").write_text("A = 1\n")
+
+    def boom(_paths):
+        raise RuntimeError("capture backend down")
+
+    r = m.merge("w1", before_merge=boom)
+    assert r.clean  # undo is an observer; its failure never blocks the merge
+    assert (m.base / "a.py").read_text() == "A = 1\n"
+    m.cleanup_all()
+
+
+def test_merge_hook_lists_both_sides_of_a_rename(tmp_path):
+    """Undo must restore the old path too — a rename is a delete plus an add."""
+    m = _mgr(tmp_path)
+    (m.base / "old.py").write_text("VALUE = 1\n")
+    wt = Path(m.create("w1"))
+    (wt / "old.py").rename(wt / "new.py")
+    seen = {}
+
+    def before(paths):
+        seen["names"] = {Path(p).name for p in paths}
+
+    r = m.merge("w1", before_merge=before)
+    assert r.clean
+    assert seen["names"] == {"old.py", "new.py"}
+    m.cleanup_all()

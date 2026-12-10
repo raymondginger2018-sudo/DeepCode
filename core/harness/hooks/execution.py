@@ -49,6 +49,9 @@ class HandlerDecision:
     block_reason: str | None = None
     additional_context: str | None = None
     updated_input: dict[str, Any] | None = None
+    # PreToolUse: ask the human even when the permission engine would allow it.
+    ask: bool = False
+    ask_reason: str | None = None
     permission: str | None = None  # PermissionRequest: "allow" | "deny"
     system_message: str | None = None
     invalid_reason: str | None = None
@@ -56,9 +59,18 @@ class HandlerDecision:
 
 
 def _default_shell() -> list[str]:
-    if os.name == "nt":  # pragma: no cover - posix CI
-        comspec = os.environ.get("COMSPEC", "cmd.exe")
-        return [comspec, "/C"]
+    if os.name == "nt":
+        # Hook commands follow the POSIX exit-code protocol (``echo ... >&2;
+        # exit 2``), so run them under the same resolved Git-bash the Bash tool
+        # uses. cmd.exe cannot run them. Falling back to COMSPEC keeps hooks
+        # working (in cmd syntax) on a machine without Git for Windows.
+        try:
+            from core.harness.sandbox import default_shell
+
+            return [default_shell(), "-lc"]
+        except FileNotFoundError:
+            comspec = os.environ.get("COMSPEC", "cmd.exe")
+            return [comspec, "/C"]
     shell = os.environ.get("SHELL", "/bin/sh")
     return [shell, "-lc"]
 
@@ -198,8 +210,15 @@ def _decode_pre_tool_use(obj: dict) -> HandlerDecision:
             if isinstance(updated, dict):
                 dec.updated_input = updated
         elif permission == "ask":
+            dec.ask = True
+            dec.ask_reason = (
+                _trimmed_reason(hs.get("permissionDecisionReason"))
+                or _trimmed_reason(obj.get("reason"))
+                or "requires approval by PreToolUse hook"
+            )
+        else:
             dec.invalid_reason = (
-                "PreToolUse hook returned unsupported permissionDecision:ask"
+                f"PreToolUse hook returned unknown permissionDecision:{permission!r}"
             )
     else:
         # Legacy contract: top-level decision:block + reason.
@@ -254,6 +273,7 @@ _DECODERS = {
     "SubagentStop": lambda o: _block_from_decision(o, "SubagentStop"),
     "SessionStart": _decode_additional_context_only,
     "SessionEnd": _decode_additional_context_only,
+    "Notification": _decode_additional_context_only,
     "SubagentStart": _decode_additional_context_only,
     "PreCompact": lambda o: _block_from_decision(o, "PreCompact"),
     "PermissionRequest": _decode_permission_request,

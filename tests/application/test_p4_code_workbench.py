@@ -142,7 +142,9 @@ def test_file_tree_read_and_optimistic_edit_stay_inside_workspace(
     outside.mkdir()
     (workspace / "src").mkdir()
     source = workspace / "src" / "main.py"
-    source.write_text("answer = 41\n", encoding="utf-8")
+    # Bytes, not write_text: text mode turns "\n" into "\r\n" on Windows
+    # and file/read returns the file byte-faithfully.
+    source.write_bytes(b"answer = 41\n")
     (outside / "secret.txt").write_text("secret", encoding="utf-8")
     (workspace / "escape").symlink_to(outside, target_is_directory=True)
     application, thread_id = _application(tmp_path, workspace)

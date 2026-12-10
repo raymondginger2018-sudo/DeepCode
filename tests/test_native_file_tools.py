@@ -179,6 +179,51 @@ async def test_write_outside_workspace_refused(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_write_additional_directory_widens_fence_only(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    w = WriteTool(str(ws), additional_directories=(str(shared),))
+    inside = await w.execute(
+        file_path=str(shared / "notes.md"), content="shared"
+    )
+    assert "Wrote" in inside
+    assert (shared / "notes.md").read_text() == "shared"
+    # Anything not on the list stays fenced.
+    outside = await w.execute(file_path="../escape.txt", content="leak")
+    assert outside.startswith("Error: refusing to write outside")
+    assert not (tmp_path / "escape.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_edit_additional_directory_allows_nested_file(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    shared = tmp_path / "shared"
+    nested = shared / "pkg"
+    nested.mkdir(parents=True)
+    target = nested / "mod.py"
+    target.write_text("value = 1\n")
+    e = EditTool(str(ws), additional_directories=(str(shared),))
+    out = await e.execute(
+        file_path=str(target), old_string="value = 1", new_string="value = 2"
+    )
+    assert "Edited" in out
+    assert target.read_text() == "value = 2\n"
+
+
+def test_default_coding_tools_passes_additional_directories(tmp_path):
+    registry = default_coding_tools(
+        str(tmp_path), additional_directories=(str(tmp_path / "shared"),)
+    )
+    for name in ("write", "edit", "apply_patch", "notebook_edit"):
+        tool = registry.get(name)
+        assert tool is not None
+        assert tool._extra_roots == (str(tmp_path / "shared"),)
+
+
+@pytest.mark.asyncio
 async def test_edit_outside_workspace_refused(tmp_path):
     ws = tmp_path / "ws"
     ws.mkdir()
@@ -228,13 +273,19 @@ def test_default_coding_tools_registry(tmp_path):
         "write",
         "edit",
         "apply_patch",
+        "notebook_edit",
         "bash",
+        "bash_output",
+        "bash_kill",
+        "run_steps",
         "grep",
         "glob",
         "memory",
         "skill",
         "update_plan",
         "web_fetch",
+        "web_search",
+        "recall_tool_result",
     }
     assert set(reg.tool_names) == expected
     # schemas self-generate from the tool classes (single source of truth)

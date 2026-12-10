@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.agent_runtime.processes import hidden_console_kwargs
 from core.platform_compat import normalize_stdio_command
 
 
@@ -120,6 +121,7 @@ def run_verification(
         stderr=subprocess.PIPE,
         env=environment,
         start_new_session=os.name != "nt",
+        **hidden_console_kwargs(),
     )
     stdout_raw, stderr_raw, timed_out, truncated = _capture(process, timeout_seconds)
     return VerificationResult(

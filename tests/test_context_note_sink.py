@@ -26,6 +26,7 @@ from core.agent_runtime.injections import (
     UserSteer,
 )
 from core.agent_runtime.runner import AgentRunner, AgentRunSpec
+from core.agent_runtime.runtime import output_limit_exhausted_message
 from core.agent_runtime.tools.base import Tool, tool_parameters
 from core.agent_runtime.tools.registry import ToolRegistry
 from core.providers.base import LLMResponse, ToolCallRequest
@@ -260,6 +261,99 @@ def test_length_recovery_prompt_is_reported() -> None:
     )
     assert result.error is None
     assert [source for source, _ in notes] == ["length_recovery"]
+
+
+def test_truncated_tool_call_gets_chunking_recovery_not_empty_retry() -> None:
+    """A tool call cut off by the output limit never ran. The recovery note
+    must say so and ask for smaller calls — the generic empty retry
+    regenerates the same oversized call (seen: 12k→24k→25k-char writes)."""
+
+    notes: list[tuple[str, str]] = []
+
+    class _TruncatedToolCallProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_default_model(self) -> str:
+            return "fake-model"
+
+        async def chat_with_retry(self, **kwargs: Any) -> LLMResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="call-1",
+                            name="probe",
+                            arguments={"pattern": "x" * 25_000},
+                        )
+                    ],
+                    finish_reason="length",
+                )
+            return LLMResponse(content="done", finish_reason="stop")
+
+    provider = _TruncatedToolCallProvider()
+    result = asyncio.run(
+        AgentRunner(provider).run(
+            _spec(provider, context_note_sink=lambda c, s: notes.append((s, c)))
+        )
+    )
+    assert result.error is None
+    assert result.final_content == "done"
+    assert provider.calls == 2
+    assert [source for source, _ in notes] == ["length_recovery"]
+    content = notes[0][1]
+    assert "cut off" in content
+    assert "did not run" in content
+    assert "smaller tool calls" in content
+
+
+def test_always_truncating_provider_stops_after_bounded_calls() -> None:
+    """No infinite loop: three recoveries, then one tool-free finalization.
+
+    The final text names the limit and the knob (Claude Code surfaces the
+    API's own max-output error here) instead of the generic fallback.
+    """
+
+    notes: list[tuple[str, str]] = []
+
+    class _AlwaysTruncatingProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_default_model(self) -> str:
+            return "fake-model"
+
+        async def chat_with_retry(self, **kwargs: Any) -> LLMResponse:
+            self.calls += 1
+            return LLMResponse(
+                content="",
+                tool_calls=[
+                    ToolCallRequest(
+                        id=f"call-{self.calls}",
+                        name="probe",
+                        arguments={"pattern": "x" * 25_000},
+                    )
+                ],
+                finish_reason="length",
+            )
+
+    provider = _AlwaysTruncatingProvider()
+    result = asyncio.run(
+        AgentRunner(provider).run(
+            _spec(provider, context_note_sink=lambda c, s: notes.append((s, c)))
+        )
+    )
+    # Three guided recoveries, the exhausted-truncation response, then the
+    # finalization pass — unguided empty retries are skipped because they
+    # would truncate identically.
+    assert provider.calls == 5
+    assert [source for source, _ in notes] == ["length_recovery"] * 3
+    assert result.final_content == output_limit_exhausted_message()
+    assert "output limit" in result.final_content
+    assert "DEEPCODE_MAX_OUTPUT_TOKENS" in result.final_content
+    assert result.stop_reason == "empty_final_response"
 
 
 def test_sink_failure_never_aborts_the_run() -> None:

@@ -120,7 +120,10 @@ def _render_tool_result_reference(
         f"Preview:\n{preview}"
     )
     if truncated_preview:
-        result += "\n...\n(Read the saved file if you need the full output.)"
+        result += (
+            "\n...\n(For the full output, call recall_tool_result with the "
+            "path above.)"
+        )
     return result
 
 
@@ -440,9 +443,25 @@ def estimate_prompt_tokens_chain(
 CONTEXT_NOTE_KEY = "context_note"
 
 
-def user_message(text: str, *, context_note: str | None = None) -> dict[str, Any]:
-    """A user-role history entry, marked when ``context_note`` names its source."""
-    message: dict[str, Any] = {"role": "user", "content": text}
+def user_message(
+    text: str,
+    *,
+    context_note: str | None = None,
+    images: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """A user-role history entry, marked when ``context_note`` names its source.
+
+    ``images`` are image URLs (data: or http:). They become OpenAI-style
+    content parts so multimodal providers receive text and images in one user
+    message.
+    """
+    content: Any = text
+    if images:
+        content = [{"type": "text", "text": text}]
+        content.extend(
+            {"type": "image_url", "image_url": {"url": url}} for url in images
+        )
+    message: dict[str, Any] = {"role": "user", "content": content}
     if context_note:
         message[CONTEXT_NOTE_KEY] = context_note
     return message

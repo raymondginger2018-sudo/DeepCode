@@ -14,9 +14,13 @@ between-worker isolation. Pure git plumbing; no agent, no LLM.
 from __future__ import annotations
 
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from loguru import logger
+
+from core.agent_runtime.processes import hidden_console_kwargs
 from core.safe_git import MovedWorkTreeError, safe_git_options
 
 _GIT_IDENTITY = (
@@ -96,6 +100,7 @@ class WorktreeManager:
             capture_output=True,
             text=True,
             timeout=120,
+            **hidden_console_kwargs(),
         )
 
     def _git_ok(
@@ -191,17 +196,30 @@ class WorktreeManager:
         )
         return True
 
-    def merge(self, worker_id: str) -> MergeResult:
+    def merge(
+        self,
+        worker_id: str,
+        before_merge: Callable[[list[str]], None] | None = None,
+    ) -> MergeResult:
         """Merge a worker's branch into the base; detect conflicts.
 
         Commits the worker's working changes first, then does a real 3-way
         merge into the base. On conflict the merge is aborted and the
         conflicting files are reported — nothing is clobbered.
+
+        ``before_merge`` receives the ABSOLUTE BASE paths this merge is about
+        to write, before git touches them — the hook code undo uses to
+        snapshot originals that a worker's throwaway worktree would otherwise
+        make unrecoverable. A merge that later fails leaves at most redundant
+        backups of unchanged files, never a wrong restore.
         """
         branch = self._branches.get(worker_id, _BRANCH_PREFIX + worker_id)
         changed = self.commit_worker(worker_id)
         if not changed:
             return MergeResult(worker_id, clean=True, detail="no changes to merge")
+
+        if before_merge is not None:
+            self._notify_before_merge(branch, before_merge)
 
         merge = self._git(
             *_GIT_IDENTITY,
@@ -234,6 +252,33 @@ class WorktreeManager:
             "merge failed",
         )
         return MergeResult(worker_id, clean=False, detail=f"merge blocked: {reason}")
+
+    def _notify_before_merge(
+        self, branch: str, callback: Callable[[list[str]], None]
+    ) -> None:
+        """Hand ``callback`` the base paths the branch changes.
+
+        ``-z`` keeps non-ASCII filenames verbatim (the default path quoting
+        would hand the callback a literal quoted string); ``--no-renames``
+        lists BOTH sides of a rename, so undo also restores the old path. The
+        callback's own failure must not block a merge — undo is an observer.
+        """
+        listing = self._git(
+            "diff", "--name-only", "--no-renames", "-z", "HEAD", branch
+        )
+        if listing.returncode != 0:
+            return
+        paths = [
+            str(self.base / name)
+            for name in listing.stdout.split("\0")
+            if name.strip()
+        ]
+        if not paths:
+            return
+        try:
+            callback(paths)
+        except Exception:  # noqa: BLE001 - capture must not block the merge
+            logger.exception("before_merge callback failed for {}", branch)
 
     def cleanup(self, worker_id: str) -> None:
         """Remove a worker's worktree (best-effort)."""

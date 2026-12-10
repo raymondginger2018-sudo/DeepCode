@@ -10,3 +10,11 @@ SKILLS_CHANGED = "skills.changed"
 PLUGINS_CHANGED = "plugins.changed"
 MCP_CHANGED = "mcp.changed"
 SETTINGS_CHANGED = "settings.changed"
+# The agent's request_user_input tool is waiting on a person.
+USERINPUT_REQUESTED = "userinput.requested"
+USERINPUT_RESOLVED = "userinput.resolved"
+# Live bash subprocesses owned by a Turn.
+PROCESS_STARTED = "process.started"
+PROCESS_OUTPUT = "process.output"
+PROCESS_UPDATED = "process.updated"
+PROCESS_EXITED = "process.exited"

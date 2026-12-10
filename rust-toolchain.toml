@@ -1,4 +1,11 @@
 [toolchain]
-channel = "stable"
+# 钉在 1.99.0 而非 "stable"：Rust 1.100.0 在 x86_64-pc-windows-gnu 目标上让
+# tauri-build 的构建脚本以 `os error 3`（PATH_NOT_FOUND）失败。实测 A/B ——
+# 1.100 = EXIT 101，1.99 = EXIT 0，同一份代码同一台机器。
+# CI 用 MSVC 目标，碰不到这条（所以 CI 在 1.100 下仍绿）。
+# 解除条件：cargo/tauri-build 修掉该回归后，改回 "stable" 并重跑
+#   cd desktop/src-tauri && cargo check
+# 依据：.deepcode/skills/deepcode-repair 模式 64（2026-11-21）。
+channel = "1.99.0"
 profile = "minimal"
 components = ["clippy", "rustfmt"]

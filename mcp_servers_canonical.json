@@ -229,6 +229,37 @@
         "-y",
         "context-mode@1.0.169"
       ]
+    },
+    "codegraph": {
+      "command": "codegraph",
+      "args": [
+        "serve",
+        "--mcp",
+        "--no-telemetry"
+      ]
+    },
+    "lightrag-mcp": {
+      "command": "C:/deepcode/.venv/Scripts/python.exe",
+      "args": [
+        "C:/deepcode/core/mcp_servers/lightrag_mcp_server.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+        "_comment": "LightRAG local KG bridge; service at 127.0.0.1:9621 (start-lightrag.ps1)"
+      }
+    },
+    "mgp-mcp": {
+      "command": "C:/deepcode/.venv/Scripts/python.exe",
+      "args": [
+        "C:/deepcode/core/mcp_servers/mgp_mcp_server.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+        "MGP_BASE_URL": "http://127.0.0.1:8080",
+        "_comment": "MGP governed-memory bridge; gateway at 127.0.0.1:8080 (tools/mgp/start-mgp.ps1)"
+      }
     }
   }
 }

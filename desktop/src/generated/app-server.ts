@@ -49,11 +49,11 @@ export type ThreadMode = "code" | "paper" | "brief" | "review" | "goal";
 export type ExecutionAccessPreset = "ask" | "read_only" | "full_access";
 export type ExecutionPermissionMode = "default" | "plan" | "full_auto" | "accept_edits" | "auto" | "bypass";
 export type ApprovalDecision = "approved_once" | "approved_session" | "denied";
+export type ThreadStatus = "idle" | "running" | "waiting" | "failed" | "archived";
 export type AutomationStatus = "enabled" | "paused" | "retired";
 export type AutomationTrigger = "manual" | "scheduled";
 export type AutomationRunStatus =
   "queued" | "running" | "waiting" | "blocked" | "completed" | "failed" | "interrupted" | "skipped";
-export type ThreadStatus = "idle" | "running" | "waiting" | "failed" | "archived";
 export type TurnStatus = "queued" | "running" | "waiting_approval" | "completed" | "failed" | "interrupted";
 export type GoalStatus = "active" | "paused" | "blocked" | "budget_limited" | "complete";
 export type ItemKind =
@@ -107,6 +107,8 @@ export interface MethodParams {
   "provider/test": ProviderTestParams;
   "provider/discover": ProviderDiscoverParams;
   "model/list": ModelListParams;
+  "output-style/list"?: OutputStyleListParams;
+  "output-style/select"?: OutputStyleSelectParams;
   "preset/list": PresetListParams;
   "preset/current": PresetCurrentParams;
   "preset/select": PresetSelectParams;
@@ -120,6 +122,10 @@ export interface MethodParams {
   "plugins/add": PluginAddParams;
   "plugins/set-enabled": PluginSetEnabledParams;
   "plugins/remove": PluginIdentityParams;
+  "plugins/install"?: PluginInstallParams;
+  "plugins/marketplaces"?: EmptyParams;
+  "plugins/marketplace/add"?: MarketplaceAddParams;
+  "plugins/marketplace/remove"?: MarketplaceRemoveParams;
   "hooks/list": ProjectReadParams;
   "hooks/approve": HookApproveParams;
   "mcp/list": OptionalProjectParams;
@@ -202,6 +208,14 @@ export interface MethodParams {
   "provider/logout": ProviderLogoutParams;
   "dictation/status": OptionalProjectParams;
   "dictation/transcribe": DictationTranscribeParams;
+  "thread/context/truncate": ThreadContextTruncateParams;
+  "thread/message/edit": ThreadMessageEditParams;
+  "thread/checkpoint/restore": ThreadCheckpointRestoreParams;
+  "userinput/respond": UserInputRespondParams;
+  "process/list": ProcessListParams;
+  "process/adjust-timeout": ProcessAdjustTimeoutParams;
+  "process/background"?: ProcessBackgroundParams;
+  "permission/grant": PermissionGrantParams;
 }
 export interface InitializeParams {
   protocolVersion: "1.0";
@@ -314,6 +328,14 @@ export interface ModelListParams {
   projectId?: string;
   refresh?: boolean;
 }
+export interface OutputStyleListParams {
+  projectId: string;
+  threadId?: string;
+}
+export interface OutputStyleSelectParams {
+  threadId: string;
+  style: string;
+}
 export interface PresetListParams {
   projectId: string;
 }
@@ -352,6 +374,16 @@ export interface PluginSetEnabledParams {
 }
 export interface PluginIdentityParams {
   pluginId: string;
+}
+export interface PluginInstallParams {
+  plugin: string;
+  marketplace?: string;
+}
+export interface MarketplaceAddParams {
+  source: string;
+}
+export interface MarketplaceRemoveParams {
+  marketplace: string;
 }
 export interface HookApproveParams {
   projectId: string;
@@ -853,6 +885,41 @@ export interface DictationTranscribeParams {
   language?: string | null;
   projectId?: string;
 }
+export interface ThreadContextTruncateParams {
+  threadId: string;
+  beforeMessageId: string;
+}
+export interface ThreadMessageEditParams {
+  threadId: string;
+  itemId: string;
+  text: string;
+}
+export interface ThreadCheckpointRestoreParams {
+  threadId: string;
+  snapshotId: string;
+}
+export interface UserInputRespondParams {
+  requestId: string;
+  answer: string;
+}
+export interface ProcessListParams {
+  threadId: string;
+}
+export interface ProcessAdjustTimeoutParams {
+  threadId: string;
+  processId: string;
+  deltaMs?: number;
+}
+export interface ProcessBackgroundParams {
+  threadId: string;
+  processId: string;
+}
+export interface PermissionGrantParams {
+  threadId: string;
+  tool: string;
+  pattern: string;
+  action?: "allow" | "ask" | "deny";
+}
 export interface MethodResults {
   initialize: InitializeResult;
   shutdown: {
@@ -898,6 +965,11 @@ export interface MethodResults {
   "preset/list": PresetListResult;
   "preset/current": PresetCurrentResult;
   "preset/select": PresetSelectResult;
+  "output-style/list": OutputStyleCatalogResult;
+  "output-style/select": {
+    thread: Thread;
+    style: string;
+  };
   "skills/list": SkillCatalogResult;
   "skill/read": {
     skill: SkillDetail;
@@ -913,6 +985,10 @@ export interface MethodResults {
   "plugins/list": PluginCatalogResult;
   "plugins/add": PluginCatalogResult;
   "plugins/set-enabled": PluginCatalogResult;
+  "plugins/install": PluginCatalogResult;
+  "plugins/marketplaces": MarketplaceDiscoveryResult;
+  "plugins/marketplace/add": MarketplaceDiscoveryResult;
+  "plugins/marketplace/remove": MarketplaceDiscoveryResult;
   "plugins/remove": {
     removed: boolean;
     plugin: PluginInfo;
@@ -1349,6 +1425,41 @@ export interface PresetCurrentResult {
 export interface PresetSelectResult {
   agentPreset: string | null;
 }
+export interface OutputStyleCatalogResult {
+  styles: OutputStyleInfo[];
+  selected: string;
+  current: string;
+}
+export interface OutputStyleInfo {
+  name: string;
+  description: string;
+  keepCodingInstructions: boolean;
+  source: string;
+}
+export interface Thread {
+  id: string;
+  projectId: string;
+  parentThreadId: string | null;
+  title: string;
+  mode: ThreadMode;
+  status: ThreadStatus;
+  model: string | null;
+  connectionId: string | null;
+  reasoningEffort: string | null;
+  /**
+   * Optional Session cap for future Turns. Null uses the model's published window.
+   */
+  contextWindow: number | null;
+  /**
+   * Session override. Null inherits the effective Settings default.
+   */
+  accessPresetOverride: ExecutionAccessPreset | null;
+  workspacePath: string;
+  worktreePath: string | null;
+  createdAt: string;
+  updatedAt: string;
+  archivedAt: string | null;
+}
 export interface SkillCatalogResult {
   skills: SkillInfo[];
   warnings: string[];
@@ -1453,6 +1564,25 @@ export interface PluginDiagnostic {
   message: string;
   component: "skills" | "mcp" | null;
   resource: string | null;
+}
+export interface MarketplaceDiscoveryResult {
+  marketplaces: MarketplaceInfo[];
+}
+export interface MarketplaceInfo {
+  name: string;
+  path: string;
+  owner: string | null;
+  plugins: MarketplacePluginInfo[];
+  diagnostics: string[];
+  error: string | null;
+}
+export interface MarketplacePluginInfo {
+  name: string;
+  description: string;
+  version: string | null;
+  source: string;
+  path: string | null;
+  error: string | null;
 }
 export interface HookCatalogResult {
   hooks: HookInfo[];
@@ -1627,30 +1757,6 @@ export interface AutomationRun {
   updatedAt: string;
   startedAt: string | null;
   completedAt: string | null;
-}
-export interface Thread {
-  id: string;
-  projectId: string;
-  parentThreadId: string | null;
-  title: string;
-  mode: ThreadMode;
-  status: ThreadStatus;
-  model: string | null;
-  connectionId: string | null;
-  reasoningEffort: string | null;
-  /**
-   * Optional Session cap for future Turns. Null uses the model's published window.
-   */
-  contextWindow: number | null;
-  /**
-   * Session override. Null inherits the effective Settings default.
-   */
-  accessPresetOverride: ExecutionAccessPreset | null;
-  workspacePath: string;
-  worktreePath: string | null;
-  createdAt: string;
-  updatedAt: string;
-  archivedAt: string | null;
 }
 export interface Turn {
   id: string;

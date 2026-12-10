@@ -26,7 +26,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-PRUNE_MARKER = "\n\n[... tool result middle pruned ...]\n\n"
+# Kept deliberately short: callers may configure small thresholds, and
+# ``head + marker + tail`` must stay under the threshold for the pass to
+# converge. The recall tool's own description carries the long form.
+PRUNE_MARKER = "\n\n[... middle pruned; see recall_tool_result ...]\n\n"
 
 
 @dataclass(frozen=True, slots=True)

@@ -414,6 +414,11 @@ export class BrowserRuntime implements ClientRuntime {
     params: MethodParams[M],
   ): Promise<MethodResults[M]> {
     // Freeze the caller's intent once, before any response can be lost.
+    // The JSON round-trip is deliberate, not a shortcut: these params go out
+    // as JSON-RPC on the wire, so anything JSON would drop (functions, DOM
+    // nodes, undefined) has to be dropped here too. structuredClone keeps
+    // those and throws DataCloneError on some of them, which would turn a
+    // tolerated input into a failed request on every call. Do not swap it.
     const original = JSON.parse(JSON.stringify(params)) as MethodParams[M];
     const policy = this.state.serverInfo?.capabilities.requestRetry;
     const key = policy?.keyedMethods[method];

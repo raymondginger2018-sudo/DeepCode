@@ -35,12 +35,14 @@ sys.path.insert(
 
 from pathlib import Path
 
+from rich.cells import cell_len
 from rich.console import Console
 from rich.markup import escape
 
 from cli.config_errors import format_config_error
 from cli.execution_options import (
     add_access_preset_argument,
+    add_additional_directory_argument,
     add_reasoning_effort_argument,
     add_workspace_trust_argument,
     parse_access_preset,
@@ -51,12 +53,12 @@ from cli.project_trust import (
     set_project_trusted,
 )
 from cli.thread_client import ThreadClient
-from cli.tui import approval_view, commands, theme
+from cli.tui import approval_view, commands, custom_commands, mcp_view, theme
 from cli.tui.goal_controller import TuiGoalController
 from cli.tui.input import InputInterrupted, InputReader, expand_file_refs
 from cli.tui.renderer import EventRenderer
 from cli.tui.session_bridge import SessionBridge
-from cli.tui.text import effort_label
+from cli.tui.text import compact_count, effort_label, fit_head
 from core.application.errors import ApplicationError
 from core.config import ConfigError
 from core.domain.approval import ApprovalStatus
@@ -65,6 +67,7 @@ from core.domain.execution_security import ExecutionAccessPreset
 from core.domain.message_provenance import GoalPrompt, goal_prompt
 from core.domain.project import Project, TrustState
 from core.file_lock import FileLease
+from core.providers.catalog import context_window_for
 from core.providers.reasoning import normalize_reasoning_effort
 from core.sessions.transcript import is_compaction_checkpoint, is_context_note
 
@@ -90,6 +93,19 @@ _GOAL_PROMPT_LABELS = {
 }
 
 
+def _next_access_preset(
+    current: ExecutionAccessPreset | None,
+) -> ExecutionAccessPreset:
+    """Shift+Tab's cycle: ask ⇄ plan. Full access only ever de-escalates."""
+    if current is ExecutionAccessPreset.READ_ONLY:
+        return ExecutionAccessPreset.ASK
+    if current is ExecutionAccessPreset.ASK:
+        return ExecutionAccessPreset.READ_ONLY
+    if current is ExecutionAccessPreset.FULL_ACCESS:
+        return ExecutionAccessPreset.ASK
+    return ExecutionAccessPreset.READ_ONLY
+
+
 class TuiApp:
     """State + REPL loop; slash commands drive it via the public methods."""
 
@@ -105,21 +121,30 @@ class TuiApp:
         access_preset: ExecutionAccessPreset | None = None,
         resume_id: str | None = None,
         shared_service: bool = True,
+        additional_directories: tuple[str, ...] = (),
     ) -> None:
         self.workspace = os.path.abspath(workspace)
+        self.additional_directories = tuple(additional_directories)
         self.max_iterations = max_iterations
         # emoji=False: rich would turn ":x:" in "root:x:0" into an emoji.
         # Everything this console prints is content, never emoji shortcodes.
         self.console = Console(emoji=False)
         self.renderer = EventRenderer(self.console, workspace=self.workspace)
+        # Shift+Tab's target while its service call is in flight: the status
+        # line shows the choice immediately and falls back to the store once
+        # the commit lands.
+        self._pending_access: ExecutionAccessPreset | None = None
+        self._access_task: asyncio.Task | None = None
+        self._access_lock: asyncio.Lock | None = None
         self.reader = InputReader(
             self.workspace,
-            status_provider=self.renderer.status_fragments,
+            status_provider=self._status_fragments,
             toggle_transcript=self.renderer.cycle_transcript_mode,
             activity_probe=self.renderer.is_working,
             prompt_provider=lambda: theme.prompt_fragments(
                 approval=self.renderer.approval_hint is not None
             ),
+            cycle_access=self.cycle_access,
         )
         self._exit_requested = False
         self._external_refresh_task: asyncio.Task | None = None
@@ -164,6 +189,7 @@ class TuiApp:
             trust_workspace=trust_workspace,
             resume_id=resume_id,
             event_sink=self.renderer.on_event,
+            additional_directories=self.additional_directories,
         )
         if access_preset is not None:
             self.thread_client.set_access_preset(access_preset)
@@ -216,12 +242,14 @@ class TuiApp:
         self.goal_controller.close()
         self.selected_skill_ids.clear()
         self._sync_thread_state()
+        self._reset_status_gauge()
 
     def resume_conversation(self, session_id: str) -> int:
         self.thread_client.resume(session_id)
         self.goal_controller.close()
         self.selected_skill_ids.clear()
         self._sync_thread_state()
+        self._reset_status_gauge()
         stored = self.bridge.store.get_session(self.thread_client.session_id)
         return len(stored.messages) if stored is not None else 0
 
@@ -313,22 +341,35 @@ class TuiApp:
         self._requested_model = profile.model_id
         self._requested_reasoning_effort = effort
 
+    def reasoning_capabilities(
+        self,
+        model_id: str,
+        *,
+        connection_id: str | None = None,
+    ):
+        """The route's reasoning controls, offline.
+
+        Snapshot-first through the LLM service — the same source an actual
+        Turn resolves its capabilities from, so the picker never advertises
+        a ladder the switch would reject. ``None`` means no reasoning mode;
+        an empty ``supported_efforts`` means "reasoning exists, levels
+        unpublished" (the Auto/Off surface).
+        """
+        return self.thread_client.llm.model_reasoning(
+            connection_id or self.thread_client.execution_profile.connection_id,
+            model_id,
+            project_id=self.thread_client.project.id,
+        )
+
     def reasoning_options(
         self,
         model_id: str,
         *,
         connection_id: str | None = None,
     ) -> tuple[str, ...]:
-        """Published effort levels for one route, offline.
-
-        Snapshot-first through the LLM service — the same source an actual
-        Turn resolves its capabilities from, so the picker never advertises
-        a ladder the switch would reject.
-        """
-        capabilities = self.thread_client.llm.model_reasoning(
-            connection_id or self.thread_client.execution_profile.connection_id,
-            model_id,
-            project_id=self.thread_client.project.id,
+        """Published effort levels for one route (empty when unpublished)."""
+        capabilities = self.reasoning_capabilities(
+            model_id, connection_id=connection_id
         )
         if capabilities is None:
             return ()
@@ -491,6 +532,104 @@ class TuiApp:
             "their frozen access."
         )
 
+    # -- status line and Shift+Tab -----------------------------------------
+
+    def _reset_status_gauge(self) -> None:
+        self.renderer.last_input_tokens = 0
+        self._pending_access = None
+
+    def _access_preset_for_display(self) -> ExecutionAccessPreset | None:
+        return self._pending_access or self.thread_client.access_preset_override
+
+    def _access_label(self) -> str:
+        override = self._access_preset_for_display()
+        return {
+            ExecutionAccessPreset.READ_ONLY: "plan",
+            ExecutionAccessPreset.FULL_ACCESS: "full access",
+            ExecutionAccessPreset.ASK: "ask",
+        }.get(override, "inherit")
+
+    def _context_usage_label(self) -> str:
+        """The latest request's input tokens against the window's budget."""
+        try:
+            limit = self._requested_context_window or context_window_for(self.model)
+        except Exception:  # noqa: BLE001 - a gauge must never break the prompt
+            return ""
+        used = self.renderer.last_input_tokens
+        if used:
+            return f"{compact_count(used)}/{compact_count(limit)}"
+        return f"ctx {compact_count(limit)}"
+
+    def _status_fragments(self) -> list[tuple[str, str]]:
+        """The renderer's status line, plus a second line of Session facts.
+
+        prompt_toolkit's bottom-toolbar window is ``height=Dimension(min=1)``
+        with ``dont_extend_height``, so it grows to the content: a real
+        second line, not a clipped one.
+        """
+        fragments = list(self.renderer.status_fragments())
+        footer = self._footer_fragments()
+        if footer:
+            fragments.append(("", "\n"))
+            fragments.extend(footer)
+        return fragments
+
+    def _footer_fragments(self) -> list[tuple[str, str]]:
+        """Model, effort, access, context, and the key grammar — one line.
+
+        Right to left is the priority: hints go first, then the context
+        gauge, the access word and the effort, and the model is kept until
+        there is no room left for anything.
+        """
+        segments = [
+            segment
+            for segment in (
+                str(self.model),
+                f"effort {effort_label(self.requested_reasoning_effort)}",
+                self._access_label(),
+                self._context_usage_label(),
+            )
+            if segment
+        ]
+        if self.renderer.approval_hint is None:
+            # While an approval waits the answer keys are the grammar.
+            segments.extend(["Enter send", "/ commands", "@ files", "Ctrl+O detail"])
+        width = max(20, self.console.width - 2)
+        while len(segments) > 1 and cell_len(" · ".join(segments)) > width:
+            segments.pop()
+        text = " · ".join(segments)
+        if cell_len(text) > width:
+            text = fit_head(text, width)
+        return [(theme.STATUS_DETAIL_PTK, f" {text} ")]
+
+    def cycle_access(self) -> None:
+        """Shift+Tab: plan/ask for the next Turn, never an escalation."""
+        preset = _next_access_preset(self._access_preset_for_display())
+        # Show the choice on the next repaint, then commit it off the key
+        # path: the service hop is a round trip and must not stall typing.
+        self._pending_access = preset
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.thread_client.set_access_preset(preset)
+            self._pending_access = None
+            self.reader.refresh()
+            return
+        self._access_task = loop.create_task(self._commit_access(preset))
+
+    async def _commit_access(self, preset: ExecutionAccessPreset) -> None:
+        if self._access_lock is None:
+            self._access_lock = asyncio.Lock()
+        async with self._access_lock:
+            try:
+                await asyncio.to_thread(self.thread_client.set_access_preset, preset)
+            except Exception as exc:  # noqa: BLE001 - report, keep the prompt
+                self._print_status(f"Access change failed: {exc}")
+            finally:
+                if self._pending_access is preset:
+                    self._pending_access = None
+                self.reader.refresh()
+
     def set_transcript_mode(self, mode: str) -> str:
         selected = self.renderer.set_transcript_mode(mode)
         return f"transcript mode: {selected.value}"
@@ -515,6 +654,7 @@ class TuiApp:
     def clear_conversation(self) -> None:
         self.goal_controller.close()
         self.thread_client.clear_context()
+        self._reset_status_gauge()
         if self.reader.interactive:
             self.console.clear()
 
@@ -712,7 +852,48 @@ class TuiApp:
             )
         return "\n".join(lines)
 
-    async def manage_mcp(self, args: str) -> str:
+    async def _mcp_rows(self) -> list[mcp_view.McpRow]:
+        inventory = await asyncio.to_thread(
+            self.thread_client.mcp.list,
+            self.thread_client.project.id,
+        )
+        return mcp_view.mcp_rows(inventory)
+
+    async def _probe_mcp_server(self, name: str) -> str:
+        """One live connection test, in lessweb's reconnect sense."""
+        result = await asyncio.to_thread(
+            self.thread_client.mcp.probe,
+            name,
+            project_id=self.thread_client.project.id,
+        )
+        if result.ok:
+            return (
+                f"{name}: connected — {result.tool_count} tools, "
+                f"{result.resource_count} resources, {result.prompt_count} prompts"
+            )
+        return f"{name}: {result.error or 'connection failed'}"
+
+    async def show_mcp_status(self) -> str | None:
+        """Interactive ``/mcp``: the status list over a fresh inventory.
+
+        ``mcp/list`` is a service round trip, so it runs off the loop; the
+        view itself is the same inline prompt_toolkit application the model
+        picker uses (the prompt has already returned by the time a slash
+        command runs). ``t`` in the view probes a server and reloads the
+        inventory, so the row shows the real connection result.
+        """
+        try:
+            rows = await self._mcp_rows()
+        except (ApplicationError, OSError, ValueError) as exc:
+            return f"MCP error: {exc}"
+        await mcp_view.McpStatusView(
+            rows,
+            tester=self._probe_mcp_server,
+            reloader=self._mcp_rows,
+        ).run()
+        return None
+
+    async def manage_mcp(self, args: str) -> str | None:
         action, _, target = args.strip().partition(" ")
         action = action.casefold()
         target = target.strip()
@@ -723,6 +904,8 @@ class TuiApp:
             "enable <name> | disable <name> | remove <name>]"
         )
         if not action or action == "list":
+            if self.reader.interactive:
+                return await self.show_mcp_status()
             return self.list_mcp_servers()
         if action == "help":
             return usage
@@ -1368,10 +1551,23 @@ class TuiApp:
 
     async def _handle_line(self, text: str) -> None:
         if text.startswith("/"):
-            status = await commands.dispatch(self, text)
-            if status:
-                self._print_status(status)
-            return
+            name = text[1:].split(None, 1)[0] if text[1:].strip() else ""
+            expanded = None
+            if name.lower() not in commands.REGISTRY:
+                expanded = custom_commands.expand_command(
+                    text,
+                    self.workspace,
+                    trusted=bool(
+                        getattr(self.thread_client, "project_trusted", False)
+                    ),
+                )
+            if expanded is None:
+                status = await commands.dispatch(self, text)
+                if status:
+                    self._print_status(status)
+                return
+            # A custom command is a prompt template: send the expanded body.
+            text = expanded
         approval_status = self._respond_to_pending_approval(text)
         if approval_status is not None:
             self._print_status(approval_status)
@@ -1448,8 +1644,11 @@ class TuiApp:
 
 def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
     parser = argparse.ArgumentParser(
-        prog="deepcode",
-        description="Interactive DeepCode coding agent (multi-turn TUI).",
+        prog="deepcode tui",
+        description=(
+            "Interactive DeepCode coding agent (multi-turn TUI). "
+            "Bare `deepcode` opens the INK client; this is the classic surface."
+        ),
     )
     parser.add_argument("--workspace", "-w", default=os.getcwd())
     parser.add_argument("--model", "-m", default=None)
@@ -1457,6 +1656,7 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
     add_reasoning_effort_argument(parser)
     add_access_preset_argument(parser)
     add_workspace_trust_argument(parser)
+    add_additional_directory_argument(parser)
     parser.add_argument("--resume", "-r", default=None, help="Session ID to resume.")
     parser.set_defaults(max_iterations=None)
     if not shared_service:
@@ -1490,6 +1690,7 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
             access_preset=parse_access_preset(args.access),
             resume_id=args.resume,
             shared_service=shared_service,
+            additional_directories=tuple(args.additional_directories),
         )
     except ConfigError as exc:
         print(format_config_error(exc), file=sys.stderr)

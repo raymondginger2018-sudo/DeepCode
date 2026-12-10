@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import stat
 import sys
 import textwrap
@@ -41,9 +42,12 @@ from core.harness.agents.external_backend import (
 def _fake_cli(tmp_path: Path, filename: str, body: str) -> str:
     """An executable fake CLI; ``body`` sees ``args``, ``task``, and ``out``
     (the last-message path when present in argv, else '')."""
-    script = tmp_path / filename
+    # Windows cannot spawn a shebang script (CreateProcess needs an image), so
+    # there the fake CLI is a .py run by the current interpreter — see
+    # _point_backend_at, which prepends sys.executable to the child's argv.
+    script = tmp_path / (filename + ".py" if os.name == "nt" else filename)
     script.write_text(
-        "#!/usr/bin/env python3\n"
+        ("" if os.name == "nt" else "#!/usr/bin/env python3\n")
         + textwrap.dedent(
             """\
             import os, sys
@@ -57,11 +61,40 @@ def _fake_cli(tmp_path: Path, filename: str, body: str) -> str:
         + textwrap.dedent(body),
         encoding="utf-8",
     )
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    if os.name != "nt":
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
     return str(script)
 
 
+class _PythonScriptCli:
+    """One CLI's contract with ``sys.executable <script>`` as the child."""
+
+    def __init__(self, base, script: Path) -> None:
+        self._base = base
+        self._script = script
+        self.name = base.name
+        self.executable = base.executable
+
+    def argv(self, answer_path: Path) -> list[str]:
+        return [str(self._script), *self._base.argv(answer_path)]
+
+    def accept(self, returncode: int, stdout: bytes, stderr: bytes, answer_path: Path):
+        return self._base.accept(returncode, stdout, stderr, answer_path)
+
+
 def _point_backend_at(monkeypatch: pytest.MonkeyPatch, executable: str) -> None:
+    if os.name == "nt":
+        from core.harness.agents import external_backend
+
+        script = Path(executable)
+        for base in external_backend.BACKENDS.values():
+            monkeypatch.setitem(
+                external_backend.BACKENDS, base.name, _PythonScriptCli(base, script)
+            )
+        monkeypatch.setattr(
+            external_backend, "resolve_executable", lambda cli: sys.executable
+        )
+        return
     monkeypatch.setattr(
         "core.harness.agents.external_backend.resolve_executable",
         lambda cli: executable,
@@ -358,10 +391,7 @@ def test_send_message_refused_for_external_backend(
             """,
         )
         monkeypatch.setattr("shutil.which", lambda _: exe)
-        monkeypatch.setattr(
-            "core.harness.agents.external_backend.resolve_executable",
-            lambda cli: exe,
-        )
+        _point_backend_at(monkeypatch, exe)
         monkeypatch.setattr(
             "core.harness.agents.external_backend.home_config_path",
             lambda: tmp_path / "absent-config.json",

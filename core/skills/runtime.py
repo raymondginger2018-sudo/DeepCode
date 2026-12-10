@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from contextvars import ContextVar, Token
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core.skills.capabilities import SkillCapabilityResolver
@@ -38,6 +38,7 @@ from core.skills.provider import (
     SkillSearchRequest,
     SkillSearchResult,
 )
+from core.unicode_guard import strip_instruction_chars
 
 MAX_SKILLS_PER_TURN = 8
 MAX_INJECTED_SKILL_CHARS = 48_000
@@ -109,6 +110,34 @@ class SkillTurnContext:
         if self.on_invocation is not None:
             self.on_invocation(invocation)
         return invocation, True
+
+
+def _without_invisible_instructions(result: SkillReadResult) -> SkillReadResult:
+    """Strip invisible instruction carriers from a package resource.
+
+    SKILL.md is sanitized by the parser; reference files are read on demand and
+    would otherwise reach the model raw. Same rule, same boundary.
+    """
+    cleaned, removed = strip_instruction_chars(result.contents)
+    if not removed:
+        return result
+    return replace(result, contents=cleaned)
+
+
+def _without_invisible_search(result: SkillSearchResult) -> SkillSearchResult:
+    """Strip invisible instruction carriers from search titles and snippets."""
+    changed = False
+    matches: list[SkillSearchMatch] = []
+    for match in result.matches:
+        title, title_removed = strip_instruction_chars(match.title)
+        snippet, snippet_removed = strip_instruction_chars(match.snippet)
+        if title_removed or snippet_removed:
+            changed = True
+            match = replace(match, title=title, snippet=snippet)
+        matches.append(match)
+    if not changed:
+        return result
+    return replace(result, matches=tuple(matches))
 
 
 class SkillRuntime:
@@ -210,7 +239,7 @@ class SkillRuntime:
             raise SkillResolutionError(
                 f"Skill changed after catalog discovery: {entry.name}"
             )
-        return result
+        return _without_invisible_instructions(result)
 
     def search_package_resources(
         self,
@@ -222,12 +251,14 @@ class SkillRuntime:
         entry = self._current_entry(entry)
         if not 1 <= limit <= 100:
             raise ValueError("Skill search limit must be between 1 and 100")
-        return self._active_providers().search(
+        return _without_invisible_search(
+            self._active_providers().search(
             SkillSearchRequest(
                 authority=entry.authority,
                 package=entry.package_id,
                 query=query,
                 limit=limit,
+            )
             )
         )
 
@@ -273,8 +304,10 @@ class SkillRuntime:
                     matches.append(match)
                     seen.add(match.reference)
                 if len(matches) >= limit:
-                    return SkillSearchResult(tuple(matches))
-        return SkillSearchResult(tuple(matches))
+                    return _without_invisible_search(
+                        SkillSearchResult(tuple(matches))
+                    )
+        return _without_invisible_search(SkillSearchResult(tuple(matches)))
 
     def begin_turn(
         self,

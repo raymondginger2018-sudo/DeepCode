@@ -95,6 +95,9 @@ deepcode_config.json.lock
 secrets.json
 credentials.json
 *credentials*.json
+# 本地会话凭据（扫描器按 git ls-files --exclude-standard 取文件，
+# 忽略后不再进 secret-scan，也不会被误提交；与 settings.json / .mcp.json 同待遇）
+login.json
 .env
 .env.*
 

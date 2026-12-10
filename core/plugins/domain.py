@@ -19,6 +19,9 @@ class PluginStatus(StrEnum):
 class PluginComponentKind(StrEnum):
     SKILLS = "skills"
     MCP = "mcp"
+    COMMANDS = "commands"
+    AGENTS = "agents"
+    HOOKS = "hooks"
 
 
 class PluginComponentStatus(StrEnum):

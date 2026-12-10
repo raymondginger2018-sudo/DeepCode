@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 _RELAY_BACKOFF_CAP_SECONDS = 30.0
 DEFAULT_RELAY_POLL_INTERVAL = 0.1
 DEFAULT_RELAY_BATCH_SIZE = 500
+#: A relay stuck in a slow storage call must not wedge whoever closes the
+#: application.  The thread is a daemon and stops publishing the moment
+#: ``_closed`` is set, so abandoning it is safe; it exits when the call returns.
+_RELAY_CLOSE_JOIN_TIMEOUT_SECONDS = 5.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,7 +347,12 @@ class DurableEventRelay:
             thread = self._thread
             self._thread = None
         if thread is not None and thread is not threading.current_thread():
-            thread.join()
+            thread.join(_RELAY_CLOSE_JOIN_TIMEOUT_SECONDS)
+            if thread.is_alive():
+                logger.warning(
+                    "durable event relay still busy after %.0fs; closing without it",
+                    _RELAY_CLOSE_JOIN_TIMEOUT_SECONDS,
+                )
 
     def _initialize_locked(self) -> None:
         if self._initialized:

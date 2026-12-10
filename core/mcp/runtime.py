@@ -45,6 +45,8 @@ class McpServerRuntimeStatus:
     state: str
     tool_count: int
     error: str | None = None
+    # Model-visible tool names for this server, for inventory displays.
+    tool_names: tuple[str, ...] = ()
 
 
 class _ActivateMcpServerTool(Tool):
@@ -469,6 +471,7 @@ class McpSessionRuntime:
             server.source.value,
             "ready",
             exposed_count,
+            tool_names=tools,
         )
         return server_tools
 

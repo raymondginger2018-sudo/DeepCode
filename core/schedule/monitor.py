@@ -20,7 +20,10 @@ Design principles (derived from Hermes cron/monitor.py):
 
 Boundaries: a monitored URL passes the same public-host policy as the web
 tools (no loopback/private addresses, http(s) only); a monitored script passes
-the destructive-command screen; the state store lives under the DeepCode home
+the destructive-command screen and the platform sandbox wrapper, with network
+disabled when the backend can enforce it. Scripts remain trusted operator
+configuration, especially on Windows where the Job Object does not fence
+writes. The state store lives under the DeepCode home
 (``deepcode_home()/state/monitor.sqlite3``) and is user-private.
 
 Usage::
@@ -49,6 +52,7 @@ import argparse
 import asyncio
 import hashlib
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -57,8 +61,10 @@ from datetime import UTC, datetime
 from difflib import unified_diff
 from pathlib import Path
 
+from core.agent_runtime.processes import hidden_console_kwargs
 from core.config import deepcode_home
 from core.harness.command_guard import screen_command
+from core.harness.sandbox import build_exec_command
 from core.network.safe_http import (
     ResponseTooLargeError,
     SafeHttpClient,
@@ -162,23 +168,38 @@ def _run_monitor_script(script: str) -> tuple[str, str]:
     """Execute a shell script; returns ``(stdout, '')`` on success.
 
     Non-zero exit and timeouts are reported as errors (not changes).
-    stdout is capped at ``SNAPSHOT_MAX_BYTES``. The script is operator
-    configuration, but it still passes the destructive-command screen.
+    stdout is capped at ``SNAPSHOT_MAX_BYTES``. The script is trusted operator
+    configuration, but it still passes the destructive-command screen and the
+    platform sandbox wrapper.
     """
     blocked = screen_command(script)
     if blocked:
         return "", f"Script refused: {blocked}"
     try:
-        proc = subprocess.run(
-            script,
-            shell=True,
-            capture_output=True,
-            text=True,
-            timeout=SCRIPT_TIMEOUT_SECONDS,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
+        wrapped = build_exec_command(
+            command=script,
+            workspace=Path.cwd(),
+            allow_network=False,
+            enabled=True,
+            shell=os.environ.get("ComSpec"),
         )
+        child = dict(os.environ)
+        child.update(wrapped.extra_env)
+        try:
+            proc = subprocess.run(
+                wrapped.argv,
+                shell=False,
+                capture_output=True,
+                text=True,
+                timeout=SCRIPT_TIMEOUT_SECONDS,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+                env=child,
+                **hidden_console_kwargs(),
+            )
+        finally:
+            wrapped.cleanup()
         if proc.returncode != 0:
             tail = (proc.stderr or "")[:500]
             return "", f"Script exit code {proc.returncode}: {tail}"

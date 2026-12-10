@@ -127,6 +127,15 @@ def wrap_text(text: Text, width: int) -> list[Text]:
     return lines
 
 
+def compact_count(value: int) -> str:
+    """``842`` · ``12.3k`` · ``1.2M`` — a token count at a glance."""
+    if value < 1000:
+        return str(value)
+    if value < 1_000_000:
+        return f"{value / 1000:.1f}k".replace(".0k", "k")
+    return f"{value / 1_000_000:.1f}M".replace(".0M", "M")
+
+
 _EFFORT_LABELS = {"auto": "Auto", "none": "Off", "off": "Off", "xhigh": "Extra high"}
 
 
@@ -193,7 +202,9 @@ def workspace_path(path: str, workspace: str | None) -> str:
         return path
     if path.startswith("./") and len(path) > 2:
         return path[2:]
-    if not path.startswith(("/", "~")):
+    # Absolute on every platform: ``C:\...`` names a location just as ``/...``
+    # does, so it gets the workspace-relative display too.
+    if not (path.startswith(("/", "~")) or Path(path).is_absolute()):
         return path
     candidate = os.path.expanduser(path)
     if workspace:

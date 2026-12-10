@@ -151,6 +151,29 @@ def test_early_failed_read_then_work_completes(monkeypatch, tmp_path) -> None:
     assert len(provider.goal_results()) == 1
 
 
+def test_a_judged_claim_leaves_a_replayable_pin(monkeypatch, tmp_path) -> None:
+    """The configured verifier writes a pin under the (temporary) home."""
+    fixed = "def add(a, b):\n    return a + b\n"
+    goal, _, _provider = _run(
+        monkeypatch,
+        tmp_path,
+        [
+            ("bash", {"command": CHECK}),  # red
+            ("write", {"file_path": "calc.py", "content": fixed}),
+            ("bash", {"command": CHECK}),  # green
+            COMPLETE,
+        ],
+    )
+
+    from core.agent_runtime.evidence_pin import PinLedger
+
+    pins = PinLedger(tmp_path / "home" / "goals" / "evidence_pins.jsonl").read_all()
+    assert len(pins) == 1
+    assert pins[0].goal_id == goal.id
+    assert pins[0].confirmed is True
+    assert pins[0].thread_id
+
+
 def test_get_goal_alone_is_rejected_then_blocked_by_the_verifier(
     monkeypatch, tmp_path
 ) -> None:
@@ -251,11 +274,28 @@ def _verdict(verdict: str, summary: str, *missing: str) -> tuple[str, dict]:
     )
 
 
+def _system_text(request: dict[str, Any]) -> str:
+    """The first message's text, whether it is a string or text blocks.
+
+    The system prompt is split into stable/dynamic text blocks for provider
+    cache hints, so it reaches the provider as a list of parts rather than
+    one string.
+    """
+    content = request["messages"][0].get("content")
+    if isinstance(content, list):
+        return "".join(
+            str(block.get("text", ""))
+            for block in content
+            if isinstance(block, dict)
+        )
+    return str(content or "")
+
+
 def _reviewer_requests(provider: _ScriptedProvider) -> list[dict[str, Any]]:
     return [
         request
         for request in provider.requests
-        if "independent Goal reviewer" in request["messages"][0]["content"]
+        if "independent Goal reviewer" in _system_text(request)
     ]
 
 

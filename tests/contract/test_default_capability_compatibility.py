@@ -22,6 +22,7 @@ _DEFAULT_TOOL_PARAMETERS = {
         "file_path": ("string", True),
         "offset": ("integer", False),
         "limit": ("integer", False),
+        "pages": ("string", False),
     },
     "write": {
         "file_path": ("string", True),
@@ -34,18 +35,49 @@ _DEFAULT_TOOL_PARAMETERS = {
         "replace_all": ("boolean", False),
     },
     "apply_patch": {"patch": ("string", True)},
+    "notebook_edit": {
+        "notebook_path": ("string", True),
+        "edit_mode": ("string", False),
+        "cell_id": ("string", False),
+        "cell_number": ("integer", False),
+        "new_source": ("string", False),
+        "cell_type": ("string", False),
+    },
     "bash": {
         "command": ("string", True),
         "timeout": ("integer", False),
+        "run_in_background": ("boolean", False),
+    },
+    "bash_output": {
+        "shell_id": ("string", True),
+        "filter": ("string", False),
+        "wait_seconds": ("number", False),
+    },
+    "bash_kill": {"shell_id": ("string", True)},
+    "run_steps": {
+        "steps": ("array", True),
+        "stop_on_error": ("boolean", False),
     },
     "grep": {
         "pattern": ("string", True),
         "path": ("string", False),
         "include": ("string", False),
+        "output_mode": ("string", False),
+        "context": ("integer", False),
+        "context_before": ("integer", False),
+        "context_after": ("integer", False),
+        "case_insensitive": ("boolean", False),
+        "head_limit": ("integer", False),
     },
     "glob": {
         "pattern": ("string", True),
         "path": ("string", False),
+    },
+    "recall_tool_result": {
+        "path": ("string", True),
+        "offset": ("integer", False),
+        "limit": ("integer", False),
+        "max_chars": ("integer", False),
     },
     "memory": {
         "action": ("string", True),
@@ -57,13 +89,21 @@ _DEFAULT_TOOL_PARAMETERS = {
         "plan": ("array", True),
     },
     "web_fetch": {"url": ("string", True)},
+    "web_search": {
+        "query": ("string", True),
+        "max_results": ("integer", False),
+    },
 }
 
 
 def test_default_coding_tools_include_the_minimal_web_fetch_contract(
     tmp_path: Path,
 ) -> None:
-    """Every shared Agent surface receives one provider-free URL reader."""
+    """Every shared Agent surface receives the default native tool contract.
+
+    The web pair is still provider-free: one URL reader (``web_fetch``) and one
+    search tool that needs no search-provider key (``web_search``).
+    """
 
     registry = default_coding_tools(tmp_path, skills=())
     definitions = {

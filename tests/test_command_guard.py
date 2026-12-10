@@ -43,6 +43,12 @@ from core.harness.command_guard import screen_command
         "mkfs.ext4 /dev/sda1",  # mkfs variant — old substring bypass
         "reboot",
         "shutdown -h now",
+        "del /s /q C:\\Users",
+        "rmdir /s /q C:\\Users",
+        "cmd /c del /s /q C:\\Users",
+        "powershell -NoProfile -Command Remove-Item -Recurse -Force C:\\Users",
+        "pwsh -Command 'Remove-Item -Recurse -Force C:\\Users'",
+        "git clean -fdx",
         "echo hi && rm -rf /",  # destructive stage inside a sequence
         "ls | rm -rf /",  # destructive stage inside a pipeline
         "cd /tmp; rm -rf build; ls",  # destructive stage in the middle
@@ -66,6 +72,8 @@ def test_blocks_destructive_commands(command):
         "dd if=input.bin count=1",  # dd reading only, no of=
         "python train.py",
         'git commit -m "drop the -rf flag from docs"',
+        "git clean -n",
+        "powershell -NoProfile -Command Get-ChildItem C:\\Users",
         "ls && echo done",  # benign sequence
         "make && make install",  # benign sequence
         "echo a | grep b | wc -l",  # benign pipeline

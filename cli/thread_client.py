@@ -33,6 +33,8 @@ class HeadlessTurnOptions:
     access_preset: ExecutionAccessPreset | None = None
     agent_preset: str | None = None
     permission_mode: ExecutionPermissionMode | None = None
+    # Claude Code ``--add-dir``: extra writable roots for this Session.
+    additional_directories: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

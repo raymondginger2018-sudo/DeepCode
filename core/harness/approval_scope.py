@@ -37,13 +37,14 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from core.harness.permissions import (
+    SCOPE_KEY_PREFIXES,
     is_file_edit_tool,
     is_shell_tool,
     shell_command_symlink_alias,
 )
 
-_PREFIX = "cmd:"  # program (+ subcommand): any arguments
-_EXACT = "cmd="  # this exact command text
+# Shared with the rule engine's persistent "always allow" patterns.
+_PREFIX, _EXACT = SCOPE_KEY_PREFIXES  # program (+ subcommand) / this exact text
 _EDITS_IN = "edits:"  # any file inside this workspace
 _EDIT_PATH = "edit:"  # this one file
 _EXACT_CALL = "call:"  # this exact tool call (arguments hashed)
@@ -235,7 +236,7 @@ _SEPARATORS = frozenset({"{", "}", "!"})
 _OPAQUE = ("`", "$(", "<(", ">(", "<<")
 _HARMLESS_TARGETS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr"})
 _ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-_PATH_ARGUMENT_KEYS = ("file_path", "path", "filename", "target")
+_PATH_ARGUMENT_KEYS = ("file_path", "notebook_path", "path", "filename", "target")
 _PATCH_PATH = re.compile(
     r"^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$", re.MULTILINE
 )
@@ -367,6 +368,38 @@ def command_keys(command: str) -> tuple[str, ...]:
         if key is not None and key not in keys:
             keys.append(key)
     return tuple(keys) or whole
+
+
+def simple_commands(text: str) -> tuple[tuple[str, ...], ...] | None:
+    """The words of each simple command in ``text``, or ``None`` when unsafe.
+
+    Used by the Claude-settings compatibility layer, which must decide a
+    command rule against *each* part of a compound line. ``None`` means the
+    line cannot be split confidently - command substitution, process
+    substitution, a here-document, an unbalanced quote, or a reserved-word
+    construct - and a prefix allow rule must then refuse it. Redirection-only
+    segments (``> file``) are returned as their own tokens so a command-prefix
+    allow rule does not silently cover them.
+    """
+
+    stripped = text.strip()
+    if not stripped:
+        return ()
+    if any(marker in stripped for marker in _OPAQUE):
+        return None
+    try:
+        segments = _segments(stripped)
+    except ValueError:
+        return None
+    result: list[tuple[str, ...]] = []
+    for words, raw, _writes_file in segments:
+        if words and words[0] in _RESERVED:
+            return None
+        if words:
+            result.append(tuple(words))
+        elif raw:
+            result.append(tuple(raw))
+    return tuple(result)
 
 
 def _tokens(text: str) -> list[str]:

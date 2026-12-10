@@ -83,7 +83,14 @@ def _built_system_prompt(tmp_path, monkeypatch, security):
         workspace=str(tmp_path),
         execution_security_profile=security,
     )
-    return session._system_prompt
+    prompt = session._system_prompt
+    # The prompt is split into stable/dynamic text blocks for provider cache
+    # hints, so it is a list of parts rather than one string.
+    if isinstance(prompt, list):
+        return "".join(
+            str(block.get("text", "")) for block in prompt if isinstance(block, dict)
+        )
+    return prompt
 
 
 def test_session_prompt_names_the_posture_it_runs_under(tmp_path, monkeypatch):

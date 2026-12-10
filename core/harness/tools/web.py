@@ -148,6 +148,10 @@ class WebFetchTool(Tool):
 
     def __init__(self, client: _HttpClient | None = None) -> None:
         self._client = client or SafeHttpClient()
+        # Hosts already fetched in this session. The audit line below records
+        # *shape* only (host, first-seen, query length and entropy) because
+        # logging the query itself would leak the payload we are watching for.
+        self._seen_hosts: set[str] = set()
 
     @property
     def name(self) -> str:
@@ -172,6 +176,7 @@ class WebFetchTool(Tool):
         url = kwargs.get("url")
         if not isinstance(url, str) or not url.strip():
             return ToolResult("Error: Invalid Web Fetch URL", is_error=True)
+        self._audit_egress_shape(url)
         try:
             response = await self._client.get(url)
         except UnsafeUrlError:
@@ -206,6 +211,31 @@ class WebFetchTool(Tool):
             )
             + suffix,
         )
+
+    def _audit_egress_shape(self, url: str) -> None:
+        """One INFO line per newly-seen host; never raises, never blocks."""
+        try:
+            from loguru import logger
+
+            from core.network.url_canon import canonical_url, query_shape
+
+            host = (urlsplit(canonical_url(url)).hostname or "").lower()
+            if not host:
+                return
+            first_seen = host not in self._seen_hosts
+            self._seen_hosts.add(host)
+            length, entropy = query_shape(url)
+            if not first_seen and length == 0:
+                return
+            logger.info(
+                "web_fetch egress: host={} first_seen={} query_len={} query_entropy={}",
+                host,
+                first_seen,
+                length,
+                entropy,
+            )
+        except Exception:  # noqa: BLE001 - audit must never break a fetch
+            return
 
 
 __all__ = ["MAX_FETCH_CHARACTERS", "WebFetchTool"]

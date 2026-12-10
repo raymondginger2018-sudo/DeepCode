@@ -23,6 +23,7 @@ so it gets no delegation tools and cannot recurse.
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import uuid
 from dataclasses import dataclass, field
@@ -147,8 +148,16 @@ class AgentControl:
         runtime_input_sink: TurnInputSink | None = None,
         context_note_sink: Any | None = None,
         transcript_sink: Any | None = None,
+        # The parent Turn's per-file checkpoint capture. A non-isolated child
+        # shares the workspace, so its file tools feed the same snapshot; an
+        # isolated child's worktree is snapshotted in the base right before
+        # the merge lands (see _capture_merge_base).
+        checkpoint_capture: Any | None = None,
         project_trusted: bool = False,
         project_hook_approval: Any | None = None,
+        # Widened write fence inherited from the parent Session
+        # (permissions.additionalDirectories / --add-dir).
+        additional_directories: tuple[str, ...] = (),
     ) -> None:
         self._workspace = workspace
         self._model = model
@@ -165,9 +174,12 @@ class AgentControl:
         self._context_note_sink = context_note_sink
         # Per-child transcript writer (see _dump_transcript); host-provided.
         self._transcript_sink = transcript_sink
+        # Parent-Turn code-undo capture (see the constructor argument).
+        self._checkpoint_capture = checkpoint_capture
         self._project_trusted = project_trusted
         # Sub-agents run the parent's project hooks under the same approval.
         self._project_hook_approval = project_hook_approval
+        self._additional_directories = tuple(additional_directories)
         self._local_runtime_id = f"local-agent-runtime-{uuid.uuid4().hex}"
         self._agents: dict[str, SubAgent] = {}
         self._seq = 0
@@ -490,7 +502,9 @@ class AgentControl:
                 else:
                     if worktree is not None:
                         async with self._git_lock:
-                            merge = worktree.merge(sub.id)
+                            merge = worktree.merge(
+                                sub.id, before_merge=self._capture_merge_base
+                            )
                         result = self._describe_merge(merge, result)
                     sub.completed_turns += 1
                     sub.result = result
@@ -531,6 +545,22 @@ class AgentControl:
         except OSError:
             pass
 
+    def _capture_merge_base(self, paths: list[str]) -> None:
+        """Snapshot the base files an isolated child is about to overwrite.
+
+        Called by the worktree merge right before git writes the child's
+        branch into the base. The paths are BASE paths on purpose: the child's
+        worktree is transient, so snapshots of it could never be restored.
+        """
+        capture = self._checkpoint_capture
+        if capture is None:
+            return
+        for path in paths:
+            try:
+                capture(path)
+            except Exception:  # noqa: BLE001 - undo must not block the merge
+                logger.exception("sub-agent checkpoint capture failed: {}", path)
+
     async def _run_isolated(self, sub: SubAgent) -> str:
         """One-shot isolated run (external backends; natives use _converse)."""
         from core.team.worktree import WorktreeManager
@@ -542,7 +572,7 @@ class AgentControl:
         try:
             summary = await self._run_task_in(sub, tree)
             async with self._git_lock:
-                merge = wt.merge(sub.id)
+                merge = wt.merge(sub.id, before_merge=self._capture_merge_base)
         finally:
             async with self._git_lock:
                 wt.cleanup(sub.id)
@@ -595,6 +625,21 @@ class AgentControl:
             def tool_filter(names: tuple[str, ...]) -> tuple[str, ...]:
                 return tuple(n for n in names if n in allowed)
 
+        # A child on the shared workspace writes through the parent Turn's
+        # capture directly. An isolated child writes into a throwaway
+        # worktree, where per-write snapshots could never be restored; its
+        # merged files are captured in the BASE by _capture_merge_base.
+        checkpoint_capture = None
+        if self._checkpoint_capture is not None:
+            try:
+                shared = os.path.realpath(workspace) == os.path.realpath(
+                    self._workspace
+                )
+            except (OSError, ValueError):
+                shared = False
+            if shared:
+                checkpoint_capture = self._checkpoint_capture
+
         session, _model, _engine = build_agent_session(
             workspace=workspace,
             model=self._model,
@@ -611,8 +656,10 @@ class AgentControl:
             ),
             execution_security_profile=self._execution_security_profile,
             runtime=self._runtime,
+            checkpoint_capture=checkpoint_capture,
             project_trusted=self._project_trusted,
             project_hook_approval=self._project_hook_approval,
+            additional_directories=self._additional_directories,
             extra_tools=extra_tools,
             tool_filter=tool_filter,
         )

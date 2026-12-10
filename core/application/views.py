@@ -206,6 +206,38 @@ def plugin_diagnostic_view(diagnostic) -> dict[str, Any]:
     }
 
 
+def marketplace_plugin_view(entry) -> dict[str, Any]:
+    return {
+        "name": entry.name,
+        "description": entry.description,
+        "version": entry.version,
+        "source": entry.source,
+        "path": entry.path,
+        "error": entry.error,
+    }
+
+
+def marketplace_info_view(marketplace) -> dict[str, Any]:
+    return {
+        "name": marketplace.name,
+        "path": marketplace.path,
+        "owner": marketplace.owner,
+        "plugins": [
+            marketplace_plugin_view(entry) for entry in marketplace.plugins
+        ],
+        "diagnostics": list(marketplace.diagnostics),
+        "error": marketplace.error,
+    }
+
+
+def marketplace_discovery_view(discovery) -> dict[str, Any]:
+    return {
+        "marketplaces": [
+            marketplace_info_view(item) for item in discovery.marketplaces
+        ]
+    }
+
+
 def hook_info_view(hook) -> dict[str, Any]:
     return {
         "eventName": hook.event_name,
@@ -273,6 +305,7 @@ def mcp_server_view(server) -> dict[str, Any]:
         "toolCount": server.tool_count,
         "resourceCount": server.resource_count,
         "promptCount": server.prompt_count,
+        "tools": list(getattr(server, "tool_names", ())),
     }
 
 

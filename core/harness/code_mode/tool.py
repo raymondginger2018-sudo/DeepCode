@@ -151,18 +151,23 @@ class CodeModeTool(Tool):
             "tools": [{"name": s.name, "params": s.params} for s in self._api],
         }
 
-        wrapped = build_exec_command(
-            argv=script_command(_RUNNER),
-            workspace=self._workspace,
-            allow_network=False,
-            enabled=self._sandbox_enabled,
-        )
         try:
-            return await self._run(wrapped.argv, init)
+            wrapped = build_exec_command(
+                argv=script_command(_RUNNER),
+                workspace=self._workspace,
+                allow_network=False,
+                enabled=self._sandbox_enabled,
+            )
+        except OSError as exc:
+            return f"Error: could not start code-mode runtime: {exc}"
+        try:
+            return await self._run(wrapped.argv, init, dict(wrapped.extra_env))
         finally:
             wrapped.cleanup()
 
-    async def _run(self, argv: list[str], init: dict) -> str:
+    async def _run(
+        self, argv: list[str], init: dict, extra_env: dict[str, str] | None = None
+    ) -> str:
         try:
             proc = await start_process_group(
                 *argv,
@@ -172,8 +177,9 @@ class CodeModeTool(Tool):
                 cwd=self._workspace,
                 # Never DeepCode's own model keys or PYTHONPATH; with
                 # DEEPCODE_BASH_SCRUB_ENV=1 no credential-shaped variable
-                # either (see env_sanitize.child_env).
-                env=child_env(),
+                # either (see env_sanitize.child_env). The sandbox's own
+                # variables (the Windows egress proxy) merge last.
+                env=child_env(extra_env),
                 limit=_STREAM_LIMIT,
             )
         except OSError as exc:

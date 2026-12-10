@@ -32,6 +32,29 @@ def test_desktop_factory_uses_approval_first_only_as_its_client_default(
     assert captured["runtime"].config is not None
 
 
+def test_factory_merges_additional_directories_from_client_and_session(
+    monkeypatch,
+) -> None:
+    captured = {}
+    sentinel = object()
+
+    def build(**kwargs):
+        captured.update(kwargs)
+        return sentinel, "model", object()
+
+    monkeypatch.setattr("core.application.agent_adapter.build_agent_session", build)
+    factory = DefaultAgentSessionFactory(additional_directories=("/from/cli",))
+
+    factory.create(
+        workspace="/workspace",
+        model=None,
+        approval_callback=object(),
+        additional_directories=("/from/session", "/from/cli"),
+    )
+
+    assert captured["additional_directories"] == ("/from/cli", "/from/session")
+
+
 def test_factory_adapts_durable_execution_permission_to_harness_mode(
     monkeypatch,
 ) -> None:
@@ -118,3 +141,72 @@ def test_factory_injects_plugin_mcp_and_invalidates_on_plugin_revision(
     assert result is sentinel_session
     assert captured["plugin_mcp_servers"] == (sentinel_server,)
     assert before != after
+
+
+def test_checkpoint_capture_reuses_one_closure_per_turn(monkeypatch) -> None:
+    captured = {}
+    monkeypatch.setattr(
+        "core.application.agent_adapter.build_agent_session",
+        lambda **kwargs: (captured.update(kwargs) or object(), "model", object()),
+    )
+    turn = ["turn-one"]
+    made: list[tuple[str | None, list[str]]] = []
+
+    def provider(session_id, turn_id):
+        paths: list[str] = []
+        made.append((turn_id, paths))
+        return paths.append
+
+    factory = DefaultAgentSessionFactory()
+    factory.configure_checkpoint_capture(provider)
+    factory.create(
+        workspace="/workspace",
+        model=None,
+        approval_callback=object(),
+        session_id="thread-1",
+        active_turn_id_provider=lambda: turn[0],
+    )
+
+    capture = captured["checkpoint_capture"]
+    capture("first.txt")
+    capture("second.txt")
+    # One closure for the Turn: ``capture_for`` keeps the FIRST snapshot per
+    # path only within one closure, so a second write must not re-backup.
+    assert len(made) == 1
+    assert made[0] == ("turn-one", ["first.txt", "second.txt"])
+
+    turn[0] = "turn-two"
+    capture("third.txt")
+    assert [entry[0] for entry in made] == ["turn-one", "turn-two"]
+    assert made[1][1] == ["third.txt"]
+
+
+def test_checkpoint_capture_is_a_noop_without_an_active_turn(monkeypatch) -> None:
+    captured = {}
+    monkeypatch.setattr(
+        "core.application.agent_adapter.build_agent_session",
+        lambda **kwargs: (captured.update(kwargs) or object(), "model", object()),
+    )
+    made = []
+
+    def provider(session_id, turn_id):
+        made.append(turn_id)
+
+        def _capture(_path):
+            pass
+
+        return _capture
+
+    factory = DefaultAgentSessionFactory()
+    factory.configure_checkpoint_capture(provider)
+    factory.create(
+        workspace="/workspace",
+        model=None,
+        approval_callback=object(),
+        session_id="thread-1",
+        active_turn_id_provider=lambda: None,
+    )
+    captured["checkpoint_capture"]("a.txt")
+    # Without an active Turn ``capture_for`` is already a no-op, so the
+    # provider is never consulted (and no manifest directory is created).
+    assert made == []

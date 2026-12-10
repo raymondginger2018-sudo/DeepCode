@@ -54,9 +54,13 @@ class EnvironmentContext:
         )
 
     def render(self) -> str:
+        # POSIX separators in the model-visible block: they survive XML context
+        # intact and read the same on every platform (the dataclass keeps the
+        # native path for local callers).
+        cwd = Path(self.cwd).as_posix()
         return (
             f"{_ENV_OPEN}\n"
-            f"  <cwd>{escape(self.cwd)}</cwd>\n"
+            f"  <cwd>{escape(cwd)}</cwd>\n"
             f"  <shell>{escape(self.shell)}</shell>\n"
             f"  <current_date>{escape(self.current_date)}</current_date>\n"
             f"  <timezone>{escape(self.timezone)}</timezone>\n"

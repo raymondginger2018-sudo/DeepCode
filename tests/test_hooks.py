@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -30,7 +32,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _handler(event, command, *, matcher=None, order=0, timeout=30, priority=0):
+def _path_for_shell(path) -> str:
+    """A path the hook's shell reads literally, on any platform."""
+    return shlex.quote(Path(path).as_posix())
+
+
+def _handler(
+    event, command, *, matcher=None, order=0, timeout=30, priority=0, async_=False
+):
     return Handler(
         event_name=event,
         matcher=matcher,
@@ -40,10 +49,12 @@ def _handler(event, command, *, matcher=None, order=0, timeout=30, priority=0):
         source_path="/tmp/hooks.json",
         display_order=order,
         priority=priority,
+        async_=async_,
     )
 
 
-def _engine(handlers, cwd="/tmp"):
+def _engine(handlers, cwd=None):
+    cwd = cwd or tempfile.gettempdir()
     return HooksEngine(handlers, cwd, session_id="sess-1")
 
 
@@ -141,11 +152,6 @@ def test_discovery_skips_unsupported_and_warns(tmp_path):
                             "hooks": [{"type": "command", "command": "echo bad"}],
                         },
                         {"hooks": [{"type": "prompt"}]},
-                        {
-                            "hooks": [
-                                {"type": "command", "command": "echo x", "async": True}
-                            ]
-                        },
                         {"hooks": [{"type": "command", "command": "   "}]},
                     ]
                 }
@@ -158,8 +164,79 @@ def test_discovery_skips_unsupported_and_warns(tmp_path):
     assert result.handlers == []
     assert any("invalid matcher" in w for w in result.warnings)
     assert any("prompt" in w for w in result.warnings)
-    assert any("async" in w for w in result.warnings)
     assert any("empty" in w for w in result.warnings)
+
+
+def test_discovery_accepts_async_handlers(tmp_path):
+    (tmp_path / ".deepcode").mkdir()
+    (tmp_path / ".deepcode" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PostToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": "echo x",
+                                    "async": True,
+                                }
+                            ],
+                        }
+                    ]
+                }
+            }
+        )
+    )
+    result = discover_hooks(
+        str(tmp_path), home=str(tmp_path / "no_home"), project_trusted=True
+    )
+    assert result.warnings == []
+    assert len(result.handlers) == 1
+    assert result.handlers[0].async_ is True
+
+
+def test_async_hooks_run_in_background_and_never_block(tmp_path):
+    """An async hook returns before it finishes; its work lands eventually."""
+    marker = tmp_path / "async-ran"
+    handler = _handler(
+        "PostToolUse",
+        f"sleep 0.5; echo done > {_path_for_shell(marker)}",
+        async_=True,
+    )
+
+    async def scenario():
+        engine = _engine([handler])
+        outcome = await engine.run_post_tool_use("Bash", {}, {})
+        assert outcome.block is False
+        assert outcome.additional_contexts == []
+        # One event loop for the whole scenario: the background task must not be
+        # cancelled by an asyncio.run() boundary before it can finish.
+        assert not marker.exists()
+        await engine.wait_for_background(timeout=10)
+        return marker.read_text().strip()
+
+    assert asyncio.run(scenario()) == "done"
+
+
+def test_async_hook_decisions_are_ignored(tmp_path):
+    """A late verdict cannot rewrite an event that already happened."""
+    handler = _handler(
+        "PreToolUse",
+        "echo '{\"decision\": \"block\", \"reason\": \"too late\"}'",
+        async_=True,
+    )
+
+    async def scenario():
+        engine = _engine([handler])
+        outcome = await engine.run_pre_tool_use("Bash", {"command": "ls"})
+        await engine.wait_for_background(timeout=10)
+        return outcome
+
+    outcome = asyncio.run(scenario())
+    assert outcome.block is False
+    assert outcome.block_reason is None
 
 
 def test_discovery_none_when_no_files(tmp_path):
@@ -309,7 +386,7 @@ def test_stop_block_means_keep_going():
 
 def test_payload_delivered_on_stdin(tmp_path):
     capture = tmp_path / "payload.json"
-    eng = _engine([_handler("PreToolUse", f"cat > {capture}", matcher="*")])
+    eng = _engine([_handler("PreToolUse", f"cat > {_path_for_shell(capture)}", matcher="*")])
     asyncio.run(eng.run_pre_tool_use("Bash", {"command": "ls"}, tool_use_id="tu-9"))
     payload = json.loads(capture.read_text())
     assert payload["session_id"] == "sess-1"
@@ -576,7 +653,7 @@ def test_session_start_and_prompt_context_injected():
 
 def test_subagent_start_payload_and_plaintext_context(tmp_path):
     capture = tmp_path / "p.json"
-    eng = _engine([_handler("SubagentStart", f"cat > {capture}; echo sub-context")])
+    eng = _engine([_handler("SubagentStart", f"cat > {_path_for_shell(capture)}; echo sub-context")])
     res = asyncio.run(eng.run_subagent_start("worker-7", "subagent"))
     assert res.additional_contexts == ["sub-context"]  # plain-text context works
     p = json.loads(capture.read_text())
@@ -811,7 +888,7 @@ def test_runner_permission_request_hook_allows_an_ask():
 def test_pre_compact_hook_block_skips_and_payload(tmp_path):
     capture = tmp_path / "p.json"
     out = json.dumps({"continue": False})
-    eng = _engine([_handler("PreCompact", f"cat > {capture}; echo '{out}'")])
+    eng = _engine([_handler("PreCompact", f"cat > {_path_for_shell(capture)}; echo '{out}'")])
     res = asyncio.run(eng.run_pre_compact("auto"))
     assert res.block is True  # continue:false → skip compaction
     p = json.loads(capture.read_text())
@@ -827,7 +904,7 @@ def test_pre_compact_matcher_matches_trigger():
 
 def test_post_compact_hook_fires_with_trigger(tmp_path):
     capture = tmp_path / "p.json"
-    eng = _engine([_handler("PostCompact", f"cat > {capture}")])
+    eng = _engine([_handler("PostCompact", f"cat > {_path_for_shell(capture)}")])
     asyncio.run(eng.run_post_compact("auto"))
     p = json.loads(capture.read_text())
     assert p["hook_event_name"] == "PostCompact" and p["trigger"] == "auto"
@@ -838,7 +915,7 @@ def test_post_compact_hook_fires_with_trigger(tmp_path):
 
 def test_stop_payload_carries_stop_hook_active(tmp_path):
     capture = tmp_path / "p.json"
-    eng = _engine([_handler("Stop", f"cat > {capture}")])
+    eng = _engine([_handler("Stop", f"cat > {_path_for_shell(capture)}")])
     asyncio.run(eng.run_stop(stop_hook_active=True))
     p = json.loads(capture.read_text())
     assert p["hook_event_name"] == "Stop" and p["stop_hook_active"] is True
@@ -1155,3 +1232,237 @@ def test_discovery_is_dormant_when_every_handler_is_blocked(tmp_path):
 
     assert engine is None
     assert any("blocked" in warning for warning in warnings)
+
+
+# -- Claude settings sources, Notification, ask, and model-backed hooks -----
+
+
+def test_discovery_reads_user_claude_settings_hooks(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {"hooks": [{"type": "command", "command": "echo claude"}]}
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    result = discover_hooks(str(workspace), home=str(home))
+
+    assert [(h.command, h.source) for h in result.handlers] == [
+        ("echo claude", "user")
+    ]
+
+
+def test_discovery_reads_trusted_project_local_settings(tmp_path):
+    workspace = tmp_path / "ws"
+    (workspace / ".claude").mkdir(parents=True)
+    (workspace / ".claude" / "settings.local.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "Stop": [{"hooks": [{"type": "command", "command": "echo local"}]}]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    untrusted = discover_hooks(
+        str(workspace), home=str(tmp_path / "home"), project_trusted=False
+    )
+    assert untrusted.handlers[0].blocked is True
+
+    trusted = discover_hooks(
+        str(workspace), home=str(tmp_path / "home"), project_trusted=True
+    )
+    assert trusted.handlers[0].command == "echo local"
+    assert trusted.handlers[0].blocked is False
+
+
+def test_disable_all_hooks_in_user_settings_wins(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    home = tmp_path / "home"
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude" / "settings.json").write_text(
+        json.dumps(
+            {
+                "disableAllHooks": True,
+                "hooks": {
+                    "PreToolUse": [
+                        {"hooks": [{"type": "command", "command": "echo nope"}]}
+                    ]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = discover_hooks(str(tmp_path), home=str(home))
+
+    assert result.handlers == []
+    assert any("disableAllHooks" in warning for warning in result.warnings)
+
+
+def test_project_disable_all_hooks_needs_trust(tmp_path):
+    workspace = tmp_path / "ws"
+    (workspace / ".claude").mkdir(parents=True)
+    (workspace / ".claude" / "settings.json").write_text(
+        json.dumps(
+            {
+                "disableAllHooks": True,
+                "hooks": {
+                    "Stop": [{"hooks": [{"type": "command", "command": "echo x"}]}]
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    untrusted = discover_hooks(
+        str(workspace), home=str(tmp_path / "home"), project_trusted=False
+    )
+    # An untrusted project cannot switch safety hooks off.
+    assert len(untrusted.handlers) == 1
+    assert untrusted.handlers[0].blocked is True
+
+    trusted = discover_hooks(
+        str(workspace), home=str(tmp_path / "home"), project_trusted=True
+    )
+    assert trusted.handlers == []
+
+
+def test_notification_event_matches_type_and_injects_context(tmp_path):
+    (tmp_path / ".deepcode").mkdir()
+    (tmp_path / ".deepcode" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "Notification": [
+                        {
+                            "matcher": "permission_prompt",
+                            "hooks": [
+                                {
+                                    "type": "command",
+                                    "command": (
+                                        "printf '%s' '{\"hookSpecificOutput\":"
+                                        "{\"additionalContext\":\"notified\"}}'"
+                                    ),
+                                }
+                            ],
+                        }
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = discover_hooks(
+        str(tmp_path), home=str(tmp_path / "home"), project_trusted=True
+    )
+    engine = HooksEngine(result.handlers, str(tmp_path), "sess")
+
+    out = asyncio.run(
+        engine.run_notification("need approval", notification_type="permission_prompt")
+    )
+    assert out.additional_contexts == ["notified"]
+
+    idle = asyncio.run(engine.run_notification("idle", notification_type="idle_prompt"))
+    assert idle.additional_contexts == []
+
+
+def test_pre_tool_use_ask_is_a_decision_not_a_failure():
+    from core.harness.hooks.execution import CommandResult, parse_handler_output
+
+    decision = parse_handler_output(
+        "PreToolUse",
+        CommandResult(
+            0,
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "permissionDecision": "ask",
+                        "permissionDecisionReason": "model is unsure",
+                    }
+                }
+            ),
+            "",
+            None,
+            0,
+        ),
+    )
+
+    assert decision.status == "completed"
+    assert decision.ask is True
+    assert decision.ask_reason == "model is unsure"
+    assert decision.block is False
+
+
+def test_prompt_hook_runs_through_the_session_model_runner(tmp_path):
+    handler = Handler(
+        event_name="PreToolUse",
+        matcher="Bash",
+        command="",
+        timeout_sec=5,
+        source="user",
+        source_path="/tmp/settings.json",
+        display_order=0,
+        handler_type="prompt",
+        prompt="Judge this tool call: $ARGUMENTS",
+    )
+    engine = HooksEngine([handler], str(tmp_path), "sess")
+    seen: list[str] = []
+
+    async def runner(_handler, payload_json):
+        from core.harness.hooks.execution import CommandResult
+
+        seen.append(payload_json)
+        return CommandResult(
+            0,
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "permissionDecision": "ask",
+                        "permissionDecisionReason": "prompt hook",
+                    }
+                }
+            ),
+            "",
+            None,
+            0,
+        )
+
+    engine.set_prompt_runner(runner)
+    out = asyncio.run(engine.run_pre_tool_use("Bash", {"command": "ls"}))
+
+    assert out.ask is True and out.ask_reason == "prompt hook"
+    assert "Judge this tool call" not in seen[0]  # the runner receives payload only
+    assert '"tool_name": "Bash"' in seen[0]
+
+
+def test_prompt_hook_without_runner_fails_closed_without_blocking(tmp_path):
+    handler = Handler(
+        event_name="PreToolUse",
+        matcher="Bash",
+        command="",
+        timeout_sec=5,
+        source="user",
+        source_path="/tmp/settings.json",
+        display_order=0,
+        handler_type="prompt",
+        prompt="judge",
+    )
+    engine = HooksEngine([handler], str(tmp_path), "sess")
+
+    out = asyncio.run(engine.run_pre_tool_use("Bash", {"command": "ls"}))
+
+    assert out.block is False and out.ask is False

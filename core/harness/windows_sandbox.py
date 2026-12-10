@@ -25,6 +25,12 @@ provides the *process-tree isolation and lifetime guarantee* — a real,
 standard Windows isolation primitive — and callers that need write
 restriction continue to require explicit approval on Windows.
 
+The network gate is not in this wrapper either: a Job Object does not filter
+sockets.  :mod:`core.harness.sandbox` starts a loopback egress proxy in the
+parent and passes it to the child through the proxy environment variables
+(see :mod:`core.harness.network_sandbox`); this process only isolates and
+reaps the tree.
+
 Implemented with ``ctypes`` only (no third-party dependency); degrades to a
 plain ``subprocess`` passthrough if any Win32 call fails.
 """

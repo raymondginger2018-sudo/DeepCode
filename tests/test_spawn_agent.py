@@ -599,3 +599,103 @@ def test_wiring_and_depth_cap():
     # with a control -> all five delegation tools present
     reg = default_coding_tools("/tmp", agent_control=AgentControl("/tmp"))
     assert delegation <= set(reg.tool_names)
+
+
+def test_shared_workspace_child_writes_through_the_parent_capture(
+    tmp_path, monkeypatch
+):
+    """A non-isolated child writes into the parent workspace, so its file
+    tools must feed the parent Turn's checkpoint capture directly."""
+    import core.agent_setup as agent_setup
+
+    captured: dict = {}
+
+    class _Session:
+        def __init__(self):
+            self.history = []
+
+        def load_history(self, messages):
+            pass
+
+        async def run_stream(self, op):
+            class _Event:
+                class msg:
+                    type = "task_complete"
+                    final_text = "done"
+
+            yield _Event()
+
+        async def aclose(self):
+            pass
+
+    def _build(**kwargs):
+        captured.update(kwargs)
+        return _Session(), "model", object()
+
+    monkeypatch.setattr(agent_setup, "build_agent_session", _build)
+
+    def capture(_path):
+        pass
+
+    async def scenario():
+        control = AgentControl(str(tmp_path), checkpoint_capture=capture)
+        await control._run_subagent(
+            SubAgent(id="s", task="task", isolate=False), str(tmp_path)
+        )
+        await control._run_subagent(
+            SubAgent(id="w", task="task", isolate=False), str(tmp_path / "worktree")
+        )
+
+    asyncio.run(scenario())
+    # The last call ran in a worktree path, so it must NOT forward the parent
+    # capture; snapshots taken there could never be restored after cleanup.
+    assert captured["checkpoint_capture"] is None
+
+    async def shared_only():
+        control = AgentControl(str(tmp_path), checkpoint_capture=capture)
+        await control._run_subagent(
+            SubAgent(id="s", task="task", isolate=False), str(tmp_path)
+        )
+
+    asyncio.run(shared_only())
+    assert captured["checkpoint_capture"] is capture
+
+
+def test_isolated_subagent_writes_land_in_the_parent_checkpoint(
+    tmp_path, monkeypatch
+):
+    """The worktree is transient; undo must snapshot the BASE files the merge
+    overwrites, before git writes them."""
+    from core.harness import checkpoints
+
+    monkeypatch.setenv("DEEPCODE_HOME", str(tmp_path / "home"))
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    (ws / "existing.py").write_text("old\n", encoding="utf-8")
+
+    class _Writes(AgentControl):
+        async def _run_subagent(self, sub, workspace):
+            (Path(workspace) / "existing.py").write_text("new\n", encoding="utf-8")
+            (Path(workspace) / "created.py").write_text("created\n", encoding="utf-8")
+            return "wrote two files"
+
+    capture = checkpoints.capture_for("thr_iso", "turn_iso")
+
+    async def scenario():
+        ctrl = _Writes(str(ws), checkpoint_capture=capture)
+        aid = ctrl.spawn("write files", isolate=True)
+        sub = ctrl.get(aid)
+        await sub.settled.wait()
+        snapshot = (sub.status, sub.result)  # cancel_running would mark it failed
+        await ctrl.cancel_running()
+        return snapshot
+
+    status, result = asyncio.run(scenario())
+    assert status == "idle"
+    assert "merged cleanly" in result
+    assert (ws / "existing.py").read_text(encoding="utf-8") == "new\n"
+    assert (ws / "created.py").exists()
+
+    assert checkpoints.restore("thr_iso", "turn_iso") == 2
+    assert (ws / "existing.py").read_text(encoding="utf-8") == "old\n"
+    assert not (ws / "created.py").exists()

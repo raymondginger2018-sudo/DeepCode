@@ -763,3 +763,57 @@ async def test_injection_callback_failure_is_observable():
             _spec(provider, injection_callback=broken_callback)
         )
     assert provider.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_stale_plan_gets_a_progress_reminder_before_the_next_sample() -> None:
+    """The user sees update_plan live; a model that batches all step updates
+    until the end gets one short nudge after five tool calls."""
+
+    from core.agent_runtime.helpers import CONTEXT_NOTE_KEY
+    from core.harness.tools.plan import UpdatePlanTool
+
+    plan = [
+        {"step": "Read the file", "status": "in_progress"},
+        {"step": "Patch the adapter", "status": "pending"},
+        {"step": "Run the tests", "status": "pending"},
+        {"step": "Rebuild INK", "status": "pending"},
+        {"step": "Report back", "status": "pending"},
+    ]
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(id="p1", name="update_plan", arguments={"plan": plan})
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id=f"e{index}", name="echo", arguments={"text": str(index)}
+                )
+                for index in range(5)
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(content="done", finish_reason="stop"),
+    ]
+    provider = ScriptedProvider(responses)
+    tools = ToolRegistry()
+    tools.register(UpdatePlanTool())
+    tools.register(EchoTool())
+
+    result = await AgentRunner(provider).run(_spec(provider, tools=tools))
+
+    assert result.stop_reason == "completed"
+    assert provider.calls == 3
+    notes = [
+        message
+        for message in provider.requests[-1]["messages"]
+        if message.get(CONTEXT_NOTE_KEY) == "plan_progress"
+    ]
+    assert len(notes) == 1
+    assert "Read the file" in notes[0]["content"]
+    assert "update_plan" in notes[0]["content"]

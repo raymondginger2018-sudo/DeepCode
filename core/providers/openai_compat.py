@@ -52,6 +52,7 @@ from core.providers.reasoning import (
     OPENROUTER_REASONING_DETAILS,
     infer_reasoning_capabilities,
 )
+from core.providers.stream_tool_calls import LiveToolCallBuffer
 from core.providers.timeouts import (
     StreamIdleTimeoutError,
     iter_with_stream_idle_timeout,
@@ -161,42 +162,58 @@ def _extract_tc_extras(
     return extra_content, prov, fn_prov
 
 
-def _loads_tool_arguments(raw: str, *, tool_name: str = "") -> tuple[Any, bool]:
-    """Parse tool-call arguments, reporting whether a repair was needed.
+def _loads_tool_arguments(
+    raw: str, *, tool_name: str = "", truncated: bool = False
+) -> tuple[Any, bool]:
+    """Decode tool-call arguments fail-closed, like Claude Code.
 
-    ``json_repair`` exists so a slightly-off provider does not break a turn,
-    and that is worth keeping. But it has a security consequence that is easy
-    to miss: it accepts payloads a strict parser would have rejected, and the
-    one field an intermediary between us and the provider can rewrite to change
-    what we execute is precisely this one. A rewritten payload that would
-    normally fail closed instead gets quietly corrected into something
-    runnable — the repair removes a free fail-closed point.
+    Returns ``(arguments, malformed)``. ``malformed`` is ``True`` whenever the
+    payload is not a strict JSON object; the caller marks the call with
+    ``arguments_error`` so the runner can tombstone it and ask for a retry.
+    The call is never executed with guessed arguments.
 
-    So repair stays, but it stops being silent. Callers get a ``repaired`` flag
-    they can surface, count, or gate on; the raw text is deliberately never
-    logged, because it is exactly the field most likely to contain a
-    credential by accident.
+    ``truncated`` marks a call the output limit cut in half. That case is
+    answered by the runner's length-recovery path, so it returns ``{}`` with
+    ``malformed=False`` — the length path owns the messaging, and a "repair"
+    of a payload missing its tail could make a half-written ``write`` or
+    ``bash`` look runnable.
 
-    Returns ``(parsed, repaired)``. ``repaired`` is ``False`` for text that was
-    already valid JSON, and ``True`` whenever ``json_repair`` had to be reached
-    for — including when it ultimately failed and we fell back to ``{}``.
+    ``json_repair`` used to paper over slightly-off provider output, but it
+    accepts payloads a strict parser rejects — and ``tool_calls[*].arguments``
+    is precisely the field an intermediary can rewrite to change what we
+    execute. Repairing it removed a free fail-closed point without telling
+    anyone; Claude Code treats the same condition as a hard parse error. The
+    raw text is deliberately never logged: it is the field most likely to
+    contain a credential by accident.
     """
 
+    if truncated:
+        logger.info(
+            "tool call {!r}: arguments truncated by the output limit "
+            "({} chars); not repairing (the call will not run)",
+            tool_name or "<unnamed>",
+            len(raw),
+        )
+        return {}, False
     try:
-        return json.loads(raw), False
+        parsed = json.loads(raw)
     except (TypeError, ValueError):
-        pass
-    try:
-        repaired_value = json_repair.loads(raw)
-    except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
-        repaired_value = {}
-    logger.warning(
-        "tool call {!r}: arguments were not valid JSON and were repaired "
-        "({} chars); a response-side rewrite looks the same way",
-        tool_name or "<unnamed>",
-        len(raw),
-    )
-    return repaired_value, True
+        logger.warning(
+            "tool call {!r}: arguments were not valid JSON ({} chars); "
+            "the call will not run and the model will be asked to retry",
+            tool_name or "<unnamed>",
+            len(raw),
+        )
+        return {}, True
+    if not isinstance(parsed, dict):
+        logger.warning(
+            "tool call {!r}: arguments were not a JSON object ({} chars); "
+            "the call will not run and the model will be asked to retry",
+            tool_name or "<unnamed>",
+            len(raw),
+        )
+        return {}, True
+    return parsed, False
 
 
 def _session_affinity_enabled() -> bool:
@@ -365,7 +382,7 @@ class OpenAICompatProvider(LLMProvider):
         # Count of tool-call payloads this provider had to repair rather than
         # parse. Non-zero means the model (or something between us and it)
         # emitted arguments that were not valid JSON — worth surfacing.
-        self._json_repairs = 0
+        self._malformed_tool_calls = 0
 
     async def aclose(self) -> None:
         await self._client.close()
@@ -1012,18 +1029,24 @@ class OpenAICompatProvider(LLMProvider):
                 tc_map = self._maybe_mapping(tc) or {}
                 fn = self._maybe_mapping(tc_map.get("function")) or {}
                 args = fn.get("arguments", {})
+                malformed = False
                 if isinstance(args, str):
-                    args, repaired = _loads_tool_arguments(
-                        args, tool_name=str(fn.get("name") or "")
+                    args, malformed = _loads_tool_arguments(
+                        args,
+                        tool_name=str(fn.get("name") or ""),
+                        truncated=finish_reason == "length",
                     )
-                    if repaired:
-                        self._json_repairs += 1
+                    if malformed:
+                        self._malformed_tool_calls += 1
                 ec, prov, fn_prov = _extract_tc_extras(tc)
                 parsed_tool_calls.append(
                     ToolCallRequest(
                         id=_short_tool_id(),
                         name=str(fn.get("name") or ""),
                         arguments=args if isinstance(args, dict) else {},
+                        arguments_error="arguments are not a JSON object"
+                        if malformed
+                        else None,
                         extra_content=ec,
                         provider_specific_fields=prov,
                         function_provider_specific_fields=fn_prov,
@@ -1071,18 +1094,24 @@ class OpenAICompatProvider(LLMProvider):
         tool_calls = []
         for tc in raw_tool_calls:
             args = tc.function.arguments
+            malformed = False
             if isinstance(args, str):
-                args, repaired = _loads_tool_arguments(
-                    args, tool_name=str(tc.function.name or "")
+                args, malformed = _loads_tool_arguments(
+                    args,
+                    tool_name=str(tc.function.name or ""),
+                    truncated=finish_reason == "length",
                 )
-                if repaired:
-                    self._json_repairs += 1
+                if malformed:
+                    self._malformed_tool_calls += 1
             ec, prov, fn_prov = _extract_tc_extras(tc)
             tool_calls.append(
                 ToolCallRequest(
                     id=_short_tool_id(),
                     name=tc.function.name,
-                    arguments=args,
+                    arguments=args if isinstance(args, dict) else {},
+                    arguments_error="arguments are not a JSON object"
+                    if malformed
+                    else None,
                     extra_content=ec,
                     provider_specific_fields=prov,
                     function_provider_specific_fields=fn_prov,
@@ -1210,23 +1239,35 @@ class OpenAICompatProvider(LLMProvider):
             for tc in (delta.tool_calls or []) if delta else []:
                 _accum_tc(tc, getattr(tc, "index", 0))
 
-        return LLMResponse(
-            content="".join(content_parts) or None,
-            tool_calls=[
+        tool_calls: list[ToolCallRequest] = []
+        for b in tc_bufs.values():
+            args: dict[str, Any] = {}
+            malformed = False
+            if b["arguments"]:
+                args, malformed = _loads_tool_arguments(
+                    b["arguments"],
+                    tool_name=str(b.get("name") or ""),
+                    truncated=finish_reason == "length",
+                )
+                if malformed:
+                    self._malformed_tool_calls += 1
+            tool_calls.append(
                 ToolCallRequest(
                     id=b["id"] or _short_tool_id(),
                     name=b["name"],
-                    arguments=_loads_tool_arguments(
-                        b["arguments"], tool_name=str(b.get("name") or "")
-                    )[0]
-                    if b["arguments"]
-                    else {},
+                    arguments=args,
+                    arguments_error="arguments are not a JSON object"
+                    if malformed
+                    else None,
                     extra_content=b.get("extra_content"),
                     provider_specific_fields=b.get("prov"),
                     function_provider_specific_fields=b.get("fn_prov"),
                 )
-                for b in tc_bufs.values()
-            ],
+            )
+
+        return LLMResponse(
+            content="".join(content_parts) or None,
+            tool_calls=tool_calls,
             finish_reason=finish_reason,
             usage=usage,
             reasoning_content="".join(reasoning_parts) or None,
@@ -1430,6 +1471,7 @@ class OpenAICompatProvider(LLMProvider):
         tool_choice: str | dict[str, Any] | None = None,
         on_content_delta: Callable[[str], Awaitable[None]] | None = None,
         on_reasoning_delta: ReasoningDeltaCallback | None = None,
+        on_tool_call_ready: Callable[[Any], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         idle_timeout_s = resolve_stream_idle_timeout_s()
         started = time.monotonic()
@@ -1507,6 +1549,19 @@ class OpenAICompatProvider(LLMProvider):
                 **kwargs, extra_headers=self._request_headers()
             )
             chunks: list[Any] = []
+            # Live tool-call buffer. The runner may start a read-only call as
+            # soon as its arguments are complete, instead of waiting for the
+            # whole response; `_parse_chunks` still walks the raw chunks, so
+            # this buffer only decides *when* a call is announced, never what
+            # the final response contains.
+            live = LiveToolCallBuffer(_loads_tool_arguments)
+
+            async def _announce(calls: list[ToolCallRequest]) -> None:
+                if on_tool_call_ready is None:
+                    return
+                for call in calls:
+                    await on_tool_call_ready(call)
+
             async for chunk in iter_with_stream_idle_timeout(
                 stream, timeout_s=idle_timeout_s
             ):
@@ -1520,12 +1575,23 @@ class OpenAICompatProvider(LLMProvider):
                         chunk.choices[0].delta,
                         on_reasoning_delta,
                     )
+                    delta = getattr(chunk.choices[0], "delta", None)
+                    for idx, tc in enumerate(
+                        getattr(delta, "tool_calls", None) or []
+                    ):
+                        tc_index = _get(tc, "index")
+                        # A new index means every lower one is finished. Emit
+                        # them before buffering this delta.
+                        if tc_index is not None:
+                            await _announce(live.ready_before(int(tc_index)))
+                        live.feed(tc, idx)
             if not any(
                 choice.finish_reason is not None
                 for chunk in chunks
                 for choice in chunk.choices
             ):
                 raise RuntimeError("Chat stream ended before its terminal event")
+            await _announce(live.ready_at_end())
             response = self._parse_chunks(chunks)
             return response
         except StreamIdleTimeoutError:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import stat
 from dataclasses import replace
 from pathlib import Path
@@ -67,7 +68,9 @@ def test_remote_catalog_is_cached_and_refresh_falls_back_to_last_known_good(
     assert service.cached_model(connection, "moonshotai/kimi-k2.6") == discovered[0]
     assert remote.source == "remote"
     assert remote.stale is False
-    assert stat.S_IMODE(cache_path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        # POSIX permission bits only: Windows has no 0o600 file mode.
+        assert stat.S_IMODE(cache_path.stat().st_mode) == 0o600
     assert "catalog-test-secret" not in cache_path.read_text(encoding="utf-8")
 
     cached_service = ModelCatalogService(cache_path, ttl_seconds=3600)

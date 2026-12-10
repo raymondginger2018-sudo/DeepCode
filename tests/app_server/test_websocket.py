@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
+import secrets
 import subprocess
 import sys
 import threading
@@ -600,6 +602,9 @@ def test_process_crash_interrupts_running_work_without_repeating_it(
         files = ServiceFiles(tmp_path / "state.sqlite3")
         workspace = tmp_path / "workspace"
         workspace.mkdir()
+        # Identify the owner by its launch token: on Windows a venv's python.exe
+        # runs the interpreter as a child, so record.pid is not the spawned pid.
+        instance = secrets.token_hex(16)
         process = subprocess.Popen(
             [
                 sys.executable,
@@ -609,6 +614,7 @@ def test_process_crash_interrupts_running_work_without_repeating_it(
                 *(["--pause-steer"] if steer_state == "pending" else []),
             ],
             cwd=Path(__file__).resolve().parents[2],
+            env={**os.environ, "DEEPCODE_SERVICE_INSTANCE": instance},
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -625,7 +631,7 @@ def test_process_crash_interrupts_running_work_without_repeating_it(
                         assert process.poll() is None
                         await asyncio.sleep(0.05)
             record, token = files.read()
-            assert record.pid == process.pid
+            assert record.instance_id == instance
             headers = {
                 "Authorization": "Bearer " + token,
                 "X-DeepCode-Instance": record.instance_id,

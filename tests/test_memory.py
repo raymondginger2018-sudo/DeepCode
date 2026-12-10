@@ -197,6 +197,50 @@ def test_project_instructions_no_repo_reads_only_workspace(tmp_path):
     assert "workspace only" in out and "must NOT be read" not in out
 
 
+def test_project_instructions_loads_claude_layers_beside_primary(tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "CLAUDE.md").write_text("main rule")
+    (tmp_path / "CLAUDE.local.md").write_text("local rule")
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "CLAUDE.md").write_text("dotclaude rule")
+    out = project_instructions(tmp_path)
+    assert "main rule" in out
+    assert "local rule" in out
+    assert "dotclaude rule" in out
+    assert out.count("## Project instructions") == 3
+
+
+def test_project_instructions_expands_at_imports_inside_root(tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "rules.md").write_text("imported rule")
+    (tmp_path / "CLAUDE.md").write_text("See @docs/rules.md for details")
+    out = project_instructions(tmp_path)
+    assert "imported rule" in out
+    assert "## Imported from docs/rules.md" in out
+
+
+def test_project_instructions_import_cycle_terminates(tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "a.md").write_text("A body @b.md")
+    (tmp_path / "b.md").write_text("B body @a.md")
+    (tmp_path / "CLAUDE.md").write_text("root @a.md")
+    out = project_instructions(tmp_path)
+    assert "A body" in out and "B body" in out
+    assert out.count("## Imported from a.md") == 1
+    assert out.count("## Imported from b.md") == 1
+
+
+def test_project_instructions_import_cannot_escape_root(tmp_path):
+    (tmp_path / ".git").mkdir()
+    outside = tmp_path.parent / "outside-secret.md"
+    outside.write_text("SECRET OUTSIDE")
+    (tmp_path / "CLAUDE.md").write_text("read @../outside-secret.md")
+    out = project_instructions(tmp_path)
+    assert "SECRET OUTSIDE" not in out
+    assert "@../outside-secret.md" in out
+
+
 def test_user_global_instructions_native_then_interop(tmp_path):
     (tmp_path / ".deepcode").mkdir()
     (tmp_path / ".deepcode" / "AGENTS.md").write_text("global native rule")

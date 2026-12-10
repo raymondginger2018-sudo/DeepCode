@@ -104,8 +104,11 @@ class AnthropicProvider(LLMProvider):
 
         client_kw: dict[str, Any] = {}
         if api_key:
+            # Only one explicit credential may be passed: newer SDK versions
+            # reject api_key + auth_token together. The SDK may still pick up
+            # ANTHROPIC_AUTH_TOKEN from the environment, so the explicit key is
+            # made authoritative right after construction.
             client_kw["api_key"] = api_key
-            client_kw["auth_token"] = ""
         if api_base:
             client_kw["base_url"] = api_base
         if extra_headers:
@@ -708,11 +711,20 @@ class AnthropicProvider(LLMProvider):
             if block.type == "text":
                 content_parts.append(block.text)
             elif block.type == "tool_use":
+                # The SDK hands us a decoded object; anything else was not a
+                # decodable tool input. Mark it so the runner tombstones the
+                # call and asks for a retry instead of running `{}`.
+                tool_input = block.input
                 tool_calls.append(
                     ToolCallRequest(
                         id=block.id,
                         name=block.name,
-                        arguments=block.input if isinstance(block.input, dict) else {},
+                        arguments=tool_input
+                        if isinstance(tool_input, dict)
+                        else {},
+                        arguments_error=None
+                        if isinstance(tool_input, dict)
+                        else "tool input was not a JSON object",
                     )
                 )
             elif block.type == "thinking":
@@ -840,6 +852,7 @@ class AnthropicProvider(LLMProvider):
         tool_choice: str | dict[str, Any] | None = None,
         on_content_delta: Callable[[str], Awaitable[None]] | None = None,
         on_reasoning_delta: ReasoningDeltaCallback | None = None,
+        on_tool_call_ready: Callable[[Any], Awaitable[None]] | None = None,
     ) -> LLMResponse:
         model_name = self._strip_prefix(model or self.default_model)
         effort = normalize_reasoning_effort(reasoning_effort)
@@ -883,6 +896,9 @@ class AnthropicProvider(LLMProvider):
                 response,
                 expose_reasoning_summary=summarized_thinking,
             )
+            if on_tool_call_ready is not None:
+                for tool_call in result.tool_calls:
+                    await on_tool_call_ready(tool_call)
             return result
         except StreamIdleTimeoutError:
             result = LLMResponse(

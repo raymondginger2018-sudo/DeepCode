@@ -7,7 +7,6 @@ from collections.abc import Awaitable, Callable
 from typing import Any, AsyncGenerator
 
 import httpx
-import json_repair
 from loguru import logger
 
 from core.providers.base import LLMResponse, ToolCallRequest
@@ -30,6 +29,40 @@ def map_finish_reason(status: str | None) -> str:
 def _tool_call_id(call_id: str, item_id: Any) -> str:
     """Keep Responses item IDs when present; converters assign missing IDs uniquely."""
     return f"{call_id}|{item_id}" if item_id else call_id
+
+
+def _parse_tool_call_arguments(raw: Any) -> tuple[dict[str, Any], str | None]:
+    """Decode function-call arguments fail-closed.
+
+    Returns ``(arguments, error)``. An invalid or non-object payload yields
+    ``{}`` plus a short reason, so the runner can tombstone the call and ask the
+    model to retry instead of executing guessed arguments. The raw text is
+    never logged — it is the field most likely to contain a credential by
+    accident.
+    """
+    if not isinstance(raw, str):
+        if isinstance(raw, dict):
+            return raw, None
+        return {}, "arguments are not a JSON object"
+    if not raw.strip():
+        return {}, None
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning(
+            "tool call arguments were not valid JSON ({} chars); "
+            "the call will not run and the model will be asked to retry",
+            len(raw),
+        )
+        return {}, "arguments are not valid JSON"
+    if not isinstance(parsed, dict):
+        logger.warning(
+            "tool call arguments were not a JSON object ({} chars); "
+            "the call will not run and the model will be asked to retry",
+            len(raw),
+        )
+        return {}, "arguments are not a JSON object"
+    return parsed, None
 
 
 async def iter_sse(response: httpx.Response) -> AsyncGenerator[dict[str, Any], None]:
@@ -117,22 +150,13 @@ async def consume_sse(
                     continue
                 buf = tool_call_buffers.get(call_id) or {}
                 args_raw = buf.get("arguments") or item.get("arguments") or "{}"
-                try:
-                    args = json.loads(args_raw)
-                except Exception:
-                    logger.warning(
-                        "Failed to parse tool call arguments for '{}': {}",
-                        buf.get("name") or item.get("name"),
-                        args_raw[:200],
-                    )
-                    args = json_repair.loads(args_raw)
-                    if not isinstance(args, dict):
-                        args = {"raw": args_raw}
+                args, args_error = _parse_tool_call_arguments(args_raw)
                 tool_calls.append(
                     ToolCallRequest(
                         id=_tool_call_id(call_id, buf.get("id") or item.get("id")),
                         name=buf.get("name") or item.get("name") or "",
                         arguments=args,
+                        arguments_error=args_error,
                     )
                 )
         elif event_type == "response.completed":
@@ -182,26 +206,13 @@ def parse_response_output(response: Any) -> LLMResponse:
             call_id = item.get("call_id") or ""
             item_id = item.get("id")
             args_raw = item.get("arguments") or "{}"
-            try:
-                args = json.loads(args_raw) if isinstance(args_raw, str) else args_raw
-            except Exception:
-                logger.warning(
-                    "Failed to parse tool call arguments for '{}': {}",
-                    item.get("name"),
-                    str(args_raw)[:200],
-                )
-                args = (
-                    json_repair.loads(args_raw)
-                    if isinstance(args_raw, str)
-                    else args_raw
-                )
-                if not isinstance(args, dict):
-                    args = {"raw": args_raw}
+            args, args_error = _parse_tool_call_arguments(args_raw)
             tool_calls.append(
                 ToolCallRequest(
                     id=_tool_call_id(call_id, item_id),
                     name=item.get("name") or "",
-                    arguments=args if isinstance(args, dict) else {},
+                    arguments=args,
+                    arguments_error=args_error,
                 )
             )
 
@@ -304,17 +315,7 @@ async def consume_sdk_stream(
                 args_raw = (
                     buf.get("arguments") or getattr(item, "arguments", None) or "{}"
                 )
-                try:
-                    args = json.loads(args_raw)
-                except Exception:
-                    logger.warning(
-                        "Failed to parse tool call arguments for '{}': {}",
-                        buf.get("name") or getattr(item, "name", None),
-                        str(args_raw)[:200],
-                    )
-                    args = json_repair.loads(args_raw)
-                    if not isinstance(args, dict):
-                        args = {"raw": args_raw}
+                args, args_error = _parse_tool_call_arguments(args_raw)
                 tool_calls.append(
                     ToolCallRequest(
                         id=_tool_call_id(
@@ -322,6 +323,7 @@ async def consume_sdk_stream(
                         ),
                         name=buf.get("name") or getattr(item, "name", None) or "",
                         arguments=args,
+                        arguments_error=args_error,
                     )
                 )
         elif event_type in {"response.completed", "response.incomplete"}:

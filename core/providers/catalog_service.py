@@ -16,7 +16,11 @@ import httpx
 from core.config import ManualModelConfig, deepcode_home
 from core.file_lock import exclusive_file_lock
 from core.private_storage import ensure_private_directory, open_private_file
-from core.providers.catalog import known_model_ids, resolve_model_info
+from core.providers.catalog import (
+    coerce_input_modalities,
+    known_model_ids,
+    resolve_model_info,
+)
 from core.providers.profiles import ConnectionResolver, ResolvedConnection
 from core.providers.reasoning import (
     ModelReasoningCapabilities,
@@ -79,7 +83,7 @@ class CatalogModel:
                 ),
                 input_modalities=tuple(value["inputModalities"])
                 if value.get("inputModalities") is not None
-                else None,
+                else fallback.input_modalities,
                 tool_calling=value.get("toolCalling"),
                 reasoning=(
                     ModelReasoningCapabilities.from_dict(value.get("reasoning"))
@@ -477,6 +481,7 @@ def _parse_model(value: dict[str, Any]) -> CatalogModel | None:
             model_id,
             supported_parameters=supported_parameters,
         )
+    modalities = coerce_input_modalities(value)
     return CatalogModel(
         id=model_id,
         name=str(value.get("name") or value.get("display_name") or model_id),
@@ -484,6 +489,9 @@ def _parse_model(value: dict[str, Any]) -> CatalogModel | None:
         max_output_tokens=max(1, int(output)),
         supported_parameters=supported_parameters,
         reasoning=reasoning,
+        input_modalities=modalities
+        if modalities is not None
+        else fallback.input_modalities,
     )
 
 
@@ -495,6 +503,7 @@ def _offline_model(model_id: str) -> CatalogModel:
         context_window=info.context_window,
         max_output_tokens=info.max_output_tokens,
         reasoning=infer_reasoning_capabilities(model_id),
+        input_modalities=info.input_modalities,
     )
 
 
