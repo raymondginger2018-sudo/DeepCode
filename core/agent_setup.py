@@ -659,7 +659,7 @@ def build_agent_session(
     )
     dynamic_text = system_preamble(
         workspace,
-        context_window_tokens=getattr(resolved_execution, "context_window", None)
+        context_window_tokens=getattr(resolved_execution, "context_window", None),
     )
     stable_parts = [p for p in (system_prompt, collab_text) if p]
     if allow_spawn:
