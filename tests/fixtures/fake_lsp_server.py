@@ -114,14 +114,23 @@ def main() -> int:
             )
         elif method == "textDocument/definition":
             uri = (params.get("textDocument") or {}).get("uri", "")
+            # Echo the position back: a client that forgets to convert from
+            # 1-based arguments to 0-based protocol coordinates is visible here.
+            position = params.get("position") or {}
             _respond(
                 request_id,
                 [
                     {
                         "uri": uri,
                         "range": {
-                            "start": {"line": 1, "character": 2},
-                            "end": {"line": 1, "character": 6},
+                            "start": {
+                                "line": int(position.get("line", 0)),
+                                "character": int(position.get("character", 0)),
+                            },
+                            "end": {
+                                "line": int(position.get("line", 0)),
+                                "character": int(position.get("character", 0)) + 1,
+                            },
                         },
                     }
                 ],

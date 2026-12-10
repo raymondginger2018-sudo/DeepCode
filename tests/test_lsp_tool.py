@@ -116,3 +116,47 @@ async def test_an_unknown_extension_reports_no_server(tmp_path):
         assert "No language server is configured" in result
     finally:
         await tool.aclose()
+
+
+def test_a_server_beside_the_interpreter_is_found_without_path(monkeypatch, tmp_path):
+    from core.harness import lsp
+
+    fake_python = tmp_path / "python.exe"
+    fake_python.write_text("", encoding="utf-8")
+    server = tmp_path / "pyright-langserver.exe"
+    server.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(lsp.sys, "executable", str(fake_python))
+    monkeypatch.setattr(lsp.shutil, "which", lambda name: None)
+
+    assert lsp._which("pyright-langserver") == str(server)
+    assert lsp._which("missing-server") is None
+
+
+def test_uri_keys_agree_on_percent_encoding():
+    """We open ``file:///C:/x`` and pyright publishes ``file:///c%3A/x``.
+
+    Keyed by the raw string the two never meet, and every file looks clean.
+    The percent-encoding half of that is platform-independent.
+    """
+    from core.harness.lsp import _uri_key
+
+    opened = "file:///home/u/pkg/mod.py"
+    published = "file:///home/u/pkg/m%6Fd.py"
+
+    assert _uri_key(opened) == _uri_key(published)
+    assert _uri_key("file:///home/u/pkg/other.py") != _uri_key(opened)
+
+
+def test_uri_keys_ignore_drive_case_where_the_filesystem_does():
+    import os
+
+    from core.harness.lsp import _uri_key
+
+    if os.path.normcase("A") != "a":
+        pytest.skip("this filesystem tells names apart by their case")
+
+    opened = "file:///C:/deepcode/pkg/mod.py"
+    published = "file:///c%3A/deepcode/pkg/mod.py"
+
+    assert _uri_key(opened) == _uri_key(published)
