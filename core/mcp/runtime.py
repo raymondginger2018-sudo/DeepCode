@@ -357,7 +357,7 @@ class McpSessionRuntime:
     ) -> str:
         data = base64.b64decode(blob)
         digest = hashlib.sha256(
-            f"{server_id}\0{uri}\0{index}".encode("utf-8")
+            f"{server_id}\0{uri}\0{index}".encode()
         ).hexdigest()[:12]
         suffix = mimetypes.guess_extension(str(mime_type or "")) or ".bin"
         directory = self.plan.workspace / ".deepcode" / "mcp-resources"

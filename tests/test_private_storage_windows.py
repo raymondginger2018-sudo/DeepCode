@@ -38,9 +38,11 @@ def _reset_sweep_backoff(monkeypatch):
     would fail for a reason unrelated to what they assert. Resetting the value
     per test keeps each one independent of job order and machine load.
     """
-    import core.private_storage as private_storage
+    from core import private_storage
 
-    monkeypatch.setattr(private_storage, "_sweep_retry_after", 0.0)
+    # ``raising=False``: the attribute only exists on builds that carry the
+    # per-tree ACL backoff, and this fixture must not depend on that.
+    monkeypatch.setattr(private_storage, "_sweep_retry_after", 0.0, raising=False)
 
 
 def _windows_identity() -> str:

@@ -17,8 +17,7 @@ from core.domain.execution_security import (
     ExecutionAccessPreset,
     ExecutionSecurityProfile,
 )
-from core.harness.tools import default_coding_tools
-from core.harness.tools import files
+from core.harness.tools import default_coding_tools, files
 from core.harness.tools.files import EditTool, ReadTool, WriteTool
 
 
@@ -291,13 +290,8 @@ def test_default_coding_tools_registry(tmp_path):
         "update_plan",
         "web_fetch",
         "web_search",
-        "lsp",
         "recall_tool_result",
         "sleep",
-        "task_create",
-        "task_get",
-        "task_list",
-        "task_update",
         "tool_search",
     }
     assert set(reg.tool_names) == expected
