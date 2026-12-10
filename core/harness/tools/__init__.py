@@ -31,6 +31,7 @@ from core.harness.tools.lsp import LSPTool
 from core.harness.tools.notebook import NotebookEditTool
 from core.harness.tools.patch import ApplyPatchTool, PatchError, parse_patch
 from core.harness.tools.plan_mode import EnterPlanModeTool, ExitPlanModeTool
+from core.harness.tools.powershell import PowerShellTool
 from core.harness.tools.replace import (
     DisproportionateMatchError,
     MultipleMatchesError,
@@ -68,6 +69,7 @@ __all__ = [
     "NotebookEditTool",
     "NotFoundError",
     "PatchError",
+    "PowerShellTool",
     "ReadTool",
     "RunStepsTool",
     "TaskOutputTool",
@@ -223,6 +225,10 @@ def default_coding_tools(
         BashOutputTool(background_shells),
         BashKillTool(background_shells),
     ]
+    # Always registered, so the tool contract is identical on every platform.
+    # Without a host the call returns an install hint; in a read-only
+    # workspace it refuses, because the bash sandbox cannot fence it.
+    tools.append(PowerShellTool(workspace, read_only_workspace=read_only_workspace))
     # Standalone fallback is workspace-hermetic (no ambient ~/.claude scan);
     # build_agent_session passes the full project+user set via `skills`.
     if plan_mode_controller is not None:
