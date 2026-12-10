@@ -355,10 +355,10 @@ def test_goal_wait_reports_the_goal_and_reason_it_ended_with() -> None:
 # -- Enter / newline and Shift+Tab --------------------------------------------
 
 
-def test_ctrl_j_inserts_a_newline_and_enter_still_submits(monkeypatch, tmp_path) -> None:
-    line = asyncio.run(
-        _prompt(monkeypatch, tmp_path, ["first", "\n", "second", "\r"])
-    )
+def test_ctrl_j_inserts_a_newline_and_enter_still_submits(
+    monkeypatch, tmp_path
+) -> None:
+    line = asyncio.run(_prompt(monkeypatch, tmp_path, ["first", "\n", "second", "\r"]))
     assert line == "first\nsecond"
     # Enter alone still submits, as every prompt in the repo expects.
     assert asyncio.run(_prompt(monkeypatch, tmp_path, ["plain", "\r"])) == "plain"

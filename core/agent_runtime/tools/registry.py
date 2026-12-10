@@ -47,9 +47,7 @@ class ToolRegistry:
         return name in self._tools
 
     def deferred_tool_names(self) -> frozenset[str]:
-        return frozenset(
-            name for name, tool in self._tools.items() if tool.deferred
-        )
+        return frozenset(name for name, tool in self._tools.items() if tool.deferred)
 
     def discovered_deferred_names(self) -> frozenset[str]:
         return frozenset(self._discovered_deferred)

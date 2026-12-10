@@ -222,9 +222,7 @@ def marketplace_info_view(marketplace) -> dict[str, Any]:
         "name": marketplace.name,
         "path": marketplace.path,
         "owner": marketplace.owner,
-        "plugins": [
-            marketplace_plugin_view(entry) for entry in marketplace.plugins
-        ],
+        "plugins": [marketplace_plugin_view(entry) for entry in marketplace.plugins],
         "diagnostics": list(marketplace.diagnostics),
         "error": marketplace.error,
     }
@@ -232,9 +230,7 @@ def marketplace_info_view(marketplace) -> dict[str, Any]:
 
 def marketplace_discovery_view(discovery) -> dict[str, Any]:
     return {
-        "marketplaces": [
-            marketplace_info_view(item) for item in discovery.marketplaces
-        ]
+        "marketplaces": [marketplace_info_view(item) for item in discovery.marketplaces]
     }
 
 

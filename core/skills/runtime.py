@@ -253,12 +253,12 @@ class SkillRuntime:
             raise ValueError("Skill search limit must be between 1 and 100")
         return _without_invisible_search(
             self._active_providers().search(
-            SkillSearchRequest(
-                authority=entry.authority,
-                package=entry.package_id,
-                query=query,
-                limit=limit,
-            )
+                SkillSearchRequest(
+                    authority=entry.authority,
+                    package=entry.package_id,
+                    query=query,
+                    limit=limit,
+                )
             )
         )
 
@@ -304,9 +304,7 @@ class SkillRuntime:
                     matches.append(match)
                     seen.add(match.reference)
                 if len(matches) >= limit:
-                    return _without_invisible_search(
-                        SkillSearchResult(tuple(matches))
-                    )
+                    return _without_invisible_search(SkillSearchResult(tuple(matches)))
         return _without_invisible_search(SkillSearchResult(tuple(matches)))
 
     def begin_turn(

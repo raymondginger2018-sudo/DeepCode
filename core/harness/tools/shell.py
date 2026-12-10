@@ -59,7 +59,9 @@ _INTERACTIVE_SCAFFOLDS: tuple[tuple[str, tuple[str, ...], str], ...] = (
 )
 
 
-async def _pump_stdout(proc: asyncio.subprocess.Process, chunks: list[str], handle: Any) -> None:
+async def _pump_stdout(
+    proc: asyncio.subprocess.Process, chunks: list[str], handle: Any
+) -> None:
     """Read merged stdout/stderr incrementally, notifying the live observer."""
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     stream = proc.stdout
@@ -81,7 +83,9 @@ async def _pump_stdout(proc: asyncio.subprocess.Process, chunks: list[str], hand
             handle.output(tail)
 
 
-async def _wait_for_exit(reader: asyncio.Task[None], handle: Any, timeout: float) -> str:
+async def _wait_for_exit(
+    reader: asyncio.Task[None], handle: Any, timeout: float
+) -> str:
     """Wait for stdout EOF, the deadline, or a Ctrl+B promotion.
 
     Returns ``"exit"``, ``"timeout"`` or ``"background"``. With an observer the
@@ -100,9 +104,7 @@ async def _wait_for_exit(reader: asyncio.Task[None], handle: Any, timeout: float
         waiter = asyncio.ensure_future(handle.wake.wait())
         background = getattr(handle, "background_event", None)
         bg_waiter = (
-            asyncio.ensure_future(background.wait())
-            if background is not None
-            else None
+            asyncio.ensure_future(background.wait()) if background is not None else None
         )
         try:
             waiters = {reader, waiter}
@@ -438,15 +440,11 @@ class BashTool(Tool):
             handle = None
             if self._process_observer is not None:
                 try:
-                    handle = self._process_observer(
-                        proc.pid, command, float(timeout)
-                    )
+                    handle = self._process_observer(proc.pid, command, float(timeout))
                 except Exception:  # noqa: BLE001 - observation is best effort
                     handle = None
             chunks: list[str] = []
-            reader = asyncio.create_task(
-                _pump_stdout(proc, chunks, handle)
-            )
+            reader = asyncio.create_task(_pump_stdout(proc, chunks, handle))
             timed_out = False
             try:
                 outcome = await _wait_for_exit(reader, handle, float(timeout))

@@ -263,15 +263,11 @@ class WorktreeManager:
         lists BOTH sides of a rename, so undo also restores the old path. The
         callback's own failure must not block a merge — undo is an observer.
         """
-        listing = self._git(
-            "diff", "--name-only", "--no-renames", "-z", "HEAD", branch
-        )
+        listing = self._git("diff", "--name-only", "--no-renames", "-z", "HEAD", branch)
         if listing.returncode != 0:
             return
         paths = [
-            str(self.base / name)
-            for name in listing.stdout.split("\0")
-            if name.strip()
+            str(self.base / name) for name in listing.stdout.split("\0") if name.strip()
         ]
         if not paths:
             return

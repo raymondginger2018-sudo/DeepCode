@@ -469,9 +469,7 @@ async def _reasoning_via_picker(
     publishes no levels has nothing to choose, so the step is skipped and
     the session's effort is kept — the pre-step behaviour.
     """
-    capabilities = app.reasoning_capabilities(
-        model_id, connection_id=connection_id
-    )
+    capabilities = app.reasoning_capabilities(model_id, connection_id=connection_id)
     if capabilities is None or capabilities.mandatory:
         # No reasoning mode at all (or one that cannot be switched off):
         # there is nothing to choose, so keep the session's effort.
@@ -983,8 +981,12 @@ REGISTRY: dict[str, Command] = {
     c.name: c
     for c in (
         Command("help", "/help", "show this help", _cmd_help),
-        Command("status", "/status", "show session, model, and context status", _cmd_status),
-        Command("doctor", "/doctor", "check this installation and workspace", _cmd_doctor),
+        Command(
+            "status", "/status", "show session, model, and context status", _cmd_status
+        ),
+        Command(
+            "doctor", "/doctor", "check this installation and workspace", _cmd_doctor
+        ),
         Command(
             "reconnect", "/reconnect", "Reconnect to the shared service", _cmd_reconnect
         ),

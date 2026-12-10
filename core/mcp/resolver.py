@@ -74,9 +74,7 @@ class McpConfigResolver:
         user_raw = _read_layer(self.user_config_path)
         project_raw = _read_layer(project_path)
         claude_raw = _read_layer(root / _CLAUDE_MCP_FILENAME)
-        approval = load_claude_mcp_approval(
-            str(root), project_trusted=project_trusted
-        )
+        approval = load_claude_mcp_approval(str(root), project_trusted=project_trusted)
         diagnostics: list[str] = []
 
         effective = self._parse_layer(
@@ -339,9 +337,7 @@ def _normalize_claude_mcp_server(raw_name: str, value: Any) -> dict[str, Any]:
     if transport is None:
         transport = "stdio" if entry.get("command") else "streamableHttp"
     elif isinstance(transport, str):
-        transport = _CLAUDE_TRANSPORT_ALIASES.get(
-            transport.strip().lower(), transport
-        )
+        transport = _CLAUDE_TRANSPORT_ALIASES.get(transport.strip().lower(), transport)
     entry["type"] = transport
 
     if isinstance(entry.get("command"), str):

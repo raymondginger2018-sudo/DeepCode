@@ -50,7 +50,11 @@ _INDEX_FILE = "MEMORY.md"
 _PROJECT_FILES = ("AGENTS.md", "DEEPCODE.md", "CLAUDE.md")
 # Claude Code layers that may sit beside the primary file and load *in
 # addition* to it: the gitignored local override and the ``.claude`` copy.
-_CLAUDE_EXTRA_FILES = ("CLAUDE.local.md", ".claude/CLAUDE.md", ".claude/CLAUDE.local.md")
+_CLAUDE_EXTRA_FILES = (
+    "CLAUDE.local.md",
+    ".claude/CLAUDE.md",
+    ".claude/CLAUDE.local.md",
+)
 # ``@path`` imports are expanded recursively; Claude Code caps the chain.
 _MAX_IMPORT_DEPTH = 5
 # Markers that identify the enclosing project root when the workspace is a
@@ -173,6 +177,7 @@ def _expand_imports(
         if fenced or "@" not in line:
             out.append(line)
             continue
+
         def repl(match: re.Match[str]) -> str:
             token = match.group(1).strip("\"'<>()[]{}.,;:!?")
             if not token or token.startswith("@"):
@@ -202,10 +207,7 @@ def _expand_imports(
                 depth=depth + 1,
                 seen=seen,
             )
-            return (
-                f"{match.group(0)}\n\n"
-                f"## Imported from {label}\n\n{nested}"
-            )
+            return f"{match.group(0)}\n\n## Imported from {label}\n\n{nested}"
 
         out.append(_IMPORT_RE.sub(repl, line))
     return "\n".join(out)
@@ -327,9 +329,7 @@ def project_instructions(workspace: str | Path) -> str:
             if _instruction_excluded(candidate, root=allowed_root):
                 continue
             try:
-                body = candidate.read_text(
-                    encoding="utf-8", errors="replace"
-                ).strip()
+                body = candidate.read_text(encoding="utf-8", errors="replace").strip()
             except OSError:
                 continue
             if body:

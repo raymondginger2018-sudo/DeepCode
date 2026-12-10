@@ -124,9 +124,7 @@ def _read_window(
     return out, lineno, False, False
 
 
-def _within(
-    workspace: str, target: Path, extra_roots: tuple[str, ...] = ()
-) -> bool:
+def _within(workspace: str, target: Path, extra_roots: tuple[str, ...] = ()) -> bool:
     """Whether ``target`` is inside the workspace or one extra allowed root.
 
     ``extra_roots`` carries ``permissions.additionalDirectories`` /

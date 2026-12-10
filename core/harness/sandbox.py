@@ -798,7 +798,9 @@ def _env_domains(name: str) -> tuple[str, ...]:
     if not raw.strip():
         return ()
     return tuple(
-        part for part in (item.strip() for item in raw.replace(";", ",").split(",")) if part
+        part
+        for part in (item.strip() for item in raw.replace(";", ",").split(","))
+        if part
     )
 
 

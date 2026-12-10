@@ -142,10 +142,7 @@ async def test_explicit_skill_is_injected_and_narrows_tools(tmp_path: Path) -> N
     assert request_messages[1] is env_messages[0]
     # The block spells the workspace with POSIX separators on every platform,
     # so it reads the same on Windows as the paths the model is given elsewhere.
-    assert (
-        f"<cwd>{workspace.resolve().as_posix()}</cwd>"
-        in env_messages[0]["content"]
-    )
+    assert f"<cwd>{workspace.resolve().as_posix()}</cwd>" in env_messages[0]["content"]
     assert request_messages[-2]["content"].startswith("<skill>")
     assert request_messages[-1] == {"role": "user", "content": "Review this change"}
     assert all(message["role"] != "developer" for message in request_messages)

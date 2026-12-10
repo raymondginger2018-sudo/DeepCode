@@ -120,12 +120,18 @@ def _apply_cli_composition(
     ``--append-system-prompt`` extends whatever system prompt the Session
     already composes. With no preset, a bare ``cli`` snapshot is created.
     """
-    if append_system_prompt is None and allowed_tools is None and disallowed_tools is None:
+    if (
+        append_system_prompt is None
+        and allowed_tools is None
+        and disallowed_tools is None
+    ):
         return base
     resolved = base if base is not None else AgentPresetSnapshot(id="cli")
     prompt = resolved.prompt
     if append_system_prompt:
-        prompt = f"{prompt}\n\n{append_system_prompt}" if prompt else append_system_prompt
+        prompt = (
+            f"{prompt}\n\n{append_system_prompt}" if prompt else append_system_prompt
+        )
     tools = resolved.tools
     if allowed_tools is not None:
         if tools is None:
@@ -242,7 +248,9 @@ class ThreadService:
         # INK issues several list calls while mounting. Throttle to one pass
         # per window; recovery still forces a full pass.
         try:
-            interval = float(os.environ.get("DEEPCODE_THREAD_RECONCILE_INTERVAL_S", "5"))
+            interval = float(
+                os.environ.get("DEEPCODE_THREAD_RECONCILE_INTERVAL_S", "5")
+            )
         except ValueError:
             interval = 5.0
         self._reconcile_interval_s = max(0.0, interval)
@@ -273,10 +281,9 @@ class ThreadService:
                 session = self.session_store.get_session(summary.session_id)
                 if session is None:
                     continue
-                workspace = (
-                    self._workspace_overrides.get(session.session_id)
-                    or self._workspace_for(session)
-                )
+                workspace = self._workspace_overrides.get(
+                    session.session_id
+                ) or self._workspace_for(session)
                 try:
                     self._reconcile_projection(
                         connection,

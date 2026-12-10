@@ -284,9 +284,7 @@ def _system_text(request: dict[str, Any]) -> str:
     content = request["messages"][0].get("content")
     if isinstance(content, list):
         return "".join(
-            str(block.get("text", ""))
-            for block in content
-            if isinstance(block, dict)
+            str(block.get("text", "")) for block in content if isinstance(block, dict)
         )
     return str(content or "")
 

@@ -1557,9 +1557,7 @@ class TuiApp:
                 expanded = custom_commands.expand_command(
                     text,
                     self.workspace,
-                    trusted=bool(
-                        getattr(self.thread_client, "project_trusted", False)
-                    ),
+                    trusted=bool(getattr(self.thread_client, "project_trusted", False)),
                 )
             if expanded is None:
                 status = await commands.dispatch(self, text)

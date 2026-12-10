@@ -661,9 +661,7 @@ def test_shared_workspace_child_writes_through_the_parent_capture(
     assert captured["checkpoint_capture"] is capture
 
 
-def test_isolated_subagent_writes_land_in_the_parent_checkpoint(
-    tmp_path, monkeypatch
-):
+def test_isolated_subagent_writes_land_in_the_parent_checkpoint(tmp_path, monkeypatch):
     """The worktree is transient; undo must snapshot the BASE files the merge
     overwrites, before git writes them."""
     from core.harness import checkpoints

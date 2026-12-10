@@ -173,9 +173,7 @@ class TuiCompleter(Completer):
         line = text.rsplit("\n", 1)[-1]
         if line.startswith("/") and " " not in line:
             prefix = line[1:]
-            emitted = [
-                name for name in REGISTRY if name.startswith(prefix.casefold())
-            ]
+            emitted = [name for name in REGISTRY if name.startswith(prefix.casefold())]
             if len(prefix) >= 2:
                 for name in REGISTRY:
                     if name not in emitted and _is_subsequence(prefix, name):
@@ -220,10 +218,7 @@ class TuiCompleter(Completer):
                 folded = record.name.casefold()
                 if record.status != "active" or not (
                     folded.startswith(fragment.casefold())
-                    or (
-                        len(fragment) >= 2
-                        and _is_subsequence(fragment, record.name)
-                    )
+                    or (len(fragment) >= 2 and _is_subsequence(fragment, record.name))
                 ):
                     continue
                 yield Completion(

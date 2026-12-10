@@ -196,9 +196,7 @@ class ConfiguredAgentSessionFactory:
         if self._user_input_ask_provider is not None and session_id is not None:
             provider = self._user_input_ask_provider
 
-            def _ask_user(
-                question: str, options: list[str] | None = None
-            ) -> Any:
+            def _ask_user(question: str, options: list[str] | None = None) -> Any:
                 turn_id = (
                     active_turn_id_provider()
                     if active_turn_id_provider is not None

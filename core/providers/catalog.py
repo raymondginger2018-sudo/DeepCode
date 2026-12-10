@@ -464,9 +464,7 @@ def max_output_tokens_for(model_id: str | None) -> int:
     return resolve_model_info(model_id).max_output_tokens
 
 
-def resolve_generation_max_tokens(
-    configured: int | None, model_id: str | None
-) -> int:
+def resolve_generation_max_tokens(configured: int | None, model_id: str | None) -> int:
     """Output budget for one generation request, Claude-Code-shaped.
 
     ``None`` — the default in ``AgentDefaults`` — means "whatever the model

@@ -89,7 +89,6 @@ class UsageInfo:
     type: str = field(default="usage", init=False)
 
 
-
 def _usage_int(usage: dict[str, Any], *path: str) -> int:
     """Read an int from nested usage keys, missing or non-numeric → 0."""
 

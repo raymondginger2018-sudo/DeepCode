@@ -803,7 +803,10 @@ class SessionStore:
             target = candidates[-1]
             if previous_content is not None:
                 for index in candidates:
-                    if json.loads(message_lines[index]).get("content") == previous_content:
+                    if (
+                        json.loads(message_lines[index]).get("content")
+                        == previous_content
+                    ):
                         target = index
                         break
             edited = json.loads(message_lines[target])

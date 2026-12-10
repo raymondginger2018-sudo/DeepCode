@@ -139,9 +139,7 @@ class DeepCodeApplication:
             from core.harness import checkpoints as _checkpoints
 
             effective_session_factory.configure_checkpoint_capture(
-                lambda thread_id, turn_id: _checkpoints.capture_for(
-                    thread_id, turn_id
-                )
+                lambda thread_id, turn_id: _checkpoints.capture_for(thread_id, turn_id)
             )
         self.diagnostics = DiagnosticsService(
             database,

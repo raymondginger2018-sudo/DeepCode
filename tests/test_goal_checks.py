@@ -644,9 +644,10 @@ def test_settings_switch_the_completion_verifier(tmp_path) -> None:
     }
     updated = service.update({"goal": {"completionVerifier": "reviewer"}})
     assert updated["goal"]["completionVerifier"] == "reviewer"
-    assert service.update({"goal": {"evidencePins": False}})[
-        "goal"
-    ]["evidencePins"] is False
+    assert (
+        service.update({"goal": {"evidencePins": False}})["goal"]["evidencePins"]
+        is False
+    )
     with pytest.raises(InvalidArgumentError):
         service.update({"goal": {"completionVerifier": "always"}})
     with pytest.raises(InvalidArgumentError):

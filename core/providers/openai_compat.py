@@ -1576,9 +1576,7 @@ class OpenAICompatProvider(LLMProvider):
                         on_reasoning_delta,
                     )
                     delta = getattr(chunk.choices[0], "delta", None)
-                    for idx, tc in enumerate(
-                        getattr(delta, "tool_calls", None) or []
-                    ):
+                    for idx, tc in enumerate(getattr(delta, "tool_calls", None) or []):
                         tc_index = _get(tc, "index")
                         # A new index means every lower one is finished. Emit
                         # them before buffering this delta.

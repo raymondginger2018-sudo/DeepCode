@@ -719,9 +719,7 @@ class AnthropicProvider(LLMProvider):
                     ToolCallRequest(
                         id=block.id,
                         name=block.name,
-                        arguments=tool_input
-                        if isinstance(tool_input, dict)
-                        else {},
+                        arguments=tool_input if isinstance(tool_input, dict) else {},
                         arguments_error=None
                         if isinstance(tool_input, dict)
                         else "tool input was not a JSON object",

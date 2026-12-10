@@ -307,9 +307,7 @@ def _append_group(
             continue
         htype = handler.get("type", "command")
         if htype not in {"command", "prompt", "agent"}:
-            warnings.append(
-                f"skipping {htype!r} hook in {path}: unsupported hook type"
-            )
+            warnings.append(f"skipping {htype!r} hook in {path}: unsupported hook type")
             continue
         is_async = bool(handler.get("async"))
         command = handler.get("command")

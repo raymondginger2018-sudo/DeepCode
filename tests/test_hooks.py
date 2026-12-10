@@ -224,7 +224,7 @@ def test_async_hook_decisions_are_ignored(tmp_path):
     """A late verdict cannot rewrite an event that already happened."""
     handler = _handler(
         "PreToolUse",
-        "echo '{\"decision\": \"block\", \"reason\": \"too late\"}'",
+        'echo \'{"decision": "block", "reason": "too late"}\'',
         async_=True,
     )
 
@@ -386,7 +386,9 @@ def test_stop_block_means_keep_going():
 
 def test_payload_delivered_on_stdin(tmp_path):
     capture = tmp_path / "payload.json"
-    eng = _engine([_handler("PreToolUse", f"cat > {_path_for_shell(capture)}", matcher="*")])
+    eng = _engine(
+        [_handler("PreToolUse", f"cat > {_path_for_shell(capture)}", matcher="*")]
+    )
     asyncio.run(eng.run_pre_tool_use("Bash", {"command": "ls"}, tool_use_id="tu-9"))
     payload = json.loads(capture.read_text())
     assert payload["session_id"] == "sess-1"
@@ -653,7 +655,13 @@ def test_session_start_and_prompt_context_injected():
 
 def test_subagent_start_payload_and_plaintext_context(tmp_path):
     capture = tmp_path / "p.json"
-    eng = _engine([_handler("SubagentStart", f"cat > {_path_for_shell(capture)}; echo sub-context")])
+    eng = _engine(
+        [
+            _handler(
+                "SubagentStart", f"cat > {_path_for_shell(capture)}; echo sub-context"
+            )
+        ]
+    )
     res = asyncio.run(eng.run_subagent_start("worker-7", "subagent"))
     assert res.additional_contexts == ["sub-context"]  # plain-text context works
     p = json.loads(capture.read_text())
@@ -888,7 +896,9 @@ def test_runner_permission_request_hook_allows_an_ask():
 def test_pre_compact_hook_block_skips_and_payload(tmp_path):
     capture = tmp_path / "p.json"
     out = json.dumps({"continue": False})
-    eng = _engine([_handler("PreCompact", f"cat > {_path_for_shell(capture)}; echo '{out}'")])
+    eng = _engine(
+        [_handler("PreCompact", f"cat > {_path_for_shell(capture)}; echo '{out}'")]
+    )
     res = asyncio.run(eng.run_pre_compact("auto"))
     assert res.block is True  # continue:false → skip compaction
     p = json.loads(capture.read_text())
@@ -1258,9 +1268,7 @@ def test_discovery_reads_user_claude_settings_hooks(tmp_path, monkeypatch):
 
     result = discover_hooks(str(workspace), home=str(home))
 
-    assert [(h.command, h.source) for h in result.handlers] == [
-        ("echo claude", "user")
-    ]
+    assert [(h.command, h.source) for h in result.handlers] == [("echo claude", "user")]
 
 
 def test_discovery_reads_trusted_project_local_settings(tmp_path):
@@ -1355,7 +1363,7 @@ def test_notification_event_matches_type_and_injects_context(tmp_path):
                                     "type": "command",
                                     "command": (
                                         "printf '%s' '{\"hookSpecificOutput\":"
-                                        "{\"additionalContext\":\"notified\"}}'"
+                                        '{"additionalContext":"notified"}}\''
                                     ),
                                 }
                             ],

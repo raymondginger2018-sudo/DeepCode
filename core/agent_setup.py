@@ -542,9 +542,7 @@ def build_agent_session(
     for value in (*claude_permissions.additional_directories, *additional_directories):
         if not isinstance(value, str) or not value.strip():
             continue
-        candidate = Path(
-            os.path.expandvars(os.path.expanduser(value.strip()))
-        )
+        candidate = Path(os.path.expandvars(os.path.expanduser(value.strip())))
         if not candidate.is_absolute():
             candidate = Path(workspace) / candidate
         try:
@@ -915,9 +913,8 @@ def build_agent_session(
         )
         # A pin is only meaningful for a claim a verifier actually judged, so
         # it follows the verifier switch instead of adding a second opt-in.
-        pins_enabled = (
-            mode != "off"
-            and (goal_cfg.evidence_pins if goal_cfg is not None else True)
+        pins_enabled = mode != "off" and (
+            goal_cfg.evidence_pins if goal_cfg is not None else True
         )
         if pins_enabled:
             from core.agent_runtime.evidence_pin import default_pin_path

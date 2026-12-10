@@ -188,9 +188,7 @@ _SNIP_SAFETY_BUFFER = 1024
 # and every later token estimate. The caps bound one run's image payload.
 _MAX_TURN_MEDIA_BLOCKS = 8
 _MAX_TURN_MEDIA_CHARS = 8_000_000  # base64 characters across the run
-_TURN_MEDIA_NOTE = (
-    "Images attached by the tool results above (visible for this turn):"
-)
+_TURN_MEDIA_NOTE = "Images attached by the tool results above (visible for this turn):"
 _TURN_MEDIA_OMITTED = (
     "\n[{count} earlier image(s) were dropped to keep the context bounded; "
     "read the file again if you still need them.]"
@@ -513,7 +511,7 @@ class AgentRunSpec:
             "Deferred tools (name only — their parameter schemas are not in "
             "this request): "
             f"{shown}{more}. Call the `tool_search` tool with "
-            '`select:<name>` to load a schema before calling it.'
+            "`select:<name>` to load a schema before calling it."
         )
 
     def tool_definitions(self) -> list[dict[str, Any]]:
@@ -872,9 +870,7 @@ class AgentRunner:
         renew_tool_result_references(spec.workspace, messages)
         final_content: str | None = None
         tools_used: list[str] = []
-        turn_media = _TurnMedia(
-            accepts_images=_provider_accepts_images(self.provider)
-        )
+        turn_media = _TurnMedia(accepts_images=_provider_accepts_images(self.provider))
         usage: dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0}
         error: str | None = None
         stop_reason = "completed"
@@ -1092,9 +1088,7 @@ class AgentRunner:
             # prompt the next request is about to rewrite in full — a free
             # win the pressure-gated ladder below cannot see, because the
             # prompt may still be far below the budget.
-            idle_seconds = (
-                asyncio.get_running_loop().time() - last_model_response_at
-            )
+            idle_seconds = asyncio.get_running_loop().time() - last_model_response_at
             self._maybe_idle_microcompact(spec, messages, idle_seconds)
 
             messages[:] = await self._maybe_compact(
@@ -1151,9 +1145,7 @@ class AgentRunner:
             _req_t0 = __import__("time").perf_counter()
             prefetch = (
                 EarlyToolPrefetch(
-                    lambda call: self._run_tool(
-                        spec, call, external_lookup_counts
-                    ),
+                    lambda call: self._run_tool(spec, call, external_lookup_counts),
                     spec,
                 )
                 if spec.streaming_tool_prefetch
@@ -1214,17 +1206,12 @@ class AgentRunner:
             # that silently runs nothing, a `write` that creates an empty
             # file). The malformed calls are dropped from the response, so no
             # assistant message carrying them enters history or storage.
-            malformed_calls = [
-                tc for tc in response.tool_calls if tc.arguments_error
-            ]
+            malformed_calls = [tc for tc in response.tool_calls if tc.arguments_error]
             if malformed_calls and response.finish_reason != "error":
                 malformed_tool_call_count += 1
                 if hook.wants_streaming():
                     await hook.on_stream_end(context, resuming=True)
-                if (
-                    malformed_tool_call_count
-                    <= _MAX_MALFORMED_TOOL_CALL_RECOVERIES
-                ):
+                if malformed_tool_call_count <= _MAX_MALFORMED_TOOL_CALL_RECOVERIES:
                     logger.warning(
                         "Discarding {} malformed tool call(s) on turn {} for "
                         "{} ({}/{}); asking the model to retry",
@@ -1383,7 +1370,9 @@ class AgentRunner:
                     )
                     integration_denial_rounds += 1
                 else:
-                    prestarted = prefetch.take(response.tool_calls) if prefetch else None
+                    prestarted = (
+                        prefetch.take(response.tool_calls) if prefetch else None
+                    )
                     results, new_events, fatal_error = await self._execute_tools(
                         spec,
                         response.tool_calls,
@@ -2216,7 +2205,9 @@ class AgentRunner:
         for batch in batches:
             if spec.concurrent_tools and len(batch) > 1:
                 tool_results.extend(
-                    await self._run_tool_batch(spec, batch, external_lookup_counts, run_one)
+                    await self._run_tool_batch(
+                        spec, batch, external_lookup_counts, run_one
+                    )
                 )
             else:
                 for tool_call in batch:
@@ -2406,8 +2397,7 @@ class AgentRunner:
             if (
                 spec.defer_tool_schemas
                 and getattr(spec.tools.get(tool_call.name), "deferred", False)
-                and tool_call.name
-                not in spec.tools.discovered_deferred_names()
+                and tool_call.name not in spec.tools.discovered_deferred_names()
             ):
                 message = (
                     f"Error: tool {tool_call.name!r} is deferred and its schema "
@@ -2490,9 +2480,7 @@ class AgentRunner:
         # Permission gate (P1 security base). Denials and unresolved asks
         # become errors-as-data results the model can read and react to,
         # never exceptions — a blocked tool must not abort the run.
-        refusal = await self._check_permission(
-            spec, tool_call, forced_ask=forced_ask
-        )
+        refusal = await self._check_permission(spec, tool_call, forced_ask=forced_ask)
         if refusal is not None:
             event = {
                 "name": tool_call.name,
@@ -2868,9 +2856,7 @@ class AgentRunner:
                     "permission_checker failed for {}; denying by default",
                     tool_call.name,
                 )
-                return _Refusal(
-                    "permission check errored (fail-closed)", errored=True
-                )
+                return _Refusal("permission check errored (fail-closed)", errored=True)
 
         value = self._decision_value(decision)
         if forced_ask is not None:

@@ -2477,9 +2477,7 @@ def test_compact_picker_renders_one_line_per_row_with_a_marker():
         PickerItem(("c", "b"), "conn/beta", "200K ctx"),
         PickerItem(("c", "long"), "模" * 30, "long title"),
     ]
-    picker = Picker(
-        [PickerScope("models", items)], title="Select model", compact=True
-    )
+    picker = Picker([PickerScope("models", items)], title="Select model", compact=True)
     flat = "".join(text for _style, text in picker._row_fragments())
 
     assert flat.count("\n") == 2  # one line per row, no indented detail line
@@ -2599,8 +2597,10 @@ def test_model_picker_offers_the_full_directory_and_switches(monkeypatch):
         switch_model=switch_model,
         model="model-b",
         requested_reasoning_effort="high",
-        reasoning_capabilities=lambda model_id, connection_id=None: ModelReasoningCapabilities(
-            supported_efforts=("high", "xhigh"), default_enabled=True
+        reasoning_capabilities=lambda model_id, connection_id=None: (
+            ModelReasoningCapabilities(
+                supported_efforts=("high", "xhigh"), default_enabled=True
+            )
         ),
         reasoning_options=lambda model_id, connection_id=None: ("high", "xhigh"),
         model_catalog_note=lambda: None,
@@ -2654,7 +2654,9 @@ def test_model_picker_cancel_at_the_reasoning_step_keeps_the_model(monkeypatch):
     calls: list[int] = []
 
     class FakePicker:
-        def __init__(self, scopes, *, title, initial_scope=0, variant_hint="variant", **kwargs):
+        def __init__(
+            self, scopes, *, title, initial_scope=0, variant_hint="variant", **kwargs
+        ):
             calls.append(1)
 
         async def run(self):
@@ -2688,8 +2690,10 @@ def test_model_picker_cancel_at_the_reasoning_step_keeps_the_model(monkeypatch):
         switch_model=switch_model,
         model="model-a",
         requested_reasoning_effort="high",
-        reasoning_capabilities=lambda model_id, connection_id=None: ModelReasoningCapabilities(
-            supported_efforts=("high", "xhigh"), default_enabled=True
+        reasoning_capabilities=lambda model_id, connection_id=None: (
+            ModelReasoningCapabilities(
+                supported_efforts=("high", "xhigh"), default_enabled=True
+            )
         ),
         reasoning_options=lambda model_id, connection_id=None: ("high", "xhigh"),
         model_catalog_note=lambda: None,
@@ -2708,7 +2712,9 @@ def test_model_picker_skips_the_reasoning_step_without_a_ladder(monkeypatch):
     seen: dict[str, Any] = {}
 
     class FakePicker:
-        def __init__(self, scopes, *, title, initial_scope=0, variant_hint="variant", **kwargs):
+        def __init__(
+            self, scopes, *, title, initial_scope=0, variant_hint="variant", **kwargs
+        ):
             calls.append(1)
 
         async def run(self):
@@ -2758,7 +2764,9 @@ def test_model_picker_offers_auto_off_when_levels_are_unpublished(monkeypatch):
     seen: dict[str, Any] = {}
 
     class FakePicker:
-        def __init__(self, scopes, *, title, initial_scope=0, variant_hint="variant", **kwargs):
+        def __init__(
+            self, scopes, *, title, initial_scope=0, variant_hint="variant", **kwargs
+        ):
             pickers.append(1)
             seen.setdefault("titles", []).append(title)
             seen.setdefault("scopes", []).append(scopes)
@@ -2804,8 +2812,8 @@ def test_model_picker_offers_auto_off_when_levels_are_unpublished(monkeypatch):
         model="deepseek-v4-flash",
         requested_reasoning_effort="auto",
         # Reasoning exists as a toggle, but the vendor publishes no levels.
-        reasoning_capabilities=lambda model_id, connection_id=None: ModelReasoningCapabilities(
-            default_enabled=True
+        reasoning_capabilities=lambda model_id, connection_id=None: (
+            ModelReasoningCapabilities(default_enabled=True)
         ),
         model_catalog_note=lambda: None,
     )

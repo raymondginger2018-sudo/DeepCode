@@ -118,7 +118,9 @@ def build_finalization_retry_message() -> dict[str, str]:
     return {"role": "user", "content": FINALIZATION_RETRY_PROMPT}
 
 
-def build_length_recovery_message(*, tool_call_truncated: bool = False) -> dict[str, str]:
+def build_length_recovery_message(
+    *, tool_call_truncated: bool = False
+) -> dict[str, str]:
     content = (
         LENGTH_RECOVERY_TRUNCATED_TOOL_CALL_PROMPT
         if tool_call_truncated

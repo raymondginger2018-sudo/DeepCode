@@ -130,6 +130,7 @@ def _checkpoints_enabled() -> bool:
     value = os.environ.get("DEEPCODE_CHECKPOINTS", "").strip().lower()
     return value not in {"0", "false", "no", "off"}
 
+
 logger = logging.getLogger(__name__)
 # Readable reasons for the agent's own stops, kept on the failed Turn.
 _AGENT_STOP_MESSAGES = {
@@ -1315,7 +1316,9 @@ class TurnService:
         Snapshotter(thread.workspace_path).restore(snapshot_id)
         return {"restored": -1}
 
-    def truncate_context(self, thread_id: str, before_message_id: str) -> dict[str, int]:
+    def truncate_context(
+        self, thread_id: str, before_message_id: str
+    ) -> dict[str, int]:
         """Rewind a thread to just before one of its user messages.
 
         Deletes the target Turn and everything after it (items, approvals,
@@ -1366,9 +1369,7 @@ class TurnService:
             current = threads.get(thread_id)
             if current is not None:
                 threads.update(
-                    replace(
-                        current, status=ThreadStatus.IDLE, updated_at=utc_now()
-                    )
+                    replace(current, status=ThreadStatus.IDLE, updated_at=utc_now())
                 )
 
         keep_messages = 0

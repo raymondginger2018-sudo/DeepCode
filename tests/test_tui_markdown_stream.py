@@ -278,9 +278,7 @@ def test_a_wrapped_list_item_or_quote_hangs_under_its_text():
 def test_headings_and_rules_keep_the_terminal_width():
     renderer, output = _renderer(width=40)
     _stream(renderer, "# Title\n\n---\n\n> ## Quoted heading\n")
-    top, title, bottom, rule, bar, quoted = [
-        line for line in _lines(output) if line
-    ]
+    top, title, bottom, rule, bar, quoted = [line for line in _lines(output) if line]
     # Rich 13 frames a level-1 heading in a full-width panel and centres the
     # quoted heading in the room left by its bar; both fill the width the
     # renderer gives them.

@@ -1234,7 +1234,9 @@ class AgentSession:
                 round(__import__("time").perf_counter() - _et_t0, 2),
             )
         self._sync_environment_context()
-        self._history.append(user_message(text, context_note=context_note, images=images))
+        self._history.append(
+            user_message(text, context_note=context_note, images=images)
+        )
         if __import__("os").environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
             "1",
             "true",

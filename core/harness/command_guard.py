@@ -357,9 +357,7 @@ def _screen_command(command: str, *, depth: int) -> str | None:
         if not tokens or tokens[0].lower().endswith(_SCRIPT_SUFFIXES):
             continue
         script = (
-            _shell_script(tokens)
-            or _cmd_script(tokens)
-            or _powershell_script(tokens)
+            _shell_script(tokens) or _cmd_script(tokens) or _powershell_script(tokens)
         )
         if script is not None:
             if depth < _MAX_SHELL_NESTING:

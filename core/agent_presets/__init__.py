@@ -319,9 +319,7 @@ def _plugin_preset_roots() -> list[PresetRoot]:
             or component.resource is None
         ):
             continue
-        roots.append(
-            PresetRoot(plugin.root / component.resource.value, TRUST_USER)
-        )
+        roots.append(PresetRoot(plugin.root / component.resource.value, TRUST_USER))
     return roots
 
 

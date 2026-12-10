@@ -108,9 +108,7 @@ class Picker:
         # marker, and a six-row window. The filter and the variant column
         # stay, because they are what makes the list usable at 400 models.
         self._compact = compact
-        self._visible_rows = (
-            _COMPACT_VISIBLE_ROWS if compact else _DEFAULT_VISIBLE_ROWS
-        )
+        self._visible_rows = _COMPACT_VISIBLE_ROWS if compact else _DEFAULT_VISIBLE_ROWS
         self._scope_index = initial_scope % len(self._scopes)
         self._selected = 0
         self._window_start = 0
@@ -177,9 +175,7 @@ class Picker:
         if not filtered:
             return [("", "   no matches")]
         fragments: StyleAndTextTuples = []
-        visible = filtered[
-            self._window_start : self._window_start + self._visible_rows
-        ]
+        visible = filtered[self._window_start : self._window_start + self._visible_rows]
         for offset, item in enumerate(visible):
             index = self._window_start + offset
             selected = index == self._selected

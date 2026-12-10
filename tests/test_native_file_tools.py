@@ -185,9 +185,7 @@ async def test_write_additional_directory_widens_fence_only(tmp_path):
     shared = tmp_path / "shared"
     shared.mkdir()
     w = WriteTool(str(ws), additional_directories=(str(shared),))
-    inside = await w.execute(
-        file_path=str(shared / "notes.md"), content="shared"
-    )
+    inside = await w.execute(file_path=str(shared / "notes.md"), content="shared")
     assert "Wrote" in inside
     assert (shared / "notes.md").read_text() == "shared"
     # Anything not on the list stays fenced.

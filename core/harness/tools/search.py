@@ -139,7 +139,9 @@ class GrepTool(Tool):
         if not root.exists():
             return f"Error: path not found: {rel}"
 
-        context = _clamped(kwargs.get("context"), low=0, high=_MAX_CONTEXT_LINES, default=0)
+        context = _clamped(
+            kwargs.get("context"), low=0, high=_MAX_CONTEXT_LINES, default=0
+        )
         before = (
             context
             if kwargs.get("context_before") is None
@@ -160,7 +162,9 @@ class GrepTool(Tool):
                 default=context,
             )
         )
-        head_limit = _clamped(kwargs.get("head_limit"), low=0, high=_MAX_MATCHES * 5, default=_MAX_MATCHES)
+        head_limit = _clamped(
+            kwargs.get("head_limit"), low=0, high=_MAX_MATCHES * 5, default=_MAX_MATCHES
+        )
         if head_limit == 0:
             head_limit = _MAX_MATCHES * 5
         ignore_case = bool(kwargs.get("case_insensitive"))
@@ -393,9 +397,11 @@ class GrepTool(Tool):
         lines_out: list[str] = []
         for rel, file_matches in grouped.items():
             try:
-                file_lines = file_matches[0].path.read_text(
-                    encoding="utf-8", errors="replace"
-                ).splitlines()
+                file_lines = (
+                    file_matches[0]
+                    .path.read_text(encoding="utf-8", errors="replace")
+                    .splitlines()
+                )
             except OSError:
                 continue
             match_lines = {match.line for match in file_matches}
@@ -497,9 +503,7 @@ class GlobTool(Tool):
             if p.is_file():
                 # POSIX-style separators: the model file-reads these paths and
                 # Claude-Code-style tools report them this way on every OS.
-                matches.append(
-                    Path(os.path.relpath(p, self._workspace)).as_posix()
-                )
+                matches.append(Path(os.path.relpath(p, self._workspace)).as_posix())
         if not matches:
             return "No files matched."
         out = matches[:_MAX_MATCHES]

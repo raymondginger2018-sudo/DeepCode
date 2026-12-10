@@ -522,18 +522,14 @@ def test_rule_reasons_name_the_users_rule():
 
 
 def test_scope_key_grant_covers_that_command_and_its_arguments_only():
-    engine = make_engine(
-        "default", rules_config={"bash": {"cmd:git status": "allow"}}
-    )
+    engine = make_engine("default", rules_config={"bash": {"cmd:git status": "allow"}})
     assert _decide(engine, "bash", command="git status") is ALLOW
     assert _decide(engine, "bash", command="git status --short") is ALLOW
     assert _decide(engine, "bash", command="git push") is ASK
 
 
 def test_scope_key_grant_does_not_leak_into_a_compound_command():
-    engine = make_engine(
-        "default", rules_config={"bash": {"cmd:git status": "allow"}}
-    )
+    engine = make_engine("default", rules_config={"bash": {"cmd:git status": "allow"}})
     assert _decide(engine, "bash", command="git status && rm -rf /") is ASK
 
 
@@ -556,9 +552,7 @@ def test_scope_key_grant_covers_an_exact_line_key():
 
 
 def test_scope_key_grant_does_not_apply_to_other_tools():
-    engine = make_engine(
-        "default", rules_config={"bash": {"cmd:git status": "allow"}}
-    )
+    engine = make_engine("default", rules_config={"bash": {"cmd:git status": "allow"}})
     assert _decide(engine, "mcp_shell_run", command="git status") is ASK
 
 

@@ -1345,9 +1345,7 @@ def make_llm_provider(
 
     provider.generation = GenerationSettings(
         temperature=settings.temperature,
-        max_tokens=resolve_generation_max_tokens(
-            settings.max_tokens, chosen_model
-        ),
+        max_tokens=resolve_generation_max_tokens(settings.max_tokens, chosen_model),
         reasoning_effort=settings.reasoning_effort,
     )
     return provider

@@ -627,7 +627,9 @@ class Dispatcher:
         if thread_id is not None:
             session = self.application.session_store.get_session(str(thread_id))
             stored = (
-                session.metadata.get(PRESET_METADATA_KEY) if session is not None else None
+                session.metadata.get(PRESET_METADATA_KEY)
+                if session is not None
+                else None
             )
             if isinstance(stored, dict):
                 current = stored.get("outputStyle") or "default"
@@ -1816,17 +1818,13 @@ class Dispatcher:
             str(params.string("answer", allow_empty=True)),
         )
         if not accepted:
-            raise InvalidParams(
-                "user input request is unknown, answered, or expired"
-            )
+            raise InvalidParams("user input request is unknown, answered, or expired")
         return {"ok": True}
 
     def _process_list(self, params: Params) -> dict[str, Any]:
         params.only("threadId")
         return {
-            "processes": self.application.processes.list(
-                str(params.string("threadId"))
-            )
+            "processes": self.application.processes.list(str(params.string("threadId")))
         }
 
     def _process_adjust_timeout(self, params: Params) -> dict[str, Any]:
@@ -1836,7 +1834,11 @@ class Dispatcher:
             str(params.string("processId")),
             # A delta may shrink the remaining budget, so a negative value is
             # legal; the bound keeps it within an hour either way.
-            int(params.integer("deltaMs", default=0, minimum=-3_600_000, maximum=3_600_000)),
+            int(
+                params.integer(
+                    "deltaMs", default=0, minimum=-3_600_000, maximum=3_600_000
+                )
+            ),
         )
         if info is None:
             raise InvalidParams("unknown or finished live process")

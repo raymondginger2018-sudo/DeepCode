@@ -128,8 +128,16 @@ def test_session_end_reason_matcher(tmp_path):
     other_hits = tmp_path / "other.txt"
     eng = _engine(
         [
-            _handler("SessionEnd", f"echo x >> {_path_for_shell(shutdown_hits)}", matcher="other"),
-            _handler("SessionEnd", f"echo x >> {_path_for_shell(other_hits)}", matcher="complete"),
+            _handler(
+                "SessionEnd",
+                f"echo x >> {_path_for_shell(shutdown_hits)}",
+                matcher="other",
+            ),
+            _handler(
+                "SessionEnd",
+                f"echo x >> {_path_for_shell(other_hits)}",
+                matcher="complete",
+            ),
         ]
     )
     session = _session(eng)

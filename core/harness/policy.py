@@ -227,9 +227,7 @@ def build_permission_engine(
         mode_override=mode_override,
         profile_override=execution_security_profile,
     )
-    loaded = load_claude_permission_settings(
-        cwd, project_trusted=project_trusted
-    )
+    loaded = load_claude_permission_settings(cwd, project_trusted=project_trusted)
     return PermissionEngine(
         mode=PermissionMode(profile.permission_mode.value),
         rules=rules_from_snapshots(profile.permission_rules),
@@ -255,7 +253,5 @@ def build_permission_engine(
             and profile.access_preset is not ExecutionAccessPreset.FULL_ACCESS
             else None
         ),
-        claude_rules=(
-            loaded if not loaded.empty else None
-        ),
+        claude_rules=(loaded if not loaded.empty else None),
     )

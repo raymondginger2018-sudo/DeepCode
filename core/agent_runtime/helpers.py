@@ -121,8 +121,7 @@ def _render_tool_result_reference(
     )
     if truncated_preview:
         result += (
-            "\n...\n(For the full output, call recall_tool_result with the "
-            "path above.)"
+            "\n...\n(For the full output, call recall_tool_result with the path above.)"
         )
     return result
 

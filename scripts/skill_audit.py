@@ -505,7 +505,9 @@ def main() -> int:
     duplicates = {name: paths for name, paths in names.items() if len(paths) > 1}
 
     unregistered = audit_index_registration()
-    hygiene = _collect_hygiene(reports, unregistered) + audit_unicode_instructions(roots)
+    hygiene = _collect_hygiene(reports, unregistered) + audit_unicode_instructions(
+        roots
+    )
     mirrors = audit_mirrors()
     pins = audit_pins()
     bloat = audit_bloat(roots)

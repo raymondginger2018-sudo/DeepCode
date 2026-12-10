@@ -60,7 +60,6 @@ from bounty_plus import (
     filter_artifact,
     filter_lines,
     finding_gate,
-    latest_dedupe,
     latest_verifications,
     load_program_scope_text,
     refresh_finding_status,
@@ -782,7 +781,9 @@ def _summarize(
                     lines.extend(_read_lines(art_path))
                     break
         else:
-            lines = _read_lines(art_path) or [ln for ln in raw.splitlines() if ln.strip()]
+            lines = _read_lines(art_path) or [
+                ln for ln in raw.splitlines() if ln.strip()
+            ]
     # Tools can emit the same row twice (naabu connect-scan + retries reported
     # localhost:445/80/135 twice in the 2026-10-08 smoke run) — count/sample
     # must be unique results; the raw artifact on disk is left untouched.
@@ -802,13 +803,18 @@ def _summarize(
             "AV (360) deleted the tool binary — add C:/deepcode/tools/pentest/bin "
             "to the 360 trust list (see .deepcode/skills/tool-index.md 2026-10-08)"
         )
-    if status == "ok" and summary["count"] == 0 and stage in (
-        "httpx",
-        "naabu",
-        "gau",
-        "js",
-        "content",
-        "nuclei",
+    if (
+        status == "ok"
+        and summary["count"] == 0
+        and stage
+        in (
+            "httpx",
+            "naabu",
+            "gau",
+            "js",
+            "content",
+            "nuclei",
+        )
     ):
         # 2026-10-09: run 32/35 间歇性出口故障(DNS/连接全快速失败) → httpx rc=0
         # 静默 0 结果，与"目标真没响应"不可区分（假阴性）。显式告警要求复跑确认。
@@ -862,7 +868,10 @@ def _scoped_input(
     """下游阶段的输入按 scope 过滤 → (可用输入路径, 元信息, 错误)。"""
     src_name, dst_name, url_mode = _STAGE_INPUTS[stage]
     src = adir / src_name
-    if not src.exists() or not src.read_text(encoding="utf-8", errors="replace").strip():
+    if (
+        not src.exists()
+        or not src.read_text(encoding="utf-8", errors="replace").strip()
+    ):
         return None, {}, f"{src_name} empty/missing — run prerequisite stage first"
     text, warnings, source = _scope_text_for(row)
     if not text:
@@ -903,16 +912,16 @@ def bounty_recon_run(
 ) -> str:
     """启动一个侦察阶段（异步：立即返回 run_id，用 bounty_recon_status 轮询结果）。
 
-    stage 依赖链（2026-12-06 扩展）：
-      subfinder → subs.txt；dnsx(读 subs) → dnsx.txt；httpx(读 subs) → live.txt；
-      gau(裸域名, 历史 URL) → gau.txt；naabu(裸域名) → ports.txt；
-      katana(读 live) → urls.txt；js(读 live, katana -jc -jsl -kf all) → js.txt；
-      content(读 live, ffuf 低速率) → content.txt；nuclei(读 live) → nuclei.txt。
-    自动 scope 过滤：dnsx/httpx/katana/js/content/nuclei 的输入先按台账 scope_text
-   （或 program 的 h1 scopes）过滤，只有 IN 进入工具；OUT/UNKNOWN 丢弃并在摘要里记账。
-    产物落盘 BOUNTY_ROOT/artifacts/<domain>/，记录写入台账 runs 表。
-    只对台账中 in_scope+authorized 且已过 bounty_scope_audit（scope_audited_at 非空）的目标放行。
-    timeout_s 生效范围 30..STAGE_TIMEOUT_CAP（默认 7200s），默认值 600s。
+     stage 依赖链（2026-12-06 扩展）：
+       subfinder → subs.txt；dnsx(读 subs) → dnsx.txt；httpx(读 subs) → live.txt；
+       gau(裸域名, 历史 URL) → gau.txt；naabu(裸域名) → ports.txt；
+       katana(读 live) → urls.txt；js(读 live, katana -jc -jsl -kf all) → js.txt；
+       content(读 live, ffuf 低速率) → content.txt；nuclei(读 live) → nuclei.txt。
+     自动 scope 过滤：dnsx/httpx/katana/js/content/nuclei 的输入先按台账 scope_text
+    （或 program 的 h1 scopes）过滤，只有 IN 进入工具；OUT/UNKNOWN 丢弃并在摘要里记账。
+     产物落盘 BOUNTY_ROOT/artifacts/<domain>/，记录写入台账 runs 表。
+     只对台账中 in_scope+authorized 且已过 bounty_scope_audit（scope_audited_at 非空）的目标放行。
+     timeout_s 生效范围 30..STAGE_TIMEOUT_CAP（默认 7200s），默认值 600s。
     """
     if stage not in _STAGES:
         return _err(f"unknown stage {stage!r}, expect one of {_STAGES}")
@@ -1206,7 +1215,9 @@ def bounty_recon_where(domain: str) -> str:
         if path.exists():
             lines = [
                 ln.strip()
-                for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()
+                for ln in path.read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()
                 if ln.strip()
             ]
         artifacts[stage] = {
@@ -1232,7 +1243,12 @@ def bounty_recon_where(domain: str) -> str:
         artifacts=artifacts,
         missing_stages=missing,
         next_stage=next_stage,
-        scope={"source": source, "has_text": bool(text), "chars": len(text), "warnings": warnings},
+        scope={
+            "source": source,
+            "has_text": bool(text),
+            "chars": len(text),
+            "warnings": warnings,
+        },
         recent_runs=runs,
         hint="bounty_surface_build 汇总攻击面；bounty_recon_run(stage=next_stage) 继续",
     )
@@ -1262,7 +1278,11 @@ def bounty_scope_filter(
             "scope_text=<expand detail-layer text> before filtering",
             warnings=warnings,
         )
-    url_mode = src.suffix == ".txt" and artifact not in ("subs.txt", "dnsx.txt", "ports.txt")
+    url_mode = src.suffix == ".txt" and artifact not in (
+        "subs.txt",
+        "dnsx.txt",
+        "ports.txt",
+    )
     lines = [
         ln.strip()
         for ln in src.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1304,7 +1324,9 @@ def bounty_surface_build(domain: str, write: bool = True) -> str:
     if deny:
         return _err(deny)
     if row["kind"] != "domain":
-        return _err("surface build applies to domain targets (repo 目标用 codegraph/verifier)")
+        return _err(
+            "surface build applies to domain targets (repo 目标用 codegraph/verifier)"
+        )
     adir = _art_dir(row["domain"])
     text, warnings, source = _scope_text_for(row)
     surface = build_surface(adir, text, row["domain"])
@@ -1408,9 +1430,7 @@ def bounty_hypothesis_add(
 def bounty_hypothesis_list(domain: str = "", status: str = "") -> str:
     """列出假设（可按目标/状态过滤）；返回 hypotheses + active counts per target。"""
     with _db() as conn:
-        sql = (
-            "SELECT h.*, t.domain FROM hypotheses h JOIN targets t ON t.id = h.target_id"
-        )
+        sql = "SELECT h.*, t.domain FROM hypotheses h JOIN targets t ON t.id = h.target_id"
         conds, args = [], []
         if domain.strip():
             row = _lookup_target(domain)
@@ -1499,7 +1519,9 @@ def bounty_dedupe_check(
 
 
 @mcp.tool()
-def bounty_verify_finding(finding_id: int, lens: str, verdict: str, note: str = "") -> str:
+def bounty_verify_finding(
+    finding_id: int, lens: str, verdict: str, note: str = ""
+) -> str:
     """对抗验证三视角之一（repro / impact / dedupe），append-only，任一 fail → rejected。
 
     repro: 能否按证据原样复现（失败即 reject）；impact: 影响是否落 G2 信任边界且可被
@@ -1608,7 +1630,10 @@ def bounty_retro_record(
     }
     retros_dir = ROOT / "retros"
     retros_dir.mkdir(parents=True, exist_ok=True)
-    path = retros_dir / f"{now[:10]}-{retro_id}-{_slug(record['program'])}-{_slug(record['target'])}.md"
+    path = (
+        retros_dir
+        / f"{now[:10]}-{retro_id}-{_slug(record['program'])}-{_slug(record['target'])}.md"
+    )
     path.write_text(render_retro_md(record), encoding="utf-8")
     journal = {"appended": False}
     if append_journal and _JOURNAL.is_file():
@@ -1626,9 +1651,15 @@ def bounty_retro_record(
             _JOURNAL.write_text(text, encoding="utf-8")
             journal = {"appended": True, "path": str(_JOURNAL)}
         else:
-            journal = {"appended": False, "reason": "already present", "path": str(_JOURNAL)}
+            journal = {
+                "appended": False,
+                "reason": "already present",
+                "path": str(_JOURNAL),
+            }
     with _db() as conn:
-        conn.execute("UPDATE retros SET artifact = ? WHERE id = ?", (str(path), retro_id))
+        conn.execute(
+            "UPDATE retros SET artifact = ? WHERE id = ?", (str(path), retro_id)
+        )
     return _ok(retro_id=retro_id, artifact=str(path), journal=journal)
 
 
@@ -1686,7 +1717,11 @@ def bounty_gym(
             return _err(f"gym server missing: {server}")
         log = gym / "gym.log"
         try:
-            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+            flags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                if sys.platform == "win32"
+                else 0
+            )
             fh = open(log, "a", encoding="utf-8", errors="replace")  # noqa: SIM115
             proc = subprocess.Popen(
                 [sys.executable, str(server), "--port", str(int(port))],
