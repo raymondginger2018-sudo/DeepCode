@@ -554,6 +554,17 @@ class AgentSession:
         # P1-5: compaction summaries → memory vault (compacted sessions stay
         # retrievable). Built once here so auto and manual compaction share it.
         self._compaction_summary_sink = self._make_compaction_summary_sink()
+        from core.loop.side_query import (
+            memory_extractor_for,
+            memory_selector_for,
+        )
+
+        # Memory recall (per request) and extraction (per run) need a small
+        # side model. Wired here, once, so the Turn boundary stays the only
+        # place that decides; a workspace without a memory folder, or a host
+        # without a side query, gets None and pays nothing.
+        self._memory_selector = memory_selector_for(self._workspace)
+        self._memory_extractor = memory_extractor_for(self._workspace)
         self._mcp_runtime = mcp_runtime
         # Secret-free immutable selection used by persistence/frontends.
         self.execution_profile = execution_profile
@@ -1438,6 +1449,12 @@ class AgentSession:
                 else None
             ),
             compaction_summary_sink=self._compaction_summary_sink,
+            # Memory recall and extraction ride on a side model, so they are
+            # wired only when the host has one (see core.loop.side_query).
+            # Both are None by default, and the runner treats None as "no
+            # extra call" rather than as a missing feature.
+            memory_selector=self._memory_selector,
+            memory_extractor=self._memory_extractor,
             token_allowance=self._token_allowance,
         )
 

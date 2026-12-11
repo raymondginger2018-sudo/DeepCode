@@ -160,3 +160,30 @@ def test_uri_keys_ignore_drive_case_where_the_filesystem_does():
     published = "file:///c%3A/deepcode/pkg/mod.py"
 
     assert _uri_key(opened) == _uri_key(published)
+
+
+def test_typescript_options_point_at_the_projects_own_typescript(tmp_path):
+    """A project's ``typescript`` is the version its code compiles with."""
+    from core.harness.lsp import _typescript_options
+
+    lib = tmp_path / "node_modules" / "typescript" / "lib"
+    lib.mkdir(parents=True)
+    (lib / "typescript.js").write_text("// stub", encoding="utf-8")
+    nested = tmp_path / "packages" / "app"
+    nested.mkdir(parents=True)
+
+    # Node resolution walks up, so a nested workspace uses the root's copy.
+    assert _typescript_options(nested) == {"tsserver": {"path": str(lib)}}
+
+
+def test_typescript_options_are_absent_when_no_typescript_is_installed(tmp_path):
+    from pathlib import Path
+
+    from core.harness.lsp import _typescript_options
+
+    lonely = tmp_path / "lonely"
+    lonely.mkdir()
+    # Nothing in the temporary tree; a global install may still be found, so
+    # only assert that a *local* miss does not invent a path.
+    options = _typescript_options(lonely)
+    assert options is None or Path(options["tsserver"]["path"]).is_dir()

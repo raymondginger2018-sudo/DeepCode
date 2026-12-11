@@ -19,7 +19,7 @@ import json
 import os
 import shutil
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -78,6 +78,50 @@ class LSPServer:
     command: tuple[str, ...]
     language_id: str
     extensions: tuple[str, ...]
+    # Extra ``initialize`` parameters some servers need to find their own
+    # toolchain (typescript-language-server wants ``tsserver.path`` when
+    # ``typescript`` is not installed beside the workspace).
+    initialization_options: dict[str, Any] | None = None
+
+
+def _typescript_options(workspace: Path) -> dict[str, Any] | None:
+    """Where ``tsserver`` lives for ``workspace``, or ``None``.
+
+    ``typescript-language-server`` refuses to start unless it can require
+    ``typescript``. It resolves from its own module path, so a project-local
+    install (or a global prefix the server was not installed into) is
+    invisible to it. Prefer the workspace's own copy — that is the version the
+    project compiles with — then the usual global prefixes.
+    """
+
+    # Node resolution walks up, so a file in `packages/app` uses the
+    # repository's `node_modules`. Do the same, and also look one level down:
+    # this repository keeps its TypeScript under `desktop/`.
+    candidates = []
+    for directory in (workspace, *workspace.parents):
+        candidates.append(directory / "node_modules" / "typescript" / "lib")
+        candidates.append(directory / "desktop" / "node_modules" / "typescript" / "lib")
+    resolved = _which("typescript-language-server")
+    if resolved:
+        for parent in Path(resolved).resolve().parents:
+            candidates.append(parent / "node_modules" / "typescript" / "lib")
+            if parent.name == "node_modules":
+                candidates.append(parent / "typescript" / "lib")
+    candidates.extend(
+        Path(prefix) / "node_modules" / "typescript" / "lib"
+        for prefix in (
+            os.environ.get("npm_config_prefix", ""),
+            str(Path.home() / ".local" / "npm-global"),
+            str(Path.home() / "AppData" / "Roaming" / "npm"),
+            "/usr/local/lib",
+            "/usr/lib",
+        )
+        if prefix
+    )
+    for candidate in candidates:
+        if (candidate / "typescript.js").is_file():
+            return {"tsserver": {"path": str(candidate)}}
+    return None
 
 
 def default_servers() -> list[LSPServer]:
@@ -101,6 +145,9 @@ def default_servers() -> list[LSPServer]:
             ("typescript-language-server", "--stdio"),
             "typescript",
             (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"),
+            # Filled in per workspace when the client starts: a project may
+            # carry its own `typescript`, and the server has to be pointed at
+            # the one the project compiles with.
         ),
         LSPServer(
             "gopls",
@@ -204,6 +251,13 @@ class LSPClient:
             raise LSPError(f"could not start {command[0]}: {exc}") from exc
         self._process = process
         self._reader_task = asyncio.create_task(self._read_loop())
+        if (
+            self.server.initialization_options is None
+            and self.server.name == "typescript"
+        ):
+            self.server = replace(
+                self.server, initialization_options=_typescript_options(self.workspace)
+            )
         try:
             await self._request(
                 "initialize",
@@ -233,6 +287,11 @@ class LSPClient:
                         "name": "deepcode",
                         "version": f"{sys.version_info.major}.{sys.version_info.minor}",
                     },
+                    **(
+                        {"initializationOptions": self.server.initialization_options}
+                        if self.server.initialization_options
+                        else {}
+                    ),
                 },
             )
             await self._notify("initialized", {})
