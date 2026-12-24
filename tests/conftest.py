@@ -15,18 +15,30 @@ def _isolate_session_store(tmp_path, monkeypatch):
     user_home.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(user_home))
     monkeypatch.setenv("USERPROFILE", str(user_home))
+    monkeypatch.setenv("TERM", "xterm-256color")
+    # The optional memory layers are off in tests unless a test turns them on
+    # itself; the default-on side query probes a local Ollama server on every
+    # answer.
     for _name in (
-        "DEEPCODE_CORE_MEMORY",
-        "DEEPCODE_COMPACTION_MEMORY",
         "DEEPCODE_MEMORY_AUTOCAPTURE",
         "DEEPCODE_MEMORY_LEXICAL",
         "DEEPCODE_MEMORY_SIDE_QUERY",
+    ):
+        monkeypatch.setenv(_name, "0")
+    for _name in (
+        "DEEPCODE_CORE_MEMORY",
+        "DEEPCODE_COMPACTION_MEMORY",
+    ):
+        monkeypatch.delenv(_name, raising=False)
+    for _name in (
         "DEEPCODE_TOOLCALL_ANOMALY",
         "DEEPCODE_TOOLCALL_ANOMALY_THRESHOLD",
         "DEEPCODE_COMMAND_SCREEN",
         "DEEPCODE_SANDBOX_BACKEND",
         "DEEPCODE_ENGINE_TOOLS",
         "DEEPCODE_SANDBOX_USER_PATH",
+        "FORCE_COLOR",
+        "TTY_COMPATIBLE",
         "DEEPCODE_API_KEY",
         "DEEPCODE_DEEPSEEK_API_KEY",
         "DEEPCODE_BASE_URL",
@@ -51,8 +63,8 @@ def _isolate_session_store(tmp_path, monkeypatch):
     for name in credential_environment_names:
         monkeypatch.delenv(name, raising=False)
     import core.compat.runtime as runtime_module
-    import core.private_storage as private_storage
     import core.sessions.store as store_module
+    from core import private_storage
 
     monkeypatch.setattr(store_module, "_DEFAULT_STORE", None)
     monkeypatch.setattr(runtime_module, "_runtime", None)
@@ -78,6 +90,7 @@ def shared_cli_service(monkeypatch):
     """Real HTTP/WS host in a test thread, so patched model providers stay local."""
     import asyncio
     import threading
+
     from core.application.agent_adapter import ConfiguredAgentSessionFactory
     from core.harness.permissions import PermissionMode
     from tests.app_server.support import control_server

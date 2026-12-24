@@ -10,104 +10,53 @@ Ported from ``nanobot.agent.runner`` and adapted for DeepCode:
 
 from __future__ import annotations
 
+import asyncio
+from typing import Any
+
+from loguru import logger
+
+from core.agent_runtime.compaction import (
+    SUMMARIZATION_PROMPT as _SUMMARIZATION_PROMPT,  # noqa: F401 - re-exported for callers
+)
+from core.agent_runtime.helpers import (
+    build_assistant_message,
+)
+from core.agent_runtime.response_quality import (
+    DEGENERATE_OUTPUT_MESSAGE,
+    MODEL_FALLBACK_NOTE_TEMPLATE,
+    classify_session_refusal,
+)
 from core.agent_runtime.runner_constants import (
     _MAX_EMPTY_RETRIES,
     _MAX_LENGTH_RECOVERIES,
     _MAX_PSEUDO_TOOL_NUDGES,
     _PSEUDO_TOOL_CALL_NOTE,
 )
-
-import asyncio
-import inspect
-from typing import Any
-from loguru import logger
-from core.agent_runtime.compaction import (
-    SUMMARIZATION_PROMPT as _SUMMARIZATION_PROMPT,  # noqa: F401 - re-exported for callers
-)
-from core.agent_runtime.compaction_policy import (
-    PLAN_TOOL_NAMES,
-    REPEAT_LOOP_KIND,
-    BoundarySignal,
-)
-from core.agent_runtime.evidence_ledger import (
-    EvidenceLedger,
-    UselessStreakTracker,
-)
-from core.agent_runtime.helpers import (
-    build_assistant_message,
-    renew_tool_result_references,
-)
-from core.agent_runtime.hook import AgentHook, AgentHookContext, ToolEvent
-from core.agent_runtime.plan_progress import PlanProgressNudge
-from core.agent_runtime.prefix_churn import PrefixChurnTracker
-from core.agent_runtime.repeat_guard import (
-    RepeatCallTracker,
-)
-from core.agent_runtime.response_quality import (
-    DEGENERATE_OUTPUT_MESSAGE,
-    DEGENERATE_TOOL_LOOP_NOTE,
-    MODEL_FALLBACK_NOTE_TEMPLATE,
-    DegenerateOutputTracker,
-    RefusalTracker,
-    RepeatedToolBatchTracker,
-    classify_session_refusal,
-)
-from core.agent_runtime.run_steps_nudge import RunStepsNudge
-from core.agent_runtime.runner_compaction import RunnerCompactionMixin
 from core.agent_runtime.runner_spec import (
-    AgentRunSpec,
     _DEFAULT_ERROR_MESSAGE,
 )
-from core.agent_runtime.runner_history import RunnerHistoryMixin
-from core.agent_runtime.runner_lifecycle import RunnerLifecycleMixin
-from core.agent_runtime.runner_requests import RunnerRequestsMixin
-from core.agent_runtime.runner_safety import RunnerSafetyMixin
-from core.agent_runtime.runner_tools import RunnerToolsMixin
 from core.agent_runtime.runner_support import (
     _BatchApprovalGate,  # noqa: F401 - re-exported for callers
     _Refusal,  # noqa: F401 - re-exported for callers
-    _TurnMedia,
-    _integration_denial_results,
-    _provider_accepts_images,
-    _tool_result_failed,
 )
 from core.agent_runtime.runner_types import (
-    UNSET as _ANOMALY_UNSET,
     _PRECOMPACT_CHECKPOINT_PREFIX,  # noqa: F401 - re-exported for callers
     _PRECOMPACT_CONTEXT_LIMIT,  # noqa: F401 - re-exported for callers
     _PRECOMPACT_TOTAL_LIMIT,  # noqa: F401 - re-exported for callers
-    AgentRunResult,
-    _SamplingLimit,
     _build_precompact_checkpoint,  # noqa: F401 - re-exported for callers
 )
 from core.agent_runtime.runtime import (
     EMPTY_FINAL_RESPONSE_MESSAGE,
-    MALFORMED_TOOL_CALL_FAILURE_MESSAGE,
-    MALFORMED_TOOL_CALL_RETRY_PROMPT,
     build_length_recovery_message,
     is_blank_text,
     output_limit_exhausted_message,
 )
-from core.agent_runtime.streaming_tools import EarlyToolPrefetch
-from core.bench_protocol import classify_failure
-from core.budget_grace import (
-    SleepPollNudge,
-    detect_missing_toolchain,
-    detect_missing_toolchain_in_steps,
-    missing_toolchain_message,
-)
-from core.context_guidance import TRIAGE_RESERVE_SECONDS, plan_budget
-from core.failure_router import route_failure
 from core.agent_runtime.tool_turn import is_xml_tool_turn
+from core.bench_protocol import classify_failure
+from core.failure_router import route_failure
 from core.providers.base import (
-    LLMProvider,
-    LLMResponse,
     is_context_window_error,
 )
-from core.secret_placeholders import (
-    SecretPlaceholderRegistry,
-)
-from core.agent_runtime.runner_tool_turn import RunnerToolTurnMixin
 
 
 class RunnerFinishTurnMixin:
@@ -197,10 +146,14 @@ class RunnerFinishTurnMixin:
             state.response = await self._request_finalization_retry(
                 state.spec, state.messages_for_model, model=state.active_model
             )
-            state.retry_usage = await state.record_response(state.response, state.context)
+            state.retry_usage = await state.record_response(
+                state.response, state.context
+            )
             state.raw_usage = self._merge_usage(state.raw_usage, state.retry_usage)
             state.context.usage = dict(state.raw_usage)
-            state.clean = state.hook.finalize_content(state.context, state.response.content)
+            state.clean = state.hook.finalize_content(
+                state.context, state.response.content
+            )
 
         # CodeMender P0-4: a refusal is not an answer. Attribute it
         # ([pictor]/[csi]/CSI phrase/conversational), keep the session
@@ -213,8 +166,7 @@ class RunnerFinishTurnMixin:
                 )
                 if state.fallback_model is not None:
                     logger.warning(
-                        "Refusal ({}/{}) on turn {} for {}; switching "
-                        "model {} -> {}",
+                        "Refusal ({}/{}) on turn {} for {}; switching model {} -> {}",
                         state.refusal.category,
                         state.refusal.source,
                         state.current_iteration,
@@ -290,6 +242,9 @@ class RunnerFinishTurnMixin:
                         {"role": "user", "content": state.continuation},
                         "degenerate_output",
                     )
+                    # This continuation already forces another model call;
+                    # let a closure stop hook stand down for the rest of the run.
+                    state.stop_hook_active = True
                     await state.hook.after_iteration(state.context)
                     return "continue"
                 logger.warning(
@@ -343,7 +298,9 @@ class RunnerFinishTurnMixin:
             state.had_injections = True
 
         if state.hook.wants_streaming():
-            await state.hook.on_stream_end(state.context, resuming=state.should_continue)
+            await state.hook.on_stream_end(
+                state.context, resuming=state.should_continue
+            )
 
         if state.should_continue:
             state.take_new_input()
@@ -361,13 +318,17 @@ class RunnerFinishTurnMixin:
                     state.spec.session_key or "default",
                 )
                 if state.spec.tool_result_pruner is not None:
-                    state.pruned, state._ = state.spec.tool_result_pruner.prune_messages(state.messages)
+                    state.pruned, state._ = (
+                        state.spec.tool_result_pruner.prune_messages(state.messages)
+                    )
                     state.messages[:] = state.pruned
                 state.messages[:] = self._overflow_reduce(state.spec, state.messages)
                 state.sampling_limit.reset()
                 await state.hook.after_iteration(state.context)
                 return "continue"
-            state.final_content = state.clean or state.spec.error_message or _DEFAULT_ERROR_MESSAGE
+            state.final_content = (
+                state.clean or state.spec.error_message or _DEFAULT_ERROR_MESSAGE
+            )
             if is_context_window_error(state.response, message=state.clean):
                 # Recovery was already spent and the prompt still
                 # overflows: this is a prefix overflow, not something
@@ -485,7 +446,9 @@ class RunnerFinishTurnMixin:
         # to either close the steps or say what is unfinished. Bounded, so
         # a model that ignores it still ends the turn normally.
         if state.plan_tracker is not None:
-            state.plan_tool = state.spec.tools.get("update_plan") or state.spec.tools.get("plan")
+            state.plan_tool = state.spec.tools.get(
+                "update_plan"
+            ) or state.spec.tools.get("plan")
             state.closing_reminder = state.plan_tracker.closing_reminder(
                 getattr(state.plan_tool, "plan", None)
             )
@@ -521,9 +484,13 @@ class RunnerFinishTurnMixin:
         # run may not end until its tool has been called. Remind the model
         # and loop again, backed off and bounded so a stuck run still ends.
         state.requirement = state.spec.completion_requirement
-        if state.requirement is not None and not state.requirement.satisfied(state.tools_used):
+        if state.requirement is not None and not state.requirement.satisfied(
+            state.tools_used
+        ):
             if state.completion_attempts < state.requirement.recovery.max_retries:
-                state.delay = state.requirement.recovery.delay_seconds(state.completion_attempts)
+                state.delay = state.requirement.recovery.delay_seconds(
+                    state.completion_attempts
+                )
                 state.completion_attempts += 1
                 if state.delay > 0:
                     await asyncio.sleep(state.delay)
@@ -546,7 +513,9 @@ class RunnerFinishTurnMixin:
         # to continue, inject its reason as a follow-up and loop again. The
         # `stop_hook_active` lets a well-behaved hook stand down after one
         # continuation so a closure check cannot loop on itself.
-        state.continuation = await self._run_stop_hook(state.spec, state.stop_hook_active)
+        state.continuation = await self._run_stop_hook(
+            state.spec, state.stop_hook_active
+        )
         if state.continuation is not None:
             state.stop_hook_blocks += 1
             if (

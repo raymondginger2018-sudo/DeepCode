@@ -119,11 +119,21 @@ class _ReadLog(Tool):
         return " ".join(f"line{index}" for index in range(2000))
 
 
-def _calls(tool: str, text: str = "", *, call_id: str | None = None) -> LLMResponse:
+def _calls(
+    tool: str,
+    text: str = "",
+    *,
+    call_id: str | None = None,
+    arguments: dict[str, Any] | None = None,
+) -> LLMResponse:
     return LLMResponse(
         content=text,
         tool_calls=[
-            ToolCallRequest(id=call_id or f"call-{tool}", name=tool, arguments={})
+            ToolCallRequest(
+                id=call_id or f"call-{tool}",
+                name=tool,
+                arguments=arguments or {},
+            )
         ],
         finish_reason="tool_calls",
     )

@@ -10,21 +10,21 @@ from __future__ import annotations
 
 try:
     from .test_tui import (
-        _ScriptedProvider,
         _TEST_RUN,
-        _Terminal,
         _patch_provider,
         _run_async,
         _run_tui,
+        _ScriptedProvider,
+        _Terminal,
     )
 except ImportError:
     from test_tui import (
-        _ScriptedProvider,
         _TEST_RUN,
-        _Terminal,
         _patch_provider,
         _run_async,
         _run_tui,
+        _ScriptedProvider,
+        _Terminal,
     )
 
 
@@ -32,32 +32,26 @@ import asyncio
 import contextlib
 import io
 import json
-import re
-import sys
 import threading
-from collections.abc import Awaitable, Callable
-from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any
+
 import pytest
+
+pytestmark = pytest.mark.usefixtures("shared_cli_service")
 from rich.cells import cell_len
 from rich.console import Console
 from rich.text import Text
+
 import cli.tui.app as tui_app
-from cli.execution_options import parse_context_window
 from cli.transcript import TranscriptMode
 from cli.tui import animation, theme
 from cli.tui import text as text_fitting
-from cli.tui.input import InputInterrupted, InputReader, expand_file_refs
+from cli.tui.input import InputReader
 from cli.tui.renderer import EventRenderer
-from cli.tui.text import short_path
-from core import agent_setup
 from core.events import (
     AgentMessage,
     AgentMessageCompleted,
     AgentMessageDelta,
-    AgentReasoningCompleted,
-    AgentReasoningDelta,
-    AgentReasoningStarted,
     Event,
     ModelUsageRecorded,
     PlanStep,
@@ -71,7 +65,6 @@ from core.events import (
     TurnStarted,
 )
 from core.providers.base import LLMResponse, ToolCallRequest
-from core.reasoning import ReasoningAvailability, ReasoningChannel
 
 
 def test_status_reports_the_turn_itself_while_the_provider_is_silent():
@@ -379,7 +372,7 @@ def test_sweep_crosses_the_label_then_holds_off_it_for_the_rest_of_the_cycle():
     strobes; the beat is what makes it read as a sweep.
     """
     width = 12
-    starts = [animation.sweep_span(width, t / 20)[0] for t in range(0, 47)]
+    starts = [animation.sweep_span(width, t / 20)[0] for t in range(47)]
     assert starts == sorted(starts), "the band never moves backwards mid-cycle"
 
     # Inside the hold (the last 10% of the cycle) nothing is lit.
@@ -393,7 +386,7 @@ def test_sweep_crosses_the_label_then_holds_off_it_for_the_rest_of_the_cycle():
 
 def test_shimmer_and_spinner_are_pure_functions_that_lose_nothing():
     label = "Thinking"
-    for tick in range(0, 60):
+    for tick in range(60):
         elapsed = tick / 20
         fragments = animation.shimmer(label, elapsed, base_style="a", glare_style="b")
         assert "".join(text for _style, text in fragments) == label
@@ -518,7 +511,7 @@ def test_the_verbose_transcript_shows_what_came_back():
 
 def test_verbose_wraps_a_long_line_under_the_elbow():
     error = "Error: " + "configuration key not found " * 8
-    elbow, *below = _settled_elbow(error, mode=TranscriptMode.VERBOSE, width=60)
+    _elbow, *below = _settled_elbow(error, mode=TranscriptMode.VERBOSE, width=60)
 
     assert len(below) >= 2
     assert all(line.startswith("   ") for line in below)
@@ -529,7 +522,7 @@ def test_verbose_output_wraps_cjk_without_splitting_words():
     output = (
         "先看一下这个函数里面的处理逻辑handle_relic_offer然后再决定怎么修改它的返回值。"
     )
-    elbow, *below = _settled_elbow(output, mode=TranscriptMode.VERBOSE, width=40)
+    _elbow, *below = _settled_elbow(output, mode=TranscriptMode.VERBOSE, width=40)
 
     assert len(below) >= 2
     assert any("handle_relic_offer" in line for line in below)
@@ -981,10 +974,10 @@ def test_goal_edit_and_steer_remain_available_while_work_runs_in_background(
     tmp_path,
     capsys,
 ):
+    from types import SimpleNamespace
+
     from core.domain import ThreadGoalStatus
     from core.sessions import SessionStore, ThreadGoalStore
-
-    from types import SimpleNamespace
 
     provider_started = threading.Event()
     allow_reply = threading.Event()

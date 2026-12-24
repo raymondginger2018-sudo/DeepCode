@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import io
+import shlex
+import sys
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -65,7 +67,8 @@ class _ToolProvider:
                         name="bash",
                         arguments={
                             "command": (
-                                'python3 -c "from pathlib import Path; '
+                                f"{shlex.quote(sys.executable)} -c "
+                                '"from pathlib import Path; '
                                 "import time; Path('tool-running').write_text('yes'); "
                                 'time.sleep(0.5)"'
                             )

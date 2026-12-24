@@ -538,7 +538,12 @@ def test_writing_a_turn_as_it_happens_does_not_reread_the_session(
     application, thread_id, _factory = _application(
         tmp_path,
         *(
-            _calls("read_page", f"Reading page {page}.", call_id=f"page-{page}")
+            _calls(
+                "read_page",
+                f"Reading page {page}.",
+                call_id=f"page-{page}",
+                arguments={"page": page},
+            )
             for page in range(1, 9)
         ),
         LLMResponse(content="Read them all."),

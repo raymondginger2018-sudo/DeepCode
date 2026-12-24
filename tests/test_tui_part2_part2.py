@@ -25,47 +25,25 @@ except ImportError:
 import asyncio
 import contextlib
 import io
-import json
 import re
-import sys
-import threading
-from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, ClassVar
+
 import pytest
-from rich.cells import cell_len
+
+pytestmark = pytest.mark.usefixtures("shared_cli_service")
 from rich.console import Console
-from rich.text import Text
+
 import cli.tui.app as tui_app
-from cli.execution_options import parse_context_window
-from cli.transcript import TranscriptMode
-from cli.tui import animation, theme
-from cli.tui import text as text_fitting
+from cli.tui import theme
 from cli.tui.input import InputInterrupted, InputReader, expand_file_refs
 from cli.tui.renderer import EventRenderer
 from cli.tui.text import short_path
-from core import agent_setup
 from core.events import (
-    AgentMessage,
-    AgentMessageCompleted,
-    AgentMessageDelta,
-    AgentReasoningCompleted,
-    AgentReasoningDelta,
-    AgentReasoningStarted,
     Event,
     ModelUsageRecorded,
-    PlanStep,
-    PlanStepStatus,
-    PlanUpdated,
-    TaskComplete,
-    ToolActivity,
-    ToolActivityKind,
-    ToolCompleted,
-    ToolStarted,
     TurnStarted,
 )
-from core.providers.base import LLMResponse, ToolCallRequest
-from core.reasoning import ReasoningAvailability, ReasoningChannel
 
 
 def test_goal_edit_uses_stable_identity_without_a_revision_retry_loop():
