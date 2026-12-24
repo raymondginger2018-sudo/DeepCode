@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .bounty_mcp import (
+from .bounty_mcp_common import (
     Path,
     _TRANSITIONS,
     _TRIAGE_OUTCOMES,

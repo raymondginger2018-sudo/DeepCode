@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .bounty_mcp import (
+from .bounty_mcp_common import (
     TRIAL_MAX,
     _SCRIPTS,
     _db,
