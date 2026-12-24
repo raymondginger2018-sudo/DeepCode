@@ -4,23 +4,11 @@
 #   python scripts/check_file_sizes.py --write-allowlist
 tests/test_tui.py  # 3131
 deepcode_security/mcp_servers/bounty_mcp.py  # 3060 [moved from core/mcp_servers; pre-existing debt]
-workflows/agent_orchestration_engine.py  # 2407
-tests/application/test_automation_goal_runs.py  # 2208
-tests/app_server/test_server.py  # 2118
-cli/sandbox_user_cli.py  # 1965
 core/agent_runtime/runner.py  # 1891
 .deepcode/skills/deepcode-workflow/workflow_server.py  # 1876 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]
 deepcode_security/mcp_servers/router_mcp_server.py  # 1876 [moved from core/mcp_servers; pre-existing debt]
 deepcode_security/bounty_enhance.py  # 1788 [moved from core/mcp_servers; pre-existing debt]
 core/persistence/migrations.py  # 1663
-tests/application/test_turn_service.py  # 1629
-tools/code_implementation_server.py  # 1556
-tests/test_hooks.py  # 1549
-core/harness/sandbox_user.py  # 1539
 .deepcode/skills/token-saver/token_saver_server.py  # 1489 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]
-core/harness/memory.py  # 1469
-tools/pdf_downloader.py  # 1439
-cli/doctor_cli.py  # 1404
-core/config.py  # 1353 [2026-10-07: HKUDS v2.3.0 merge 上游侧增长（pre-merge 1068 行），先记录后拆]
 deepcode_security/mcp_servers/bounty_plus.py  # 1287 [moved from core/mcp_servers; pre-existing debt]
 core/mcp_servers/token_saver_mcp_server.py  # 1251 [2026-10-18: HEAD 版 1005 行合规，ruff-format 强制重排长行后 1248（无新增逻辑），先记录后拆]
