@@ -14,7 +14,7 @@ user, and **never printed** — not in the summary, not in ``status``, not in
 from __future__ import annotations
 
 try:
-    from .sandbox_user_cli import (
+    from .sandbox_user_cli_common import (
         _NERR_USER_NOT_FOUND,
         _SMOKE_MARKER,
         _bash_executable,
