@@ -40,7 +40,7 @@ per-user toolchain must have it installed machine-wide or named through
 from __future__ import annotations
 
 try:
-    from .sandbox_user import (
+    from .sandbox_user_common import (
         FIREWALL_GROUP,
         USER_PATH_ENV,
         _ERROR_INSUFFICIENT_BUFFER,
