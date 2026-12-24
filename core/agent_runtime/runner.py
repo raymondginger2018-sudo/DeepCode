@@ -10,7 +10,8 @@ Ported from ``nanobot.agent.runner`` and adapted for DeepCode:
 
 from __future__ import annotations
 
-import types
+from core.agent_runtime.runner_state import RunState
+
 
 import asyncio
 import inspect
@@ -199,7 +200,6 @@ from core.agent_runtime.runner_constants import (
 from core.agent_runtime.runner_finish_turn import RunnerFinishTurnMixin
 from core.agent_runtime.runner_tool_turn import RunnerToolTurnMixin
 
-_TOOL_BRANCH_LOCALS = ('_', '_all_chars', '_event', '_idle_key', '_initial_policy', '_json', '_now', '_overflow_policy', '_overflow_state', '_req_t0', '_result', '_run_start', '_sys_chars', '_tool_chars', '_tools', 'active_model', 'assistant_message', 'call_arguments', 'candidate', 'candidate_code', 'check_stop', 'cited', 'clean', 'clean_text', 'closing_reminder', 'command_text', 'completed_tool_results', 'completion_attempts', 'context', 'continuation', 'current_iteration', 'degenerate_reason', 'degenerate_tracker', 'delay', 'directive', 'drained', 'e', 'empty_content_retries', 'error', 'event', 'events', 'evidence_ledger', 'external_lookup_counts', 'failed_plan_ids', 'failure_class', 'failure_route', 'fallback_candidates', 'fallback_model', 'fatal_error', 'final_content', 'flagged', 'had_injections', 'hook', 'idle_seconds', 'initial_drained', 'integration_denial_rounds', 'integration_directive', 'integration_enforced', 'integration_trip_streak', 'iteration', 'last_model_response_at', 'length_exhausted', 'length_recovery_count', 'm', 'malformed_calls', 'malformed_tool_call_count', 'memory_context', 'memory_context_loaded', 'messages', 'messages_for_model', 'missing_toolchain', 'missing_toolchain_reminder', 'named', 'nameless_dropped', 'nameless_retries', 'new_events', 'note_source', 'overflow_recoveries', 'plan_reminder', 'plan_tool', 'plan_tracker', 'prefetch', 'prestarted', 'pruned', 'pseudo_tool_nudges', 'query', 'raw_command', 'raw_exit_code', 'raw_metadata', 'raw_result', 'raw_usage', 'record_compaction_response', 'record_response', 'refusal', 'refusal_tracker', 'reminder', 'reminders', 'repeat_boundary', 'repeat_tracker', 'repeated_batch', 'repeated_tool_tracker', 'requirement', 'response', 'response_ordinal', 'result', 'result_message', 'results', 'resumed', 'retry_usage', 'run_steps_reminder', 'run_steps_tracker', 'sampling_limit', 'should_continue', 'skip_stop_check_once', 'sleep_poll_reminder', 'sleep_poll_tracker', 'spec', 'stall', 'step_results', 'stop_hook_active', 'stop_hook_blocks', 'stop_reason', 'stop_requested', 't', 'take_new_input', 'tc', 'template', 'time_plan', 'tool', 'tool_call', 'tool_events', 'tool_message', 'tools_used', 'truncated_tool_calls', 'turn_media', 'usage', 'useless_streak', 'warning')
 
 class AgentRunner(RunnerToolTurnMixin, RunnerFinishTurnMixin, 
     RunnerHistoryMixin,
@@ -865,7 +865,7 @@ class AgentRunner(RunnerToolTurnMixin, RunnerFinishTurnMixin,
                     continue
 
             if response.should_execute_tools:
-                _branch_state = types.SimpleNamespace(**({_n: None for _n in _TOOL_BRANCH_LOCALS} | locals()))
+                _branch_state = RunState.capture(locals())
                 _branch_action = await self._run_tool_branch(_branch_state)
                 _, _all_chars, _event, _idle_key = (_branch_state._, _branch_state._all_chars, _branch_state._event, _branch_state._idle_key)
                 _initial_policy, _json, _now, _overflow_policy = (_branch_state._initial_policy, _branch_state._json, _branch_state._now, _branch_state._overflow_policy)
@@ -907,7 +907,7 @@ class AgentRunner(RunnerToolTurnMixin, RunnerFinishTurnMixin,
                 if _branch_action == "break":
                     break
 
-            _branch_state = types.SimpleNamespace(**({_n: None for _n in _TOOL_BRANCH_LOCALS} | locals()))
+            _branch_state = RunState.capture(locals())
             _branch_action = await self._run_finish_branch(_branch_state)
             _, _all_chars, _event, _idle_key = (_branch_state._, _branch_state._all_chars, _branch_state._event, _branch_state._idle_key)
             _initial_policy, _json, _now, _overflow_policy = (_branch_state._initial_policy, _branch_state._json, _branch_state._now, _branch_state._overflow_policy)
