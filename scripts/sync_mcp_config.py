@@ -49,13 +49,48 @@ def _load_dotenv(path):
             os.environ[key] = value
 
 
+def _as_posix(path: str) -> str:
+    return path.replace("\\", "/")
+
+
+def _default_python() -> str:
+    """Pick the repository venv interpreter, falling back to the running one."""
+    candidates = [
+        os.path.join(PROJECT_ROOT, ".venv", "Scripts", "python.exe"),
+        os.path.join(PROJECT_ROOT, ".venv", "bin", "python"),
+        sys.executable,
+    ]
+    for candidate in candidates:
+        if candidate and os.path.exists(candidate):
+            return _as_posix(candidate)
+    return _as_posix(sys.executable)
+
+
+def _builtin_env() -> dict[str, str]:
+    """Portable defaults for placeholders used by mcp_servers_canonical.json."""
+    return {
+        "DEEPCODE_ROOT": _as_posix(PROJECT_ROOT),
+        "DEEPCODE_PYTHON": _default_python(),
+        "DEEPCODE_USER_HOME": _as_posix(os.path.expanduser("~")),
+        "DEEPCODE_GHIDRA_DIR": os.environ.get(
+            "DEEPCODE_GHIDRA_DIR", "C:/ghidra_12.1.2_PUBLIC"
+        ),
+        "DEEPCODE_EDGE_PATH": os.environ.get(
+            "DEEPCODE_EDGE_PATH",
+            "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+        ),
+    }
+
+
 def _resolve_env_refs(value):
-    """Recursively resolve ${VAR} references from environment variables."""
+    """Recursively resolve ${VAR} references from env or portable defaults."""
     if isinstance(value, str):
 
         def _replace(match):
             name = match.group(1)
             val = os.environ.get(name)
+            if val is None:
+                val = _builtin_env().get(name)
             if val is None:
                 print(f"  [WARN] Env var '${{{name}}}' not set, keeping as-is")
                 return match.group(0)

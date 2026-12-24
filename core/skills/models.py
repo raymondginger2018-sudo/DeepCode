@@ -3,15 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-import re
 import unicodedata
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
-_SKILL_ID_RE = re.compile(r"^sk_[0-9a-f]{24}$")
+from core.domain.skill_selection import SkillSelection
+
 _MAX_PROVIDER_HANDLE_BYTES = 2_048
-MAX_SELECTED_SKILLS = 8
 
 
 def _validate_provider_handle(label: str, value: str) -> None:
@@ -339,18 +338,6 @@ class SkillRecord:
 
     def without_instructions(self) -> SkillRecord:
         return replace(self, instructions=None)
-
-
-@dataclass(frozen=True, slots=True)
-class SkillSelection:
-    """A protocol-safe explicit selection."""
-
-    skill_id: str
-    name: str = ""
-
-    def __post_init__(self) -> None:
-        if not _SKILL_ID_RE.fullmatch(self.skill_id):
-            raise ValueError("skill_id must be an opaque sk_ identifier")
 
 
 class SkillInvocationKind(StrEnum):

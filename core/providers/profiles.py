@@ -331,20 +331,11 @@ class ConnectionResolver:
         enforce_provider_egress(
             self.config, connection.spec, connection.api_base, phase="default"
         )
-        if connection.adapter == "anthropic":
-            from core.providers.anthropic import AnthropicProvider
+        from core.providers.factory import build_provider
 
-            provider: LLMProvider = AnthropicProvider(
-                api_key=connection.api_key,
-                api_base=connection.api_base,
-                default_model=profile.model_id,
-                extra_headers=connection.extra_headers,
-                compat=connection.compat,
-            )
-        elif connection.adapter == "openai_compat":
-            from core.providers.openai_compat import OpenAICompatProvider
-
-            provider = OpenAICompatProvider(
+        try:
+            provider = build_provider(
+                adapter=connection.adapter,
                 api_key=connection.api_key,
                 api_base=connection.api_base,
                 default_model=profile.model_id,
@@ -354,11 +345,11 @@ class ConnectionResolver:
                 compat=connection.compat,
                 auth_mode=connection.auth,
             )
-        else:
+        except ValueError as exc:
             raise ConfigError(
                 f"Unsupported adapter '{connection.adapter}' "
                 f"for connection '{connection.id}'"
-            )
+            ) from exc
 
         def current_credential():
             resolver = ConnectionResolver(

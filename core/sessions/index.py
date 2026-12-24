@@ -24,6 +24,7 @@ process.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sqlite3
@@ -58,6 +59,10 @@ CREATE TABLE IF NOT EXISTS session_tasks (
     status     TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_session ON session_tasks(session_id);
+CREATE TABLE IF NOT EXISTS session_signatures (
+    session_id TEXT PRIMARY KEY,
+    signature  TEXT NOT NULL
+);
 """
 
 _FTS_SCHEMA = (
@@ -93,7 +98,7 @@ class SessionIndex:
             conn = sqlite3.connect(str(path), check_same_thread=False)
             conn.execute("PRAGMA busy_timeout = 10000")
             try:
-                from core.persistence.sqlite_journal import journal_mode_for_path
+                from core.sqlite_journal import journal_mode_for_path
 
                 mode = journal_mode_for_path(path)
                 conn.execute(
@@ -143,10 +148,18 @@ class SessionIndex:
 
     # -- mutations ---------------------------------------------------------
 
-    def upsert_session(self, summary: SessionSummary) -> None:
+    def _rollback_quietly(self) -> None:
+        if self._conn is None:
+            return
+        try:
+            self._conn.rollback()
+        except sqlite3.Error:
+            pass
+
+    def upsert_session(self, summary: SessionSummary) -> bool:
         with self._lock:
             if self._conn is None:
-                return
+                return False
             try:
                 self._conn.execute(
                     "INSERT OR REPLACE INTO sessions "
@@ -162,13 +175,15 @@ class SessionIndex:
                     ),
                 )
                 self._conn.commit()
+                return True
             except sqlite3.Error:
-                pass
+                self._rollback_quietly()
+                return False
 
-    def upsert_task(self, session_id: str, task: SessionTask) -> None:
+    def upsert_task(self, session_id: str, task: SessionTask) -> bool:
         with self._lock:
             if self._conn is None:
-                return
+                return False
             try:
                 self._conn.execute(
                     "INSERT OR REPLACE INTO session_tasks "
@@ -176,15 +191,25 @@ class SessionIndex:
                     (task.task_id, session_id, task.task_kind, task.status),
                 )
                 self._conn.commit()
+                return True
             except sqlite3.Error:
-                pass
+                self._rollback_quietly()
+                return False
 
-    def upsert_search(self, session_id: str, title: str, body: str) -> None:
-        """Replace one session's search document (title + transcript text)."""
+    def upsert_search(self, session_id: str, title: str, body: str) -> bool:
+        """Replace one session's search document (title + transcript text).
+
+        Returns ``True`` when the document is current (or FTS is unavailable,
+        where searches fall back to the JSONL scan) and ``False`` when the
+        write failed, so the store never records a clean signature for a
+        stale search row.
+        """
 
         with self._lock:
-            if self._conn is None or not self._fts_ready:
-                return
+            if self._conn is None:
+                return False
+            if not self._fts_ready:
+                return True
             try:
                 self._conn.execute(
                     "DELETE FROM session_search WHERE session_id = ?", (session_id,)
@@ -199,8 +224,10 @@ class SessionIndex:
                     ),
                 )
                 self._conn.commit()
+                return True
             except sqlite3.Error:
-                pass
+                self._rollback_quietly()
+                return False
 
     def remove_session(self, session_id: str) -> None:
         with self._lock:
@@ -218,15 +245,23 @@ class SessionIndex:
                         "DELETE FROM session_search WHERE session_id = ?",
                         (session_id,),
                     )
+                self._conn.execute(
+                    "DELETE FROM session_signatures WHERE session_id = ?",
+                    (session_id,),
+                )
                 self._conn.commit()
             except sqlite3.Error:
-                pass
+                self._rollback_quietly()
 
-    def rebuild(self, sessions: list[Session]) -> None:
-        """Replace the whole index from a full disk scan (the cold path)."""
+    def rebuild(self, sessions: list[Session]) -> bool:
+        """Replace the whole index from a full disk scan (the cold path).
+
+        Returns ``False`` on a SQLite error so the store does not persist a
+        clean signature snapshot for a half-built index.
+        """
         with self._lock:
             if self._conn is None:
-                return
+                return False
             try:
                 self._conn.execute("DELETE FROM session_tasks")
                 self._conn.execute("DELETE FROM sessions")
@@ -271,8 +306,64 @@ class SessionIndex:
                         ],
                     )
                 self._conn.commit()
+                return True
             except sqlite3.Error:
-                pass
+                self._rollback_quietly()
+                return False
+
+    # -- persisted disk signatures --------------------------------------
+
+    def load_signatures(self) -> dict[str, tuple[int, ...]] | None:
+        """Return the signatures the index contents were reconciled against.
+
+        ``None`` means "unknown" (index unavailable or unreadable), which the
+        store treats as a fresh process that must rebuild from disk.
+        """
+        with self._lock:
+            if self._conn is None:
+                return None
+            try:
+                rows = self._conn.execute(
+                    "SELECT session_id, signature FROM session_signatures"
+                ).fetchall()
+            except sqlite3.Error:
+                return None
+        loaded: dict[str, tuple[int, ...]] = {}
+        for session_id, raw in rows:
+            try:
+                values = json.loads(raw)
+            except (TypeError, ValueError):
+                return None
+            if not isinstance(values, list) or not all(
+                isinstance(value, int) for value in values
+            ):
+                return None
+            loaded[session_id] = tuple(values)
+        return loaded
+
+    def save_signatures(self, signatures: dict[str, tuple[int, ...]]) -> bool:
+        """Persist the disk signatures matching the current index contents.
+
+        Written only after the index rows for those signatures are committed,
+        so a crash in between just re-indexes the changed sessions next start.
+        """
+        with self._lock:
+            if self._conn is None:
+                return False
+            try:
+                self._conn.execute("DELETE FROM session_signatures")
+                self._conn.executemany(
+                    "INSERT INTO session_signatures (session_id, signature) "
+                    "VALUES (?, ?)",
+                    [
+                        (session_id, json.dumps(list(signature)))
+                        for session_id, signature in signatures.items()
+                    ],
+                )
+                self._conn.commit()
+                return True
+            except sqlite3.Error:
+                return False
 
     # -- queries -----------------------------------------------------------
 

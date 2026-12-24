@@ -46,11 +46,10 @@ from pydantic import (
     model_validator,
 )
 from pydantic.alias_generators import to_camel
-
-from core.keyring import keyring_get  # P0-3: env → .env → OS keyring fallback
 from pydantic_settings import BaseSettings
 
 from core.agent_runtime.tools.mcp import MCPServerConfig
+from core.keyring import keyring_get  # P0-3: env → .env → OS keyring fallback
 from core.mcp.models import McpServerDefinition
 from core.providers.base import GenerationSettings, LLMProvider
 from core.providers.catalog import resolve_generation_max_tokens
@@ -109,6 +108,13 @@ class AgentDefaults(_Base):
     # ``DEEPCODE_MAX_OUTPUT_TOKENS`` overrides both. A fixed 8K default cut
     # large writes off mid-tool-call on models that publish far more.
     max_tokens: int | None = None
+    # Hard USD cap per AgentSession, checked after every provider response
+    # (Claude Agent SDK ``max_budget_usd`` semantics). ``DEEPCODE_MAX_BUDGET_USD``
+    # overrides it; None means uncapped.
+    max_budget_usd: float | None = None
+    # Maximum sub-agents running at once per top-level session
+    # (``DEEPCODE_MAX_CONCURRENT_SUBAGENTS`` overrides; None -> 5).
+    max_concurrent_subagents: int | None = None
     temperature: float = 0.1
     reasoning_effort: str | None = None
     # Agent preset id applied to NEW Sessions that do not pick one
@@ -122,9 +128,9 @@ class AgentDefaults(_Base):
     # Runner ergonomics (mirror nanobot's AgentDefaults).
     max_tool_iterations: int = 200
     # One tool result above this is spilled to disk and previewed in context.
-    # 25k chars ≈ 6k tokens; Claude-Code-shaped rather than the old 16k/60k
-    # pair (which never actually reached the live session).
-    max_tool_result_chars: int = 25_000
+    # 16k chars ≈ 4k tokens keeps old output from crowding the context while
+    # leaving a full output file for recall_tool_result.
+    max_tool_result_chars: int = 16_000
     context_window_tokens: int = 65_536
     # Model-free microcompact pass: when True, stale tool results are replaced
     # by a placeholder under the runner's pressure gate before the summarizer
@@ -132,6 +138,17 @@ class AgentDefaults(_Base):
     # Code, already-consumed output stops being re-sent once the session is
     # under pressure, while the latest batch and recent results stay verbatim.
     microcompact: bool = True
+    # 2.1.353-calibrated auto-compaction / idle-compaction knobs (see
+    # core.agent_runtime.auto_compact_window and core.agent_runtime.
+    # idle_compaction). ``auto_compact_window`` accepts an integer >= 100000
+    # or "auto" (defer to the model default: 1M models compact at 400K).
+    auto_compact_enabled: bool = True
+    auto_compact_window: int | str | None = None
+    idle_compaction: bool = True
+    precompute_compaction_enabled: bool = True
+    idle_compaction_minutes: int | None = None
+    idle_token_threshold: int | None = None
+    idle_compaction_min_tokens: int | None = None
     # Model-free middle-prune of oversized tool results (dsh's pruner, see
     # core.agent_runtime.pruner): a result longer than the threshold keeps its
     # head and tail with the middle elided, so the re-derivable bulk stops
@@ -435,6 +452,10 @@ class SecurityConfig(_Base):
     permission_mode: str = "full_auto"
     permissions: dict[str, Any] = Field(default_factory=dict)
     sandbox: bool = True
+    # Repository-supplied AGENTS.md/DEEPCODE.md is only treated as standing
+    # instructions when the user opts in here (or via the env var). A project
+    # config can never turn this on for itself.
+    trust_repo_instructions: bool = False
 
 
 class WorkspaceConfig(_Base):
@@ -617,6 +638,10 @@ class LLMLoggerConfig(_Base):
 class DeepCodeConfig(BaseSettings):
     """Root configuration loaded from ``deepcode_config.json``."""
 
+    # Optional built-in execution profile (fast/balanced/deep/ci/low_noise or
+    # a JSON profile path). DEEPCODE_PROFILE overrides it per process; the
+    # session factory maps iterations/parallelism/approval mode from it.
+    profile: str | None = None
     agents: AgentsConfig = Field(default_factory=AgentsConfig)
     providers: ProvidersConfig = Field(default_factory=ProvidersConfig)
     # Canonical MCP client configuration for the coding agent. The legacy
@@ -918,71 +943,12 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
-def split_project_security(
-    raw: dict[str, Any],
-) -> tuple[dict[str, Any], list[str]]:
-    """A project layer's ``security`` block without what a project may not
-    set, and the (camelCase) names of the settings left out: Full access and
-    a sandbox that is off (see :func:`_project_runtime_layer`)."""
-
-    security = raw.get("security")
-    kept: dict[str, Any] = {}
-    ignored: list[str] = []
-    for key, value in (security if isinstance(security, dict) else {}).items():
-        if key in {"accessPreset", "access_preset"} and value == "full_access":
-            ignored.append("accessPreset")
-        elif key == "sandbox" and value is not True:
-            ignored.append("sandbox")
-        else:
-            kept[key] = value
-    return kept, ignored
-
-
-def _project_runtime_layer(raw: dict[str, Any]) -> dict[str, Any]:
-    """Return project settings without user-owned provider routing.
-
-    Projects may select a user connection through ``agents.*.connection``.
-    Named profiles, API bases, and headers are always user-owned: otherwise a
-    repository could redirect a credential inherited from the user config or
-    environment. For legacy compatibility a project-level literal ``apiKey``
-    remains readable against the registry provider's trusted default endpoint;
-    all routing fields are discarded.
-
-    ``dictation`` is discarded for the same reason: its endpoint receives raw
-    microphone audio, so a cloned repository must not be able to point it at a
-    host of its own choosing.
-
-    ``security`` may tighten but not remove the command sandbox: trusting a
-    folder lets the agent work there and never grants Full access, which the
-    user confirms for themselves. So ``accessPreset: full_access`` and a
-    legacy ``sandbox: false`` are discarded.
-    """
-
-    sanitized = dict(raw)
-    if sanitized.pop("dictation", None) is not None:
-        logger.trace("Ignoring project dictation endpoint; dictation is user-owned")
-    if isinstance(raw.get("security"), dict):
-        kept, ignored = split_project_security(raw)
-        if ignored:
-            logger.trace("Ignoring project security that would remove the sandbox")
-        sanitized["security"] = kept
-    providers = raw.get("providers")
-    if not isinstance(providers, dict):
-        return sanitized
-    sanitized_providers: dict[str, Any] = {}
-    for name, value in providers.items():
-        if name == "profiles" or not isinstance(value, dict):
-            continue
-        if "apiKey" in value:
-            sanitized_providers[name] = {"apiKey": value["apiKey"]}
-        elif "api_key" in value:
-            sanitized_providers[name] = {"api_key": value["api_key"]}
-    if sanitized_providers:
-        sanitized["providers"] = sanitized_providers
-    else:
-        sanitized.pop("providers", None)
-    logger.trace("Ignoring project provider routing; LLM connections are user-scoped")
-    return sanitized
+from core.config_project_layer import (
+    _project_runtime_layer,
+    collect_unknown_project_keys,
+    project_config_warnings,
+    split_project_security,
+)
 
 
 def _resolve_env_refs(value: Any, *, path: str = "") -> Any:
@@ -1083,9 +1049,12 @@ def load_config(config_path: str | Path | None = None) -> DeepCodeConfig:
     else:
         sources = [home_config_path(), default_config_path()]
         base = _load_raw(sources[0])  # user-level, cwd-independent
-        project = _project_runtime_layer(_load_raw(sources[1]))  # cwd-scoped
+        project = _project_runtime_layer(_load_raw(sources[1]), base=base)  # cwd-scoped
         raw = _deep_merge(base, project)
 
+    from core.config_overlay import apply_env_overlay
+
+    raw = apply_env_overlay(raw)
     return _validated(_resolve_env_refs(raw), sources)
 
 
@@ -1117,7 +1086,9 @@ def effective_config_layers(
     base = _load_raw(home_config_path())
     project: dict[str, Any] = {}
     if workspace is not None:
-        project = _project_runtime_layer(_load_raw(project_config_path(workspace)))
+        project = _project_runtime_layer(
+            _load_raw(project_config_path(workspace)), base=base
+        )
     merged = _deep_merge(base, project)
 
     def leaf_paths(tree: Any, prefix: str = "") -> set[str]:
@@ -1177,8 +1148,11 @@ def load_config_for_workspace(workspace: str | Path) -> DeepCodeConfig:
 
     sources = [home_config_path(), project_config_path(workspace)]
     base = _load_raw(sources[0])
-    project = _project_runtime_layer(_load_raw(sources[1]))
-    return _validated(_resolve_env_refs(_deep_merge(base, project)), sources)
+    project = _project_runtime_layer(_load_raw(sources[1]), base=base)
+    from core.config_overlay import apply_env_overlay
+
+    merged = apply_env_overlay(_deep_merge(base, project))
+    return _validated(_resolve_env_refs(merged), sources)
 
 
 # ---------------------------------------------------------------------------
@@ -1315,20 +1289,11 @@ def make_llm_provider(
     # `effective_base` so the spec's own default endpoint is judged too.
     enforce_provider_egress(config, spec, effective_base, phase=phase)
 
-    if backend == "anthropic":
-        from core.providers.anthropic import AnthropicProvider
+    from core.providers.factory import build_provider
 
-        provider: LLMProvider = AnthropicProvider(
-            api_key=api_key,
-            api_base=effective_base,
-            default_model=chosen_model,
-            extra_headers=extra_headers,
-            compat=provider_cfg.compat if provider_cfg else None,
-        )
-    elif backend == "openai_compat":
-        from core.providers.openai_compat import OpenAICompatProvider
-
-        provider = OpenAICompatProvider(
+    try:
+        provider = build_provider(
+            adapter=backend,
             api_key=api_key,
             api_base=effective_base,
             default_model=chosen_model,
@@ -1338,10 +1303,10 @@ def make_llm_provider(
             compat=provider_cfg.compat if provider_cfg else None,
             auth_mode=auth_mode,
         )
-    else:
+    except ValueError as exc:
         raise ValueError(
             f"Unsupported provider backend '{backend}' for spec '{spec.name}'"
-        )
+        ) from exc
 
     provider.generation = GenerationSettings(
         temperature=settings.temperature,
@@ -1358,7 +1323,6 @@ __all__ = [
     "AgentsConfig",
     "ConfigError",
     "ConnectionProfileConfig",
-    "ManualModelConfig",
     "DeepCodeConfig",
     "DictationConfig",
     "DocumentSegmentationConfig",
@@ -1370,16 +1334,20 @@ __all__ = [
     "LoggerPathSettings",
     "LoggerTaskFile",
     "MCPServerSchema",
+    "ManualModelConfig",
     "McpServerDefinition",
     "ProviderConfig",
     "ProvidersConfig",
     "ResolvedAgentSettings",
     "ToolsConfig",
     "WorkspaceConfig",
+    "collect_unknown_project_keys",
     "credential_variables",
     "deepcode_home",
     "default_config_path",
     "home_config_path",
     "load_config",
     "make_llm_provider",
+    "project_config_warnings",
+    "split_project_security",
 ]

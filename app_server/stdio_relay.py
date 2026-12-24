@@ -21,6 +21,17 @@ from app_server.protocol.models import Response
 from app_server.service_state import ServiceFiles
 
 
+def _connect_timeout() -> float:
+    """Outer bound for ``initialize`` (including a cold service boot).
+
+    Derived from the launcher's shared readiness timeout so the service's own
+    readiness error surfaces before this generic relay timeout.
+    """
+    from app_server.service_lifecycle import _START_READY_TIMEOUT
+
+    return _START_READY_TIMEOUT + 10.0
+
+
 def serve_relay(files: ServiceFiles, source: BinaryIO, sink: BinaryIO) -> int:
     """Bounded pipes keep slow/closed Desktop clients from retaining the service."""
     incoming: queue.Queue[bytes | None] = queue.Queue(maxsize=32)
@@ -92,12 +103,11 @@ def serve_relay(files: ServiceFiles, source: BinaryIO, sink: BinaryIO) -> int:
             client.connect(params, start=True), loop
         )
         try:
-            # `start=True` may have to boot the service first: cold start walks
-            # the sessions tree and re-applies Windows ACLs (25-90s measured,
-            # cli.service_cli._START_READY_TIMEOUT allows up to 240s). A short
-            # cap here made INK fail with "Service connection timed out" when
-            # launched while the kernel was still starting.
-            return future.result(timeout=250)
+            # `start=True` may have to boot the service first. The inner wait
+            # is bounded by cli.service_cli._START_READY_TIMEOUT; give it a
+            # little longer so the service's own readiness error surfaces
+            # instead of this generic connection timeout.
+            return future.result(timeout=_connect_timeout())
         except concurrent.futures.TimeoutError:
             future.cancel()
             raise RpcError(
@@ -161,7 +171,7 @@ def serve_relay(files: ServiceFiles, source: BinaryIO, sink: BinaryIO) -> int:
                         )
                     result = ServiceClient(files).call("status")
                 elif request.method == "service/stop":
-                    from cli.service_cli import stop_service
+                    from app_server.service_lifecycle import stop_service
 
                     if request.params:
                         raise RpcError(

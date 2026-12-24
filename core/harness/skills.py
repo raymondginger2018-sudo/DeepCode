@@ -35,13 +35,23 @@ def _agentic_skill_notice(skill_file: Path) -> str:
     workspace 外路径/引擎不可用/任何异常 → 空串 (advisory 铁律: 不破坏加载)。
     """
     try:
-        # 跨树懒加载: core/ → deepcode-engine-mcp/mcp_servers/ (平级扁平模块)
-        engine_dir = (
-            Path(__file__).resolve().parents[2] / "deepcode-engine-mcp" / "mcp_servers"
+        # 跨树懒加载: core/ → deepcode-engine-mcp/mcp_servers/ (不修改 sys.path)
+        import importlib.util
+
+        policy_file = (
+            Path(__file__).resolve().parents[2]
+            / "deepcode-engine-mcp"
+            / "mcp_servers"
+            / "agentic_policy.py"
         )
-        if str(engine_dir) not in sys.path:
-            sys.path.insert(0, str(engine_dir))
-        import agentic_policy
+        agentic_policy = sys.modules.get("agentic_policy")
+        if agentic_policy is None:
+            spec = importlib.util.spec_from_file_location("agentic_policy", policy_file)
+            if spec is None or spec.loader is None:
+                return ""
+            agentic_policy = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = agentic_policy
+            spec.loader.exec_module(agentic_policy)
 
         try:
             rel = os.path.relpath(str(skill_file), os.getcwd())

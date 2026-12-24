@@ -54,6 +54,7 @@ DEFAULT_SMOKE_TESTS = [
 ALWAYS_LINTED = [
     "scripts/scan_secrets.py",
     "scripts/check_file_sizes.py",
+    "scripts/check_import_boundaries.py",
     "scripts/land_check.py",
     "scripts/sync_mcp_config.py",
     "scripts/skill_audit.py",

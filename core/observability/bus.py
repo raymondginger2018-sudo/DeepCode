@@ -25,9 +25,9 @@ target file, so it cannot live in the record constructor. MCP and system
 records keep their existing formats and are deliberately **not** chained:
 the forensic question is about credential flow to the model endpoint, and
 mixing three schemas into one chain would make the verifier's line numbers
-meaningless. Telemetry stays local (console + JSONL sinks only); do not add
-a network exporter here — ``MCPLogRecord.arguments_preview`` can contain
-credentials.
+meaningless. Raw records stay local (console + JSONL sinks); the optional
+network exporter in :mod:`core.observability.otel` carries **metrics only**
+— never previews, which can contain credentials.
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ from typing import TYPE_CHECKING, Any, TextIO
 from loguru import logger as _loguru_logger
 
 from core.observability.context import current_session_id, current_task_id
+from core.observability.otel import record_llm_metric, record_mcp_metric
 from core.observability.records import (
     LLMLogRecord,
     MCPLogRecord,
@@ -71,7 +72,7 @@ def _redacted_preview(value: Any, limit: int) -> str | None:
         "no",
     }:
         return truncate(value, limit)
-    from core.harness.redaction import redact_text
+    from core.redaction import redact_text
 
     if not isinstance(value, str):
         try:
@@ -371,6 +372,14 @@ def log_llm_call(
         tool_calls_sha256=tool_calls_sha256,
     )
     _append_llm_record(_resolve_channel_path(record.task_id, "llm.jsonl"), record)
+    record_llm_metric(
+        provider=provider,
+        model=model,
+        phase=phase,
+        status=status,
+        usage=usage,
+        duration_ms=duration_ms,
+    )
 
 
 def log_mcp_call(
@@ -396,6 +405,12 @@ def log_mcp_call(
         error=_redacted_preview(error, _MCP_PREVIEW_CHARS),
     )
     _write_jsonl(_resolve_channel_path(record.task_id, "mcp.jsonl"), record.to_jsonl())
+    record_mcp_metric(
+        server=server,
+        tool=tool,
+        status=status,
+        duration_ms=duration_ms,
+    )
 
 
 # ---------------------------------------------------------------------------

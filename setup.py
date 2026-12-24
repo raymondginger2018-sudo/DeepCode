@@ -15,6 +15,7 @@ PRODUCT_PACKAGES = (
     "app_server",
     "cli",
     "core",
+    "deepcode_security",
     "eval",
     "prompts",
     "tools",
@@ -114,6 +115,9 @@ setuptools.setup(
         # the core install stays lean; `lark_oapi` is imported lazily only when
         # the bridge actually runs. Install with `pip install .[feishu]`.
         "feishu": ["lark-oapi>=1.4.0"],
+        # ACP agent (`deepcode acp`) used by Zed / JetBrains / Neovim / Emacs.
+        # Imported only by app_server.acp_agent, so core installs stay lean.
+        "acp": ["agent-client-protocol>=1.1,<2"],
         "test": [
             "pytest>=8,<10",
             "pytest-asyncio>=1,<2",
@@ -148,6 +152,7 @@ setuptools.setup(
             "builtin/*/assets/*",
         ],
         "core.agent_presets": ["builtin/*.md"],
+        "core.harness.agents": ["builtin/*.md"],
         "core.mcp": ["presets.json"],
         "tools": ["*.yaml"],
     },

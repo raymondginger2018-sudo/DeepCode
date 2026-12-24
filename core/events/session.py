@@ -19,39 +19,34 @@ Design:
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from functools import partial
 from pathlib import Path
-from time import monotonic
 from typing import Any
 from uuid import uuid4
 
 from loguru import logger
 
 from core.agent_runtime.compaction import message_chars
+from core.agent_runtime.compaction_policy import CompactionClock
 from core.agent_runtime.context import EnvironmentContext
 from core.agent_runtime.helpers import user_message
-from core.agent_runtime.hook import AgentHook, AgentHookContext
 from core.agent_runtime.microcompact import MicrocompactPolicy
 from core.agent_runtime.pruner import ToolResultPruner
-from core.agent_runtime.runner import AgentRunner, AgentRunSpec
+from core.agent_runtime.runner import AgentRunSpec
+from core.agent_runtime.runner_factory import new_agent_runner
 from core.agent_runtime.token_meter import ProviderAnchoredTokenMeter
-from core.agent_runtime.tools.base import ToolResult
-from core.agent_runtime.tools.model_notes import without_error_hint
 from core.agent_runtime.tools.registry import ToolRegistry
 from core.events.protocol import (
+    PLAN_TOOL_NAMES,
     AgentMessage,
-    AgentMessageCompleted,
-    AgentMessageDelta,
     AgentMessagePhase,
-    AgentReasoningCompleted,
-    AgentReasoningDelta,
-    AgentReasoningStarted,
     ErrorEvent,
     Event,
     Interrupt,
-    ModelUsageRecorded,
     Op,
     Shutdown,
     ShutdownComplete,
@@ -59,22 +54,22 @@ from core.events.protocol import (
     SkillLoadFailed,
     Submission,
     TaskComplete,
-    ToolCompleted,
-    ToolStarted,
     TurnStarted,
     UserInput,
-    describe_tool_activity,
     parse_plan_update,
-    summarize_call,
-    summarize_result,
 )
 from core.mcp.models import McpStartupError
 from core.mcp.runtime import McpSessionRuntime
 from core.providers.base import LLMProvider
 from core.providers.catalog import context_window_for
-from core.reasoning import ReasoningAvailability, ReasoningChannel
 from core.skills.models import SkillError
 from core.skills.runtime import SkillRuntime, SkillTurnContext
+from core.events.session_hooks import (
+    SessionHookMixin,
+    _EventEmittingHook,
+    _stop_continuation_reason,
+)
+from core.events.session_hooks import display_preview  # noqa: F401 - re-exported for callers
 
 # Claude-Code-shaped tool-result budget: a result larger than this is spilled
 # to disk (full text recoverable via the returned path) and the model sees a
@@ -97,329 +92,19 @@ _UNSET_PRUNER = object()
 _DEFAULT_TOOL_LOOP_TEMPERATURE = 0.1
 
 
-def _one_line_detail(value: str, *, limit: int = 80) -> str:
-    """Bound a tool-declared presentation value without inspecting its data."""
+def _model_fallbacks_from_env() -> tuple[str, ...]:
+    """P0-4 refusal fallback chain from ``DEEPCODE_MODEL_FALLBACKS``.
 
-    if not isinstance(value, str):
-        return ""
-    text = value.strip().splitlines()[0] if value.strip() else ""
-    return text[:limit] + ("…" if len(text) > limit else "")
-
-
-def display_preview(result: Any, *, hook_context_at: int | None = None) -> str:
-    """The bounded preview of a tool result that people see.
-
-    It leaves out what only the model needs: the error hint, and hook context
-    from ``hook_context_at`` on (see ``ToolEvent``). Used for a live Turn's
-    tool items and for those rebuilt from the session file, so both read the
-    same.
+    Comma-separated model ids tried in order when the model replies with a
+    policy refusal. Empty (the default) disables the switch — the refusal is
+    then returned as the final answer, unchanged from before.
     """
-    if hook_context_at is not None:
-        result = result[:hook_context_at]
-    if isinstance(result, str):
-        # A ToolResult is a str too; the preview needs only its text.
-        result = without_error_hint(str(result))
-    return summarize_result(result)
+
+    raw = os.environ.get("DEEPCODE_MODEL_FALLBACKS", "")
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
-def _is_error_result(result: Any) -> bool:
-    if isinstance(result, ToolResult):
-        return result.is_error
-    text = result if isinstance(result, str) else str(result)
-    stripped = text.lstrip()
-    return stripped.startswith("Error") or "permission denied" in stripped[:40]
-
-
-def _stop_continuation_reason(outcome: Any) -> str | None:
-    if isinstance(outcome, str):
-        reason = outcome.strip()
-        return reason or None
-    if outcome is None or not getattr(outcome, "block", False):
-        return None
-    reason = getattr(outcome, "block_reason", None)
-    return reason.strip() if isinstance(reason, str) and reason.strip() else None
-
-
-class _EventEmittingHook(AgentHook):
-    """Bridge kernel hook callbacks onto the event queue in real time."""
-
-    def __init__(
-        self,
-        emit,
-        *,
-        streaming: bool = False,
-        emit_deltas: bool | None = None,
-        usage_sink=None,
-        reasoning_effort: str | None = None,
-        tools: ToolRegistry | None = None,
-    ) -> None:
-        super().__init__()
-        self._emit = emit
-        self._streaming = streaming
-        self._emit_deltas = streaming if emit_deltas is None else emit_deltas
-        self._usage_sink = usage_sink
-        self._reasoning_effort = reasoning_effort
-        self._tools = tools
-        self._reasoning_context_id: int | None = None
-        self._reasoning_id: str | None = None
-        self._reasoning_summary = ""
-        self._reasoning_trace = ""
-        self._reasoning_started_at: float | None = None
-        self._message_id: str | None = None
-        self._message_text = ""
-        self._last_message_id: str | None = None
-        self._last_message_text = ""
-
-    def wants_streaming(self) -> bool:
-        # Routes the kernel through chat_stream_with_retry so assistant text
-        # arrives as deltas; each delta is forwarded onto the event queue.
-        return self._streaming
-
-    async def before_model_request(self, context: AgentHookContext) -> None:
-        """Arm one displayable provider response.
-
-        Internal compaction requests do not cross this boundary, so their
-        reasoning never leaks into the user transcript.
-        """
-
-        self._reasoning_context_id = id(context)
-        self._reasoning_id = None
-        self._reasoning_summary = ""
-        self._reasoning_trace = ""
-        self._reasoning_started_at = monotonic()
-
-    async def on_stream(self, context: AgentHookContext, delta: str) -> None:
-        if not delta:
-            return
-        if self._message_id is None:
-            self._message_id = uuid4().hex
-            self._message_text = ""
-        self._message_text += delta
-        if self._emit_deltas:
-            self._emit(
-                AgentMessageDelta(
-                    delta=delta,
-                    message_id=self._message_id,
-                )
-            )
-
-    def _ensure_reasoning_started(self) -> str:
-        reasoning_id = self._reasoning_id
-        if reasoning_id is None:
-            reasoning_id = uuid4().hex
-            self._reasoning_id = reasoning_id
-            self._emit(
-                AgentReasoningStarted(
-                    reasoning_id=reasoning_id,
-                    effort=self._reasoning_effort,
-                )
-            )
-        return reasoning_id
-
-    def _emit_reasoning_delta(
-        self,
-        channel: ReasoningChannel,
-        delta: str,
-    ) -> None:
-        if not delta:
-            return
-        reasoning_id = self._ensure_reasoning_started()
-        self._emit(
-            AgentReasoningDelta(
-                reasoning_id=reasoning_id,
-                channel=channel,
-                delta=delta,
-            )
-        )
-
-    async def on_reasoning_stream(
-        self,
-        context: AgentHookContext,
-        delta: str,
-        channel: ReasoningChannel,
-    ) -> None:
-        if not delta or id(context) != self._reasoning_context_id:
-            return
-        if channel is ReasoningChannel.SUMMARY:
-            self._reasoning_summary += delta
-        else:
-            self._reasoning_trace += delta
-        if self._emit_deltas:
-            self._emit_reasoning_delta(channel, delta)
-
-    async def on_stream_end(
-        self,
-        context: AgentHookContext,
-        *,
-        resuming: bool,
-    ) -> None:
-        """Close one provider response item without deciding the final answer.
-
-        Every response segment first completes as commentary. AgentSession
-        upgrades the actual last segment to ``final_answer`` after all stop
-        hooks and injections have settled.
-        """
-
-        if not self._emit_deltas:
-            self._message_id = None
-            self._message_text = ""
-            return
-        response_text = (
-            context.response.content
-            if context.response is not None
-            and isinstance(context.response.content, str)
-            else ""
-        )
-        text = response_text or self._message_text
-        if not text:
-            self._message_id = None
-            self._message_text = ""
-            return
-        message_id = self._message_id or uuid4().hex
-        self._emit(
-            AgentMessageCompleted(
-                message_id=message_id,
-                text=text,
-                phase=AgentMessagePhase.COMMENTARY,
-            )
-        )
-        self._last_message_id = message_id
-        self._last_message_text = text
-        self._message_id = None
-        self._message_text = ""
-
-    async def on_model_response(self, context: AgentHookContext) -> None:
-        usage = {
-            str(key): value
-            for key, value in context.usage.items()
-            if isinstance(value, int) and not isinstance(value, bool) and value >= 0
-        }
-        if usage:
-            if self._usage_sink is not None:
-                self._usage_sink(usage)
-            self._emit(
-                ModelUsageRecorded(
-                    response_ordinal=context.response_ordinal,
-                    usage=usage,
-                )
-            )
-        if id(context) != self._reasoning_context_id or context.response is None:
-            return
-
-        response = context.response
-        summary = response.reasoning_summary or self._reasoning_summary
-        trace = response.reasoning_content or self._reasoning_trace
-        if trace and trace == summary:
-            trace = ""
-        has_opaque_state = bool(response.provider_state or response.thinking_blocks)
-        if not summary and not trace and not has_opaque_state:
-            self._reasoning_context_id = None
-            self._reasoning_started_at = None
-            return
-
-        if not self._emit_deltas:
-            self._emit_reasoning_delta(ReasoningChannel.SUMMARY, summary)
-            self._emit_reasoning_delta(ReasoningChannel.PROVIDER_TRACE, trace)
-        else:
-            if summary.startswith(self._reasoning_summary):
-                self._emit_reasoning_delta(
-                    ReasoningChannel.SUMMARY,
-                    summary[len(self._reasoning_summary) :],
-                )
-            if trace.startswith(self._reasoning_trace):
-                self._emit_reasoning_delta(
-                    ReasoningChannel.PROVIDER_TRACE,
-                    trace[len(self._reasoning_trace) :],
-                )
-
-        reasoning_id = self._ensure_reasoning_started()
-        started_at = self._reasoning_started_at
-        duration_ms = (
-            max(0, int((monotonic() - started_at) * 1000))
-            if started_at is not None
-            else None
-        )
-        self._emit(
-            AgentReasoningCompleted(
-                reasoning_id=reasoning_id,
-                summary_text=summary,
-                trace_text=trace,
-                availability=(
-                    ReasoningAvailability.AVAILABLE
-                    if summary or trace
-                    else ReasoningAvailability.OPAQUE
-                ),
-                effort=self._reasoning_effort,
-                duration_ms=duration_ms,
-            )
-        )
-        self._reasoning_context_id = None
-        self._reasoning_id = None
-        self._reasoning_summary = ""
-        self._reasoning_trace = ""
-        self._reasoning_started_at = None
-
-    def final_message_id(self, text: str) -> str:
-        """Reuse the streamed item's ID only when its authoritative text matches."""
-
-        if self._last_message_id is not None and self._last_message_text == text:
-            return self._last_message_id
-        return uuid4().hex
-
-    async def before_execute_tools(self, context: AgentHookContext) -> None:
-        for call in context.tool_calls:
-            detail: str | None = None
-            if self._tools is not None:
-                tool = self._tools.get(call.name)
-                if tool is not None:
-                    try:
-                        detail = tool.presentation_detail(call.arguments)
-                    except Exception as exc:  # noqa: BLE001 - presentation boundary
-                        logger.warning(
-                            "Ignoring unsafe tool presentation detail ({})",
-                            type(exc).__name__,
-                        )
-                        detail = ""
-            if detail is None:
-                detail = summarize_call(call.name, call.arguments)
-            else:
-                detail = _one_line_detail(detail)
-            self._emit(
-                ToolStarted(
-                    call_id=call.id,
-                    name=call.name,
-                    detail=detail,
-                    activity=describe_tool_activity(call.name, call.arguments),
-                )
-            )
-
-    async def after_iteration(self, context: AgentHookContext) -> None:
-        # The runner reports one event per call, in order.
-        for call, result, event in zip(
-            context.tool_calls, context.tool_results, context.tool_events
-        ):
-            is_error = _is_error_result(result)
-            if call.name.lower() == "update_plan" and not is_error:
-                try:
-                    self._emit(parse_plan_update(call.arguments))
-                except ValueError:
-                    logger.warning(
-                        "update_plan succeeded but its arguments could not be projected"
-                    )
-            self._emit(
-                ToolCompleted(
-                    call_id=call.id,
-                    name=call.name,
-                    is_error=is_error,
-                    result_preview=display_preview(
-                        result, hook_context_at=event.get("hook_context_at")
-                    ),
-                    denied=event.get("status") == "denied",
-                )
-            )
-
-
-class AgentSession:
+class AgentSession(SessionHookMixin):
     """A conversational agent addressed through the SQ/EQ protocol."""
 
     def __init__(
@@ -436,9 +121,20 @@ class AgentSession:
         context_note_sink: Any | None = None,
         history_sink: Any | None = None,
         hooks_engine: Any | None = None,
+        # Extension-API intercept hooks composed after external policy hooks
+        # (pre) and before external post hooks (post); None is zero cost.
+        extra_pre_tool_hook: Any | None = None,
+        extra_post_tool_hook: Any | None = None,
         agent_context: tuple[str, str] | None = None,
         context_window_tokens: int | None = None,
         microcompact: bool = False,
+        auto_compact_enabled: bool = True,
+        auto_compact_window: int | str | None = None,
+        subagent_auto_compact_window: int | str | None = None,
+        cli_auto_compact_window: int | str | None = None,
+        server_auto_compact_window: int | str | None = None,
+        completion_requirement: Any | None = None,
+        idle_compaction_settings: Any | None = None,
         max_tool_result_chars: int | None = None,
         tool_result_pruner: ToolResultPruner | None | object = _UNSET_PRUNER,
         workspace: str | Path | None = None,
@@ -449,10 +145,18 @@ class AgentSession:
         tool_filter: Any | None = None,
         closure_callback: Any | None = None,
         token_allowance: Any | None = None,
+        cost_budget: Any | None = None,
         mcp_runtime: McpSessionRuntime | None = None,
+        compaction_clock: CompactionClock | None = None,
         provider_cleanup: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
-        self._runner = AgentRunner(provider)
+        self._runner = new_agent_runner(provider)
+        # Boundary-aware compaction clock: allows a rewrite just after the
+        # agent closes or advances a plan step when the economics repay it.
+        # The pressure gauge remains the unconditional backstop.
+        self._compaction_clock = (
+            compaction_clock if compaction_clock is not None else CompactionClock()
+        )
         self._provider = provider
         self._provider_cleanup = provider_cleanup
         self._tools = tools
@@ -473,6 +177,8 @@ class AgentSession:
         # (each prompt) here, and PreToolUse/PostToolUse in the runner. None when
         # no hooks are configured, so the whole feature is dormant at zero cost.
         self._hooks_engine = hooks_engine
+        self._extra_pre_tool_hook = extra_pre_tool_hook
+        self._extra_post_tool_hook = extra_post_tool_hook
         if hooks_engine is not None:
             # Model-backed hooks (``type: prompt|agent``) need this session's
             # provider; attach it before any event can dispatch.
@@ -503,6 +209,38 @@ class AgentSession:
         # "clear old, already-consumed tool output"); a caller can still pass
         # False explicitly to opt out.
         self._microcompact = microcompact
+        if self._hooks_engine is not None and hasattr(
+            self._hooks_engine, "set_context_window_size"
+        ):
+            self._hooks_engine.set_context_window_size(self._context_window_tokens)
+        # 2.1.353-calibrated auto-compaction window / idle compaction. A None
+        # ``idle_compaction_settings`` resolves from env + defaults so every
+        # AgentSession gets the mechanism; the runner keeps the legacy trigger
+        # for small (< 100k) context windows.
+        from core.agent_runtime.idle_compaction import IdleCompactionSettings
+
+        self._auto_compact_enabled = bool(auto_compact_enabled)
+        self._auto_compact_window = auto_compact_window
+        self._subagent_auto_compact_window = subagent_auto_compact_window
+        self._cli_auto_compact_window = cli_auto_compact_window
+        self._server_auto_compact_window = server_auto_compact_window
+        self._completion_requirement = completion_requirement
+        # Lazily-built manager for server-managed window hot updates (2.1.352:
+        # running sessions follow changes to a managed window). The runner
+        # re-resolves the window every turn, so storing the value on the
+        # session is enough for the next turn to see it.
+        self._auto_compact_window_manager: Any | None = None
+        self._idle_compaction_settings = (
+            idle_compaction_settings
+            if idle_compaction_settings is not None
+            else IdleCompactionSettings.from_sources(env=_os.environ)
+        )
+        # One-shot idle-compaction entry signals (2.1.353): ``resumed`` is
+        # armed by load_history (session resume), ``away`` by mark_away()
+        # (host saw the user return after an absence). Both are consumed by
+        # the next turn's AgentRunSpec.
+        self._resume_compaction_pending = False
+        self._away_compaction_pending = False
         # Resolved cap for tool results entering the model-visible history.
         # None keeps the module default; hosts wire it from user settings.
         self._max_tool_result_chars = (
@@ -551,10 +289,15 @@ class AgentSession:
         # request (see ``AgentRunSpec.token_allowance``). Goal Turns use it so
         # a Goal's budget holds inside a Turn.
         self._token_allowance = token_allowance
+        # Optional hard USD spend fuse (core.agent_runtime.cost_budget). Shared
+        # across every run this session builds, so the cap is cumulative over
+        # the session rather than per Turn.
+        self._cost_budget = cost_budget
         # P1-5: compaction summaries → memory vault (compacted sessions stay
         # retrievable). Built once here so auto and manual compaction share it.
         self._compaction_summary_sink = self._make_compaction_summary_sink()
         from core.loop.side_query import (
+            memory_citer_for,
             memory_extractor_for,
             memory_selector_for,
         )
@@ -565,7 +308,14 @@ class AgentSession:
         # without a side query, gets None and pays nothing.
         self._memory_selector = memory_selector_for(self._workspace)
         self._memory_extractor = memory_extractor_for(self._workspace)
+        # Local citation bookkeeping: bumps usage for notes the final reply
+        # cites, when memory context was injected this run.
+        self._memory_citer = memory_citer_for(self._workspace)
         self._mcp_runtime = mcp_runtime
+        # Session-teardown callbacks: run once from aclose() before resources
+        # are released. Used by best-effort post-session reconciliation (e.g.
+        # the protected-config guard restoring files a session touched).
+        self._shutdown_callbacks: list[Callable[[], Any]] = []
         # Secret-free immutable selection used by persistence/frontends.
         self.execution_profile = execution_profile
 
@@ -764,8 +514,102 @@ class AgentSession:
 
         ``messages`` are chat-format dicts (``{"role", "content"}``); the
         system prompt is prepended per turn, so it must not be included.
+        A non-empty load arms the one-shot resume compaction signal so the
+        first turn can swap in a summary ("Resumed from a summary").
         """
         self._history = [dict(m) for m in messages]
+        self._resume_compaction_pending = bool(self._history)
+        self._restore_plan_from_history()
+        if self._history:
+            # A fresh resume may compact again even if an earlier resume
+            # already consumed the signal in this runner.
+            try:
+                self._runner.reset_idle_compaction_signals(None)
+            except Exception:  # noqa: BLE001 - signal reset is best-effort
+                pass
+
+    def _restore_plan_from_history(self) -> None:
+        """Seed the plan tool from the newest valid persisted plan call.
+
+        App-server session rebuilds and CLI resumes create a fresh
+        ``UpdatePlanTool``; replaying the last ``update_plan``/``plan``
+        arguments keeps the checklist visible and lets the model continue it.
+        An empty history (or no valid plan call) clears any stale state.
+        """
+        tools = self._tools
+        if tools is None:
+            return
+        tool = tools.get("update_plan") or tools.get("plan")
+        restore = getattr(tool, "restore_plan", None)
+        if not callable(restore):
+            return
+        latest = None
+        for message in self._history:
+            if not isinstance(message, dict) or message.get("role") != "assistant":
+                continue
+            calls = message.get("tool_calls")
+            if not isinstance(calls, list):
+                continue
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                function = call.get("function")
+                if not isinstance(function, dict):
+                    continue
+                if (
+                    str(function.get("name") or "").strip().lower()
+                    not in PLAN_TOOL_NAMES
+                ):
+                    continue
+                arguments = function.get("arguments")
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except json.JSONDecodeError:
+                        continue
+                if not isinstance(arguments, dict):
+                    continue
+                try:
+                    latest = parse_plan_update(arguments)
+                except ValueError:
+                    continue
+        restore(latest.plan if latest is not None else ())
+
+    def mark_away(self) -> None:
+        """Signal that the user returned after an absence.
+
+        The next turn passes ``away=True`` to the runner; when the session
+        is past the idle threshold a held summary is swapped in as the
+        "Compacted using a summary written while you were away" summary.
+        """
+        self._away_compaction_pending = True
+
+    def set_server_auto_compact_window(self, value: Any) -> Any:
+        """Apply a server-managed ``autoCompactWindow`` hot (next turn).
+
+        Mirrors Claude Code 2.1.352: running sessions follow changes to a
+        managed window without a restart. The window is re-resolved on every
+        turn from the session fields, so updating them is enough — the
+        manager call validates/records the value the same way the standalone
+        manager API does.
+        """
+        from core.agent_runtime.auto_compact_window import AutoCompactWindowManager
+
+        if self._auto_compact_window_manager is None:
+            self._auto_compact_window_manager = AutoCompactWindowManager(
+                self._context_window_tokens,
+                configured=self._auto_compact_window,
+                model_id=self._model,
+            )
+        resolved = self._auto_compact_window_manager.apply_server_window(value)
+        self._server_auto_compact_window = value
+        return resolved
+
+    def clear_server_auto_compact_window(self) -> None:
+        """Remove a server-managed window; the next turn re-resolves normally."""
+        if self._auto_compact_window_manager is not None:
+            self._auto_compact_window_manager.clear_server_window()
+        self._server_auto_compact_window = None
 
     def _sync_environment_context(self) -> None:
         """Keep one durable environment slot at the front of history.
@@ -784,7 +628,9 @@ class AgentSession:
                 return
         self._history.insert(0, current.message())
 
-    async def compact(self, *, instructions: str | None = None) -> dict[str, Any]:
+    async def compact(
+        self, *, instructions: str | None = None, intra_turn: bool = False
+    ) -> dict[str, Any]:
         """Manually summarize older history (the `/compact` command, per dsh).
 
         Operates on the RESIDENT model context only — the canonical Session
@@ -809,10 +655,11 @@ class AgentSession:
             context_window_tokens=self._context_window_tokens,
             token_meter=self._token_meter,
             compaction_summary_sink=self._compaction_summary_sink,
+            cost_budget=self._cost_budget,
         )
         before = list(self._history)
         compacted, reason = await self._runner.compact_history(
-            spec, before, instructions=instructions
+            spec, before, instructions=instructions, intra_turn=intra_turn
         )
         if compacted is None:
             raise RuntimeError(reason)
@@ -862,198 +709,6 @@ class AgentSession:
             await self.submit(submission.op)
         finally:
             self._submission_id.reset(token)
-
-    async def aclose(self) -> None:
-        """Cancel active work and release session-owned tool processes."""
-
-        task = self._active_turn_task or self._current_task
-        if task is not None and not task.done():
-            if task.cancelling() == 0:
-                task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-        await self._run_end_hook(reason="other")
-        control = getattr(self, "_agent_control", None)
-        if control is not None:
-            await control.close()
-        if self._mcp_runtime is not None:
-            await self._mcp_runtime.aclose()
-        await self._tools.aclose()
-        if self._provider_cleanup is not None:
-            await self._provider_cleanup()
-            self._provider_cleanup = None
-
-    async def _cancel_turn_subagents(self) -> None:
-        """Stop delegated work without letting repeated Stop interrupt teardown."""
-
-        control = getattr(self, "_agent_control", None)
-        if control is not None:
-            cleanup_task = asyncio.create_task(control.cancel_running())
-            while True:
-                try:
-                    await asyncio.shield(cleanup_task)
-                    break
-                except asyncio.CancelledError:
-                    # Stop can race with the short finishing phase. It may
-                    # cancel the parent Turn, but it must not cancel child
-                    # teardown or suppress the terminal event. Further Stop
-                    # requests see the parent task's cancelling state and do
-                    # not inject another cancellation.
-                    if cleanup_task.cancelled():
-                        raise
-                    if cleanup_task.done():
-                        cleanup_task.result()
-                        break
-
-    async def _run_start_hook(self):
-        """Run SessionStart, or SubagentStart when this is a sub-agent session.
-
-        Returns the start outcome (context + optional block) or ``None`` if the
-        event isn't configured / the hook failed (failures are logged, not fatal).
-        """
-        engine = self._hooks_engine
-        try:
-            if self._agent_context is not None:
-                if not engine.has_event("SubagentStart"):
-                    return None
-                agent_id, agent_type = self._agent_context
-                return await engine.run_subagent_start(agent_id, agent_type)
-            if not engine.has_event("SessionStart"):
-                return None
-            return await engine.run_session_start("startup")
-        except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
-            logger.exception("start hook failed")
-            return None
-
-    async def _run_end_hook(self, reason: str = "other") -> None:
-        """Run SessionEnd hooks when the session itself terminates.
-
-        Notification-only: a failure is logged and never crashes the
-        shutdown. Fired exactly once from ``submit(Shutdown)`` or the actual
-        resource teardown path, whichever comes first. ``other`` is the
-        compatible exit reason for a DeepCode runtime shutdown; per-turn
-        notifications belong to the Stop event, not SessionEnd.
-        """
-        async with self._session_end_lock:
-            if self._session_end_fired:
-                return
-            self._session_end_fired = True
-            # Spawned agents use their dedicated SubagentStop lifecycle.
-            if self._agent_context is not None:
-                return
-            engine = self._hooks_engine
-            if engine is None or not engine.has_event("SessionEnd"):
-                return
-            try:
-                await engine.run_session_end(reason=reason)
-            except Exception:  # noqa: BLE001 - hooks never crash a shutdown
-                logger.exception("session end hook failed")
-
-    async def _run_model_hook(self, handler, payload_json: str):
-        """Run a model-backed (``prompt``/``agent``) hook on this session's provider.
-
-        The hook's ``prompt`` is the instruction. ``$ARGUMENTS`` is replaced by
-        the hook payload; without it the payload is appended as context. The
-        model's reply is returned as stdout so the ordinary per-event decoder
-        applies unchanged.
-        """
-        import asyncio as _asyncio
-
-        from core.harness.hooks.execution import CommandResult
-
-        prompt = handler.prompt or ""
-        if "$ARGUMENTS" in prompt:
-            instruction = prompt.replace("$ARGUMENTS", payload_json)
-        else:
-            instruction = f"{prompt}\n\nHook input (JSON):\n{payload_json}"
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You are a hook judge for a coding agent. Follow the user's "
-                    "hook instruction exactly and reply only with the JSON "
-                    "decision it requests. Do not use tools."
-                ),
-            },
-            {"role": "user", "content": instruction},
-        ]
-        try:
-            response = await _asyncio.wait_for(
-                self._provider.chat(
-                    messages,
-                    model=self._model or None,
-                    max_tokens=1024,
-                    temperature=0.0,
-                ),
-                timeout=handler.timeout_sec,
-            )
-        except _asyncio.TimeoutError:
-            return CommandResult(
-                None, "", "", f"hook timed out after {handler.timeout_sec}s", 0
-            )
-        except Exception as exc:  # noqa: BLE001 - hooks never crash a turn
-            logger.debug("model-backed hook failed", exc_info=True)
-            return CommandResult(None, "", "", f"hook model call failed: {exc}", 0)
-        content = (response.content or "").strip()
-        if response.error_status_code is not None or response.error_kind:
-            return CommandResult(
-                None,
-                "",
-                "",
-                f"hook model call failed: {response.error_kind or response.error_status_code}",
-                0,
-            )
-        # Tolerate a fenced JSON reply; the decoder expects bare JSON.
-        if content.startswith("```"):
-            lines = content.splitlines()
-            if len(lines) >= 2 and lines[-1].strip().startswith("```"):
-                content = "\n".join(lines[1:-1]).strip()
-        return CommandResult(0, content, "", None, 0)
-
-    async def run_notification_hook(
-        self,
-        message: str,
-        *,
-        title: str = "",
-        notification_type: str = "general",
-    ) -> None:
-        """Best-effort Notification hook; never blocks the caller."""
-        engine = self._hooks_engine
-        if engine is None or not engine.has_event("Notification"):
-            return
-        try:
-            await engine.run_notification(
-                message, title=title, notification_type=notification_type
-            )
-        except Exception:  # noqa: BLE001 - notifications are observational
-            logger.debug("notification hook failed", exc_info=True)
-
-    async def _run_prompt_hooks(
-        self, text: str, hook_contexts: list[str]
-    ) -> str | None:
-        """Run SessionStart (once) + UserPromptSubmit hooks.
-
-        Appends any injected context to ``hook_contexts`` and returns a block
-        message if UserPromptSubmit blocked the turn, else ``None``. A hook
-        failure is logged and ignored — hooks never crash a turn.
-        """
-        engine = self._hooks_engine
-        if not self._session_started:
-            self._session_started = True
-            out = await self._run_start_hook()
-            if out is not None:
-                hook_contexts.extend(out.additional_contexts)
-                if out.block:
-                    return out.block_reason or "Session blocked by a start hook."
-        if engine.has_event("UserPromptSubmit"):
-            try:
-                out = await engine.run_user_prompt_submit(text)
-            except Exception:  # noqa: BLE001 - defensive boundary: failures stay errors-as-data
-                logger.exception("UserPromptSubmit hook failed")
-                return None
-            hook_contexts.extend(out.additional_contexts)
-            if out.block:
-                return out.block_reason or "Prompt blocked by a UserPromptSubmit hook."
-        return None
 
     async def _run_user_input(self, op: UserInput | str) -> None:
         """Resolve one immutable turn and run it through the shared kernel.
@@ -1315,6 +970,24 @@ class AgentSession:
             elif self._hooks_engine.has_event("Stop"):
                 stop_hook = self._hooks_engine.run_stop
 
+        if (
+            self._extra_pre_tool_hook is not None
+            or self._extra_post_tool_hook is not None
+        ):
+            from core.extension_api.integrations import (
+                compose_post_tool_hooks,
+                compose_pre_tool_hooks,
+            )
+
+            # External policy pre-hook first, intercept pipeline second;
+            # post order is reversed so the pipeline sees the raw response.
+            pre_tool_hook = compose_pre_tool_hooks(
+                pre_tool_hook, self._extra_pre_tool_hook
+            )
+            post_tool_hook = compose_post_tool_hooks(
+                self._extra_post_tool_hook, post_tool_hook
+            )
+
         if stop_hook is not None or self._closure_callback is not None:
             external_stop_hook = stop_hook
 
@@ -1425,6 +1098,15 @@ class AgentSession:
             workspace=self._workspace,
             context_window_tokens=self._context_window_tokens,
             microcompact=MicrocompactPolicy() if self._microcompact else None,
+            auto_compact_enabled=self._auto_compact_enabled,
+            auto_compact_window=self._auto_compact_window,
+            subagent_auto_compact_window=self._subagent_auto_compact_window,
+            cli_auto_compact_window=self._cli_auto_compact_window,
+            server_auto_compact_window=self._server_auto_compact_window,
+            completion_requirement=self._completion_requirement,
+            idle_compaction_settings=self._idle_compaction_settings,
+            resumed=self._resume_compaction_pending,
+            away=self._away_compaction_pending,
             hook=event_hook,
             permission_checker=self._permission_checker,
             approval_callback=self._approval_callback,
@@ -1455,8 +1137,21 @@ class AgentSession:
             # extra call" rather than as a missing feature.
             memory_selector=self._memory_selector,
             memory_extractor=self._memory_extractor,
+            memory_citer=self._memory_citer,
+            refresh_tools=(
+                self._mcp_runtime.refresh_tools_if_dirty
+                if self._mcp_runtime is not None
+                else None
+            ),
+            continuity_annex=True,
             token_allowance=self._token_allowance,
+            cost_budget=self._cost_budget,
+            compaction_clock=self._compaction_clock,
+            model_fallbacks=_model_fallbacks_from_env(),
         )
+        # Both entry signals are one-shot: consumed by this turn's spec.
+        self._resume_compaction_pending = False
+        self._away_compaction_pending = False
 
         try:
             self._current_task = asyncio.ensure_future(self._runner.run(spec))

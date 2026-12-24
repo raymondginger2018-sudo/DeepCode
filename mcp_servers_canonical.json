@@ -18,15 +18,27 @@
     "playwright": {
       "command": "npx",
       "args": [
-        "@playwright/mcp@latest"
+        "@playwright/mcp@latest",
+        "--browser",
+        "msedge",
+        "--headless",
+        "--no-sandbox",
+        "--isolated"
       ]
     },
     "chrome-devtools": {
-      "command": "C:/Users/Raymond Ginger/AppData/Roaming/npm/chrome-devtools-mcp.cmd",
+      "command": "npx",
       "args": [
+        "-y",
+        "chrome-devtools-mcp@latest",
+        "--executablePath",
+        "${DEEPCODE_EDGE_PATH}",
+        "--headless",
+        "--isolated",
+        "--chromeArg=--no-sandbox",
+        "--chromeArg=--disable-gpu",
         "--no-usage-statistics",
-        "--no-performance-crux",
-        "--isolated"
+        "--no-performance-crux"
       ]
     },
     "filesystem": {
@@ -34,7 +46,7 @@
       "args": [
         "-y",
         "@modelcontextprotocol/server-filesystem",
-        "C:/deepcode/core"
+        "${DEEPCODE_ROOT}/core"
       ]
     },
     "sqlite": {
@@ -43,7 +55,7 @@
         "-y",
         "mcp-server-sqlite",
         "--db",
-        "C:/deepcode/database.db"
+        "${DEEPCODE_ROOT}/database.db"
       ]
     },
     "duckdb": {
@@ -81,7 +93,7 @@
         "mcp"
       ],
       "env": {
-        "PROJECT_PATH": "C:/deepcode/core"
+        "PROJECT_PATH": "${DEEPCODE_ROOT}/core"
       }
     },
     "harmonyos": {
@@ -114,7 +126,7 @@
     "winapp": {
       "command": "node",
       "args": [
-        "C:/Users/Raymond Ginger/AppData/Roaming/npm/node_modules/winapp-mcp/bin/winapp-mcp.js"
+        "${DEEPCODE_USER_HOME}/AppData/Roaming/npm/node_modules/winapp-mcp/bin/winapp-mcp.js"
       ]
     },
     "notion": {
@@ -128,7 +140,7 @@
       "command": "uv",
       "args": [
         "--directory",
-        "C:/Users/Raymond Ginger/multiCAD-mcp",
+        "${DEEPCODE_USER_HOME}/multiCAD-mcp",
         "run",
         "python",
         "src/server.py"
@@ -138,7 +150,7 @@
       "command": "uv",
       "args": [
         "--directory",
-        "C:/deepcode/tools/ghidra-mcp",
+        "${DEEPCODE_ROOT}/tools/ghidra-mcp",
         "run",
         "bridge-mcp-ghidra",
         "--transport",
@@ -150,46 +162,46 @@
       }
     },
     "rea": {
-      "command": "C:/Users/Raymond Ginger/AppData/Roaming/npm/rea.cmd",
+      "command": "${DEEPCODE_USER_HOME}/AppData/Roaming/npm/rea.cmd",
       "args": [
         "--mcp"
       ],
       "env": {
-        "GHIDRA_INSTALL_DIR": "C:/ghidra_12.1.2_PUBLIC"
+        "GHIDRA_INSTALL_DIR": "${DEEPCODE_GHIDRA_DIR}"
       }
     },
     "router-mcp": {
-      "command": "C:/Users/Raymond Ginger/AppData/Local/Python/pythoncore-3.14-64/python.exe",
+      "command": "${DEEPCODE_PYTHON}",
       "args": [
-        "C:/deepcode/core/mcp_servers/router_mcp_server.py"
+        "${DEEPCODE_ROOT}/deepcode_security/mcp_servers/router_mcp_server.py"
       ],
       "env": {
         "DEEPSEEK_API_KEY": "${DEEPSEEK_API_KEY}"
       }
     },
     "bounty-mcp": {
-      "command": "C:/Users/Raymond Ginger/AppData/Local/Python/pythoncore-3.14-64/python.exe",
+      "command": "${DEEPCODE_PYTHON}",
       "args": [
-        "C:/deepcode/core/mcp_servers/bounty_mcp.py"
+        "${DEEPCODE_ROOT}/deepcode_security/mcp_servers/bounty_mcp.py"
       ],
       "env": {
         "PYTHONIOENCODING": "utf-8"
       }
     },
     "bugcrowd-brain": {
-      "command": "C:/Users/Raymond Ginger/AppData/Local/Python/pythoncore-3.14-64/python.exe",
+      "command": "${DEEPCODE_PYTHON}",
       "args": [
-        "C:/deepcode/tools/bugcrowd-brain/server.py"
+        "${DEEPCODE_ROOT}/tools/bugcrowd-brain/server.py"
       ],
       "env": {
         "PYTHONIOENCODING": "utf-8",
-        "H1_DISCLOSED_DB": "C:/deepcode/tools/h1-brain/disclosed_reports.db"
+        "H1_DISCLOSED_DB": "${DEEPCODE_ROOT}/tools/h1-brain/disclosed_reports.db"
       }
     },
     "h1-brain": {
-      "command": "C:/Users/Raymond Ginger/AppData/Local/Python/pythoncore-3.14-64/python.exe",
+      "command": "${DEEPCODE_PYTHON}",
       "args": [
-        "C:/deepcode/tools/h1-brain/server.py"
+        "${DEEPCODE_ROOT}/tools/h1-brain/server.py"
       ],
       "env": {
         "PYTHONIOENCODING": "utf-8",
@@ -198,25 +210,25 @@
       }
     },
     "inti-brain": {
-      "command": "C:/Users/Raymond Ginger/AppData/Local/Python/pythoncore-3.14-64/python.exe",
+      "command": "${DEEPCODE_PYTHON}",
       "args": [
-        "C:/deepcode/tools/inti-brain/server.py"
+        "${DEEPCODE_ROOT}/tools/inti-brain/server.py"
       ],
       "env": {
         "PYTHONIOENCODING": "utf-8",
         "INTI_USERNAME": "${INTI_USERNAME}",
         "INTI_API_TOKEN": "${INTI_API_TOKEN}",
-        "DISCLOSED_DB_FILE": "C:/deepcode/tools/h1-brain/disclosed_reports.db"
+        "DISCLOSED_DB_FILE": "${DEEPCODE_ROOT}/tools/h1-brain/disclosed_reports.db"
       }
     },
     "codebase-memory-mcp": {
-      "command": "C:/Users/Raymond Ginger/.local/bin/codebase-memory-mcp.exe"
+      "command": "${DEEPCODE_USER_HOME}/.local/bin/codebase-memory-mcp.exe"
     },
     "deepcode-decompiler": {
-      "command": "C:/deepcode/tools/.venv-decompiler/Scripts/python.exe",
+      "command": "${DEEPCODE_ROOT}/tools/.venv-decompiler/Scripts/python.exe",
       "args": [
         "-I",
-        "C:/deepcode/tools/mcp_decompiler_server.py"
+        "${DEEPCODE_ROOT}/tools/mcp_decompiler_server.py"
       ],
       "env": {
         "PYTHONIOENCODING": "utf-8"
@@ -239,9 +251,9 @@
       ]
     },
     "lightrag-mcp": {
-      "command": "C:/deepcode/.venv/Scripts/python.exe",
+      "command": "${DEEPCODE_PYTHON}",
       "args": [
-        "C:/deepcode/core/mcp_servers/lightrag_mcp_server.py"
+        "${DEEPCODE_ROOT}/core/mcp_servers/lightrag_mcp_server.py"
       ],
       "env": {
         "PYTHONIOENCODING": "utf-8",
@@ -250,15 +262,35 @@
       }
     },
     "mgp-mcp": {
-      "command": "C:/deepcode/.venv/Scripts/python.exe",
+      "command": "${DEEPCODE_PYTHON}",
       "args": [
-        "C:/deepcode/core/mcp_servers/mgp_mcp_server.py"
+        "${DEEPCODE_ROOT}/core/mcp_servers/mgp_mcp_server.py"
       ],
       "env": {
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
         "MGP_BASE_URL": "http://127.0.0.1:8080",
         "_comment": "MGP governed-memory bridge; gateway at 127.0.0.1:8080 (tools/mgp/start-mgp.ps1)"
+      }
+    },
+    "retools": {
+      "command": "${DEEPCODE_PYTHON}",
+      "args": [
+        "${DEEPCODE_ROOT}/deepcode_security/mcp_servers/retools_mcp_server.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
+      }
+    },
+    "pentools": {
+      "command": "${DEEPCODE_PYTHON}",
+      "args": [
+        "${DEEPCODE_ROOT}/deepcode_security/mcp_servers/pentools_mcp_server.py"
+      ],
+      "env": {
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1"
       }
     }
   }

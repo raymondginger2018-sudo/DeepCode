@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
+import json
 import logging
 import os
 import sqlite3
+import threading
 import time
-from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path
 
 from core.agent_presets import METADATA_KEY as PRESET_METADATA_KEY
@@ -24,60 +23,41 @@ from core.harness.output_styles import (
     resolve_output_style,
     selected_output_style_name,
 )
-from core.config import ConfigError, load_config_for_workspace
 from core.application.errors import (
     ConflictError,
     InvalidArgumentError,
     ProjectNotFoundError,
     ThreadNotFoundError,
     ThreadUnreadableError,
-    WorkspaceOutOfScopeError,
 )
 from core.application.event_service import EventBroker
-from core.application.views import item_view, thread_view, turn_view, workflow_view
-from core.domain.common import new_id, utc_now
-from core.domain.event import DomainEvent
-from core.domain.execution_profile import (
-    MAX_CONTEXT_WINDOW_TOKENS,
-    MIN_CONTEXT_WINDOW_TOKENS,
-    ExecutionProfile,
-    ExecutionSelection,
-)
+from core.application.thread_materialization import ThreadMaterializationMixin
+from core.application.thread_projection_fields import ThreadProjectionFieldsMixin
+from core.application.thread_reconciliation import ThreadReconciliationMixin
+from core.domain.common import utc_now
 from core.domain.execution_security import (
     ExecutionAccessPreset,
-    ExecutionSecurityProfile,
-    parse_access_preset_override,
 )
-from core.domain.item import Item, ItemKind, ItemStatus
-from core.domain.message_provenance import TurnInputSource
-from core.domain.project import Project, TrustState
-from core.domain.runtime_coordination import ExecutionClass
-from core.domain.thread import Thread, ThreadMode, ThreadStatus
-from core.domain.turn import Turn, TurnExecutor, TurnStatus
-from core.domain.workflow import WorkflowRun, WorkflowStatus
+from core.domain.item import Item, ItemKind
+from core.domain.project import TrustState
+from core.domain.thread import Thread, ThreadMode
 from core.agent_runtime.tools.model_notes import before_hook_context
 from core.events.session import display_preview
-from core.persistence.automation_repository import AutomationRepository
 from core.persistence.database import Database
-from core.persistence.event_repository import EventRepository
-from core.persistence.execution_repository import ItemRepository, TurnRepository
-from core.persistence.legacy_import_repository import LegacyImportRepository
 from core.persistence.project_repository import ProjectRepository
 from core.persistence.thread_repository import ThreadRepository
-from core.persistence.workflow_repository import WorkflowRepository
 from core.providers.reasoning import normalize_reasoning_effort
 from core.sessions import Session, SessionMessage, SessionStore
-from core.sessions.transcript import (
-    is_compaction_checkpoint as _is_compaction_checkpoint,
-    is_context_note,
-)
 
 logger = logging.getLogger(__name__)
 
-_DESKTOP_KIND = "desktop"
-_AUTOMATION_KIND = "automation"
-_MISSING_WORKSPACE_DIR = ".missing-workspaces"
-_UNSET = object()
+from core.persistence.event_repository import EventRepository  # noqa: F401 - patched by tests
+from core.application.thread_types import (
+    _UNSET,
+    _DESKTOP_KIND,
+    _ProjectScope,
+)
+
 
 # Claude Code headless flags: ``--append-system-prompt``,
 # ``--allowedTools`` and ``--disallowedTools`` narrow one Session. They ride
@@ -220,7 +200,11 @@ def _projected_item_payload(message: SessionMessage) -> dict[str, object]:
     }
 
 
-class ThreadService:
+class ThreadService(
+    ThreadProjectionFieldsMixin,
+    ThreadReconciliationMixin,
+    ThreadMaterializationMixin,
+):
     """Expose canonical SessionStore records through Desktop Thread projections.
 
     JSONL sessions own identity, title, transcript, workspace origin, model,
@@ -245,7 +229,7 @@ class ThreadService:
         self._unreadable_reported: set[str] = set()
         # Reconcile is a repair pass, not something every list read needs.
         # Repeating it per RPC costs ~0.7s on this machine (109 sessions) and
-        # INK issues several list calls while mounting. Throttle to one pass
+        # The TUI issues several list calls while mounting. Throttle to one pass
         # per window; recovery still forces a full pass.
         try:
             interval = float(
@@ -255,13 +239,178 @@ class ThreadService:
             interval = 5.0
         self._reconcile_interval_s = max(0.0, interval)
         self._last_reconcile_at = 0.0
+        # What a previous pass already verified, keyed by the Session's
+        # stat signature. An unchanged JSONL file cannot drift from its
+        # projection, so periodic passes only pay for sessions that moved.
+        # A timed full pass (re-reading every session, changed or not) is
+        # opt-in only: on a large store (hundreds of sessions / ~750 MB of
+        # JSONL) it takes tens of seconds and used to run on the request
+        # thread every 5 minutes, stalling ``thread/list`` and the
+        # ``thread/start`` queued behind it until the client timed out.
+        # Recovery boundaries still pass ``force=True``.
+        self._reconciled_signatures: dict[str, tuple[int, ...]] = (
+            self._load_signature_cache()
+        )
+        self._persisted_signatures: dict[str, tuple[int, ...]] = dict(
+            self._reconciled_signatures
+        )
+        try:
+            full_interval = float(
+                os.environ.get("DEEPCODE_THREAD_FULL_RECONCILE_INTERVAL_S", "0")
+            )
+        except ValueError:
+            full_interval = 0.0
+        self._full_reconcile_interval_s = max(0.0, full_interval)
+        self._last_full_reconcile_at = 0.0
+        # Read-path reconciliation is asynchronous: list() schedules a
+        # background pass and returns the current projection, so a changed or
+        # large Session can never hold the RPC request thread.
+        self._reconcile_lock = threading.RLock()
+        self._reconcile_thread_lock = threading.Lock()
+        self._reconcile_thread: threading.Thread | None = None
+        self._reconcile_wake = threading.Event()
+        self._reconcile_stop = threading.Event()
+        self._closed = False
 
-    def reconcile(self, *, force: bool = False) -> int:
+    def schedule_reconcile(self) -> None:
+        """Wake the background reconciler; never runs a pass on the caller."""
+
+        if self._closed:
+            return
+        with self._reconcile_thread_lock:
+            if self._reconcile_thread is None or not self._reconcile_thread.is_alive():
+                self._reconcile_thread = threading.Thread(
+                    target=self._reconcile_loop,
+                    name="deepcode-thread-reconcile",
+                    daemon=True,
+                )
+                self._reconcile_thread.start()
+        self._reconcile_wake.set()
+
+    def _reconcile_loop(self) -> None:
+        # Event-driven: a list/request wakes the worker; no idle polling.
+        while not self._reconcile_stop.is_set():
+            self._reconcile_wake.wait()
+            self._reconcile_wake.clear()
+            if self._reconcile_stop.is_set():
+                break
+            try:
+                self.reconcile()
+            except Exception:  # background repair must not die
+                logger.exception("background thread reconcile failed")
+
+    def close(self) -> None:
+        """Stop the background reconciler (daemon; bounded wait)."""
+
+        self._closed = True
+        self._reconcile_stop.set()
+        self._reconcile_wake.set()
+        with self._reconcile_thread_lock:
+            thread = self._reconcile_thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _session_signature(self, session_id: str) -> tuple[int, ...] | None:
+        accessor = getattr(self.session_store, "session_signature", None)
+        if accessor is None:
+            return None
+        try:
+            return accessor(session_id)
+        except OSError:
+            return None
+
+    @property
+    def _signature_cache_path(self) -> Path:
+        path = self.database.path
+        return path.with_name(f"{path.name}.thread-reconcile.json")
+
+    def _database_identity(self) -> dict[str, object]:
+        try:
+            stat = self.database.path.stat()
+        except OSError:
+            return {
+                "path": str(self.database.path.resolve()),
+                "device": None,
+                "inode": None,
+            }
+        return {
+            "path": str(self.database.path.resolve()),
+            "device": stat.st_dev,
+            "inode": stat.st_ino,
+        }
+
+    def _load_signature_cache(self) -> dict[str, tuple[int, ...]]:
+        """Load stat fingerprints verified by the previous process.
+
+        Startup reconciliation on a large store otherwise re-parses every
+        JSONL transcript (hundreds of sessions / ~750 MB), delaying readiness
+        even when nothing changed. The cache is tied to the projection SQLite
+        file identity so a rebuilt database re-verifies from scratch, and any
+        JSONL stat change still forces that session through reconciliation.
+        """
+
+        path = self._signature_cache_path
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return {}
+        if not isinstance(payload, dict) or payload.get("version") != 1:
+            return {}
+        if payload.get("database") != self._database_identity():
+            return {}
+        raw = payload.get("signatures")
+        if not isinstance(raw, dict):
+            return {}
+        signatures: dict[str, tuple[int, ...]] = {}
+        for session_id, value in raw.items():
+            if not isinstance(session_id, str) or not isinstance(value, list):
+                continue
+            if not all(isinstance(item, int) for item in value):
+                continue
+            signatures[session_id] = tuple(value)
+        return signatures
+
+    def _save_signature_cache(self, signatures: dict[str, tuple[int, ...]]) -> None:
+        if signatures == self._persisted_signatures:
+            return
+        path = self._signature_cache_path
+        payload = {
+            "version": 1,
+            "database": self._database_identity(),
+            "signatures": {
+                session_id: list(signature)
+                for session_id, signature in sorted(signatures.items())
+            },
+        }
+        temporary = path.with_name(f"{path.name}.tmp")
+        try:
+            temporary.write_text(
+                json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            os.replace(temporary, path)
+        except OSError:
+            logger.exception("failed to persist thread reconcile signatures")
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        self._persisted_signatures = dict(signatures)
+
+    def reconcile(self, *, force: bool = False, trust_cached: bool = False) -> int:
         """Repair both sides without treating established sessions as legacy.
 
         Throttled by default; pass ``force=True`` at recovery boundaries.
+        ``trust_cached`` lets startup reuse signatures verified by a previous
+        process against the same projection database, reconciling only
+        sessions whose JSONL changed.
         """
 
+        with self._reconcile_lock:
+            return self._reconcile_locked(force=force, trust_cached=trust_cached)
+
+    def _reconcile_locked(self, *, force: bool, trust_cached: bool) -> int:
         now = time.monotonic()
         if (
             not force
@@ -270,15 +419,34 @@ class ThreadService:
         ):
             return 0
         self._last_reconcile_at = now
+        timed_full = (
+            self._full_reconcile_interval_s > 0
+            and now - self._last_full_reconcile_at >= self._full_reconcile_interval_s
+        )
+        full = force or timed_full
+        recheck_all = timed_full or (force and not trust_cached)
+        if full:
+            self._last_full_reconcile_at = now
         self._adopt_sqlite_only_threads()
         # One read-only snapshot for the whole pass. A current projection
         # writes nothing, so it stays on this shared connection; only a
         # session that actually needs repair pays for its own write
         # transaction. Per-session snapshots cost ~0.7s over 109 sessions.
-        dirty: list[tuple[object, Path]] = []
+        dirty: list[tuple[object, Path, tuple[int, ...] | None]] = []
+        current: dict[str, tuple[int, ...]] = {}
         with self.database.snapshot() as connection:
+            scope = _ProjectScope(ProjectRepository(connection).list(limit=100_000))
             for summary in self.session_store.list_sessions(limit=100_000):
-                session = self.session_store.get_session(summary.session_id)
+                session_id = summary.session_id
+                signature = self._session_signature(session_id)
+                if (
+                    not recheck_all
+                    and signature is not None
+                    and self._reconciled_signatures.get(session_id) == signature
+                ):
+                    current[session_id] = signature
+                    continue
+                session = self.session_store.get_session(session_id)
                 if session is None:
                     continue
                 workspace = self._workspace_overrides.get(
@@ -291,15 +459,27 @@ class ThreadService:
                         workspace=workspace,
                         project_hint=None,
                         event_type=None,
+                        scope=scope,
                     )
                 except sqlite3.OperationalError as exc:
                     if exc.sqlite_errorcode != sqlite3.SQLITE_READONLY:
                         raise
-                    dirty.append((session, workspace))
+                    dirty.append((session, workspace, signature))
+                else:
+                    if signature is not None:
+                        current[session_id] = signature
         repaired = 0
-        for session, _workspace in dirty:
-            _thread, changed = self._ensure_projection(session)
+        for session, workspace, signature in dirty:
+            _thread, changed = self._ensure_projection(
+                session,
+                workspace_override=workspace,
+                scope=scope,
+            )
             repaired += int(changed)
+            if signature is not None:
+                current[session.session_id] = signature
+        self._reconciled_signatures = current
+        self._save_signature_cache(current)
         return repaired
 
     def start(
@@ -323,6 +503,8 @@ class ThreadService:
         disallowed_tools: tuple[str, ...] | None = None,
         append_system_prompt: str | None = None,
         output_style: str | None = None,
+        auto_compact_window: int | str | None = None,
+        max_iterations: int | None = None,
     ) -> Thread:
         clean_title = title.strip()
         if not clean_title:
@@ -473,6 +655,20 @@ class ThreadService:
             # a service-side Session build sees exactly what the client asked
             # for (``--add-dir`` parity).
             metadata["additional_directories"] = extra_directories
+        if auto_compact_window is not None:
+            # ``--autocompact`` flag: persisted by value so a resumed Session
+            # keeps the window and a service-side build applies it.
+            metadata["auto_compact_window"] = auto_compact_window
+        if max_iterations is not None:
+            if (
+                isinstance(max_iterations, bool)
+                or not isinstance(max_iterations, int)
+                or max_iterations < 1
+            ):
+                raise InvalidArgumentError("max_iterations must be a positive integer")
+            # ``--max-iterations`` flag: persisted by value for the same
+            # embedded/service build parity as ``auto_compact_window``.
+            metadata["max_iterations"] = max_iterations
 
         session = self.session_store.create_session(
             title=clean_title,
@@ -674,7 +870,9 @@ class ThreadService:
                 if ProjectRepository(connection).get(project_id) is None:
                     raise ProjectNotFoundError(f"project not found: {project_id}")
         exact_cwd = str(self._existing_directory(cwd)) if cwd is not None else None
-        self.reconcile()
+        # Read model: never reconcile on the request thread. The background
+        # loop applies any out-of-band Session changes shortly after.
+        self.schedule_reconcile()
         with self.database.read() as connection:
             rows = ThreadRepository(connection).list_all(
                 include_archived=include_archived,
@@ -849,6 +1047,50 @@ class ThreadService:
             raise ThreadNotFoundError(f"thread not found: {thread_id}")
         return self._project_updated_session(thread_id, "thread.reconciled")
 
+    def add_additional_directories(
+        self, thread_id: str, directories: tuple[str, ...]
+    ) -> tuple[str, ...]:
+        """Widen this Session's writable roots (``/add-dir`` mid-session).
+
+        Roots are persisted by value so a resumed Session keeps the fence.
+        A resident runtime rebuilds on its next Turn because the runtime key
+        includes the stored roots.
+        """
+
+        session = self.session_store.get_session(thread_id)
+        if session is None:
+            raise ThreadNotFoundError(f"thread not found: {thread_id}")
+        workspace = self._workspace_for(session)
+        stored = session.metadata.get("additional_directories")
+        merged = (
+            [str(value) for value in stored if isinstance(value, str) and value.strip()]
+            if isinstance(stored, (list, tuple))
+            else []
+        )
+        for value in directories:
+            if not isinstance(value, str) or not value.strip():
+                raise InvalidArgumentError("directory must not be empty")
+            candidate = Path(os.path.expanduser(value.strip()))
+            if not candidate.is_absolute():
+                candidate = workspace / candidate
+            try:
+                resolved = str(candidate.resolve(strict=True))
+            except OSError as exc:
+                raise InvalidArgumentError(
+                    f"directory does not exist: {value}"
+                ) from exc
+            if not Path(resolved).is_dir():
+                raise InvalidArgumentError(f"not a directory: {value}")
+            if resolved not in merged:
+                merged.append(resolved)
+        if not self.session_store.update_metadata(
+            thread_id,
+            {"additional_directories": merged},
+        ):
+            raise ThreadNotFoundError(f"thread not found: {thread_id}")
+        self._project_updated_session(thread_id, "thread.reconciled")
+        return tuple(merged)
+
     def list_output_styles(self, project_id: str) -> dict:
         """Available styles for one project's workspace, plus the selection."""
 
@@ -924,1139 +1166,3 @@ class ThreadService:
             raise ThreadNotFoundError(f"thread not found: {session_id}")
         thread, _changed = self._ensure_projection(session, event_type=event_type)
         return thread
-
-    def _ensure_projection(
-        self,
-        session: Session,
-        *,
-        project_hint: str | None = None,
-        workspace_override: Path | None = None,
-        event_type: str | None = None,
-    ) -> tuple[Thread, bool]:
-        workspace = (
-            workspace_override
-            or self._workspace_overrides.get(session.session_id)
-            or self._workspace_for(session)
-        )
-        # Nearly every read, list and resume finds the projection current.
-        # Reconcile in a read-only snapshot first, so comparing a long Session
-        # neither takes nor waits for the write lock. Only when that pass has
-        # something to write does it run again, in a write transaction.
-        try:
-            with self.database.snapshot() as connection:
-                projected, _events = self._reconcile_projection(
-                    connection,
-                    session,
-                    workspace=workspace,
-                    project_hint=project_hint,
-                    event_type=event_type,
-                )
-            return projected, False
-        except sqlite3.OperationalError as exc:
-            if exc.sqlite_errorcode != sqlite3.SQLITE_READONLY:
-                raise
-        with self.database.transaction() as connection:
-            projected, events = self._reconcile_projection(
-                connection,
-                session,
-                workspace=workspace,
-                project_hint=project_hint,
-                event_type=event_type,
-            )
-        for event in events:
-            self.broker.publish(event)
-        return projected, bool(events)
-
-    def _reconcile_projection(
-        self,
-        connection,
-        session: Session,
-        *,
-        workspace: Path,
-        project_hint: str | None,
-        event_type: str | None,
-    ) -> tuple[Thread, list[DomainEvent]]:
-        """Repair one Thread's projection from its Session; return its events.
-
-        It must write only what differs: a current projection is recognized
-        by this running in a snapshot that refuses writes.
-        """
-        canonical_created = self._parse_time(session.created_at)
-        canonical_updated = self._parse_time(session.updated_at)
-        metadata = session.metadata or {}
-        mode = self._mode_for(session)
-        model = self._model_for(metadata)
-        connection_id = self._connection_for(metadata)
-        reasoning_effort = self._reasoning_for(metadata)
-        context_window = self._context_window_for(metadata)
-        access_preset_override = self._access_preset_for(metadata)
-        archived = bool(metadata.get("archived"))
-        archived_at = (
-            self._parse_time(str(metadata.get("archived_at"))) if archived else None
-        )
-        events: list[DomainEvent] = []
-
-        projects = ProjectRepository(connection)
-        project = self._project_for_workspace(
-            projects,
-            workspace,
-            project_hint=project_hint,
-        )
-        threads = ThreadRepository(connection)
-        existing = threads.get(session.session_id)
-        parent_id = self._parent_for(metadata, threads)
-        title = session.title.strip() or f"Session {session.session_id}"
-
-        if existing is None:
-            projected = Thread(
-                id=session.session_id,
-                project_id=project.id,
-                parent_thread_id=parent_id,
-                title=title,
-                mode=mode,
-                status=ThreadStatus.ARCHIVED if archived else ThreadStatus.IDLE,
-                model=model,
-                connection_id=connection_id,
-                reasoning_effort=reasoning_effort,
-                context_window=context_window,
-                access_preset_override=access_preset_override,
-                workspace_path=str(workspace),
-                created_at=canonical_created,
-                updated_at=canonical_updated,
-                archived_at=archived_at,
-            )
-            threads.add(projected)
-            event = EventRepository(connection).append(
-                thread_id=projected.id,
-                type=event_type or "thread.projected",
-                payload={"thread": thread_view(projected)},
-            )
-            events.append(event)
-        else:
-            status = (
-                ThreadStatus.ARCHIVED
-                if archived
-                else (
-                    ThreadStatus.IDLE
-                    if existing.status is ThreadStatus.ARCHIVED
-                    else existing.status
-                )
-            )
-            # Canonical transcript time drives recency, but projection-only
-            # runtime transitions (recovery, approval, worktree state) may
-            # legitimately be newer and must never move backwards.
-            updated_at = max(existing.updated_at, canonical_updated)
-            projected = replace(
-                existing,
-                project_id=project.id,
-                parent_thread_id=parent_id,
-                title=title,
-                mode=mode,
-                status=status,
-                model=model,
-                connection_id=connection_id,
-                reasoning_effort=reasoning_effort,
-                context_window=context_window,
-                access_preset_override=access_preset_override,
-                workspace_path=str(workspace),
-                updated_at=updated_at,
-                archived_at=archived_at,
-            )
-            if projected != existing:
-                threads.update(projected)
-                event = EventRepository(connection).append(
-                    thread_id=projected.id,
-                    type=event_type or "thread.reconciled",
-                    payload={"thread": thread_view(projected)},
-                )
-                events.append(event)
-
-        transcript_events = self._reconcile_transcript(
-            connection,
-            projected,
-            session,
-        )
-        events.extend(transcript_events)
-        workflow_events = self._reconcile_session_tasks(
-            connection,
-            projected,
-            session,
-        )
-        events.extend(workflow_events)
-
-        return projected, events
-
-    def _reconcile_transcript(
-        self,
-        connection,
-        thread: Thread,
-        session: Session,
-    ) -> list[DomainEvent]:
-        """Append missing visible JSONL messages into the disposable timeline."""
-
-        # Two views of the same records. The TRANSCRIPT is what the
-        # projected/canonical comparison is defined over — text the user
-        # exchanged with the agent, which is what `conversation_for_thread`
-        # returns. The TIMELINE additionally carries the tool records Phase 1
-        # started persisting, so a session rebuilt from JSONL shows what the
-        # agent did and not only what it said. A compaction checkpoint is in
-        # neither: it rides a user-role record but is bookkeeping, not
-        # conversation.
-        timeline = [
-            message
-            for message in session.messages
-            if message.role in {"user", "assistant", "tool"}
-            and (message.content or (message.metadata or {}).get("toolCalls"))
-            and not is_context_note(message)
-            and not _is_compaction_checkpoint(message)
-        ]
-        items = ItemRepository(connection)
-        projected_items = _visible_conversation_items(
-            items.conversation_for_thread(thread.id)
-        )
-        # A Turn this service ran is projected live, and the records it wrote
-        # to JSONL carry its id. It is on both sides already, though not in
-        # the same order: steering reaches JSONL when it arrives and the
-        # Turn's replies when it ends, and what the model said before an
-        # interrupt or a failure is only in SQLite. Comparing such a Turn
-        # declares a conflict, which stops all later projection, so only the
-        # rest is compared.
-        ran_here = {item.turn_id for item in projected_items} & {
-            (message.metadata or {}).get("turnId") for message in timeline
-        }
-        timeline = [
-            message
-            for message in timeline
-            if (message.metadata or {}).get("turnId") not in ran_here
-        ]
-        projected_items = [
-            item for item in projected_items if item.turn_id not in ran_here
-        ]
-        canonical = [
-            message
-            for message in timeline
-            if message.role in {"user", "assistant"} and message.content
-        ]
-        projected = [
-            (
-                "user" if item.kind is ItemKind.USER_MESSAGE else "assistant",
-                str(item.payload.get("text", item.summary)),
-            )
-            for item in projected_items
-        ]
-        canonical_pairs = [(message.role, message.content) for message in canonical]
-
-        if projected == canonical_pairs:
-            return []
-        if canonical_pairs == projected[: len(canonical_pairs)]:
-            # The live SQLite stream may briefly be ahead of JSONL between the
-            # assistant event and its canonical append. Never duplicate it.
-            return []
-        if projected != canonical_pairs[: len(projected)]:
-            # Preserve execution artifacts on disagreement. The next explicit
-            # rebuild (delete projection DB) still deterministically follows
-            # JSONL, while this event makes the conflict diagnosable.
-            event_repo = EventRepository(connection)
-            if event_repo.has_type(thread.id, "thread.projection_conflict"):
-                return []
-            event = event_repo.append(
-                thread_id=thread.id,
-                type="thread.projection_conflict",
-                payload={
-                    "canonicalMessageCount": len(canonical_pairs),
-                    "projectedMessageCount": len(projected),
-                },
-            )
-            return [event]
-
-        # Resume the timeline just past the text messages already projected,
-        # so tool records that belong to an already-projected turn are not
-        # appended a second time.
-        consumed = len(projected)
-        start = len(timeline)
-        seen = 0
-        for index, message in enumerate(timeline):
-            if message.role in {"user", "assistant"} and message.content:
-                if seen == consumed:
-                    start = index
-                    break
-                seen += 1
-        else:
-            if seen == consumed:
-                start = len(timeline)
-        missing = timeline[start:]
-        groups: list[list[SessionMessage]] = []
-        for message in missing:
-            # A compaction checkpoint is runtime bookkeeping that happens to
-            # ride a user-role record. Treating it as a prompt opened an empty
-            # Turn in the Desktop projection whose title was the summary
-            # preamble; it belongs to the Turn it closed, not to a new one.
-            # A Steer is user input to the Turn it was read in, not a prompt.
-            starts_turn = (
-                message.role == "user"
-                and not _is_compaction_checkpoint(message)
-                and (message.metadata or {}).get("source")
-                != TurnInputSource.STEER.value
-            )
-            if starts_turn or not groups:
-                groups.append([message])
-            else:
-                groups[-1].append(message)
-
-        turns = TurnRepository(connection)
-        event_repo = EventRepository(connection)
-        events: list[DomainEvent] = []
-        for messages in groups:
-            timestamps = [self._parse_time(message.timestamp) for message in messages]
-            execution_security_profile = self._execution_security_for(messages)
-            first_user = next(
-                (
-                    message
-                    for message in messages
-                    if message.role == "user" and not _is_compaction_checkpoint(message)
-                ),
-                None,
-            )
-            turn = Turn(
-                thread_id=thread.id,
-                ordinal=turns.next_ordinal(thread.id),
-                prompt=(
-                    first_user.content
-                    if first_user is not None
-                    else "Projected session response"
-                ),
-                execution_profile=next(
-                    (
-                        parsed
-                        for message in messages
-                        for parsed in [
-                            ExecutionProfile.from_dict(
-                                (message.metadata or {}).get("executionProfile")
-                            )
-                        ]
-                        if parsed is not None
-                    ),
-                    None,
-                ),
-                execution_permission_mode=(
-                    execution_security_profile.permission_mode
-                    if execution_security_profile is not None
-                    else None
-                ),
-                execution_security_profile=execution_security_profile,
-                goal_id=self._goal_id_for(messages),
-                execution_class=self._execution_class_for(messages),
-                status=TurnStatus.COMPLETED,
-                stop_reason="session_projection",
-                started_at=min(timestamps),
-                completed_at=max(timestamps),
-            )
-            turns.add(turn)
-            events.append(
-                event_repo.append(
-                    thread_id=thread.id,
-                    turn_id=turn.id,
-                    type="turn.projected",
-                    payload={"turn": turn_view(turn)},
-                )
-            )
-            for message, created_at in zip(messages, timestamps, strict=True):
-                reasoning_summary = (message.metadata or {}).get("reasoningSummary")
-                if (
-                    message.role == "assistant"
-                    and isinstance(reasoning_summary, str)
-                    and reasoning_summary.strip()
-                ):
-                    reasoning_item = Item(
-                        thread_id=thread.id,
-                        turn_id=turn.id,
-                        ordinal=items.next_ordinal(turn.id),
-                        kind=ItemKind.REASONING_SUMMARY,
-                        status=ItemStatus.COMPLETED,
-                        summary=reasoning_summary.strip()[:160],
-                        payload={
-                            "text": reasoning_summary.strip(),
-                            "projectedFromSession": True,
-                        },
-                        created_at=created_at,
-                        updated_at=created_at,
-                    )
-                    items.add(reasoning_item)
-                    events.append(
-                        event_repo.append(
-                            thread_id=thread.id,
-                            turn_id=turn.id,
-                            item_id=reasoning_item.id,
-                            type="item.projected",
-                            payload={"item": item_view(reasoning_item)},
-                        )
-                    )
-                item = Item(
-                    thread_id=thread.id,
-                    turn_id=turn.id,
-                    ordinal=items.next_ordinal(turn.id),
-                    kind=_projected_item_kind(message),
-                    status=ItemStatus.COMPLETED,
-                    summary=message.content[:160],
-                    payload=_projected_item_payload(message),
-                    created_at=created_at,
-                    updated_at=created_at,
-                )
-                items.add(item)
-                events.append(
-                    event_repo.append(
-                        thread_id=thread.id,
-                        turn_id=turn.id,
-                        item_id=item.id,
-                        type="item.projected",
-                        payload={"item": item_view(item)},
-                    )
-                )
-        return events
-
-    def _reconcile_session_tasks(
-        self,
-        connection,
-        thread: Thread,
-        session: Session,
-    ) -> list[DomainEvent]:
-        """Rebuild minimal historical WorkflowRuns from canonical task links."""
-
-        workflows = WorkflowRepository(connection)
-        existing_task_ids = {
-            str(
-                run.checkpoint.get("sessionTaskId")
-                or run.checkpoint.get("legacyTaskId")
-                or run.checkpoint.get("taskId")
-                or ""
-            )
-            for run in workflows.list_for_thread(thread.id, limit=10_000)
-        }
-        turns = TurnRepository(connection)
-        items = ItemRepository(connection)
-        event_repo = EventRepository(connection)
-        events: list[DomainEvent] = []
-        for task in session.tasks:
-            if task.task_id in existing_task_ids:
-                continue
-            status = self._workflow_status_for_task(task.status)
-            created = self._parse_time(task.created_at)
-            updated = max(created, self._parse_time(task.updated_at))
-            turn_status = (
-                TurnStatus.COMPLETED
-                if status is WorkflowStatus.COMPLETED
-                else TurnStatus.INTERRUPTED
-                if status is WorkflowStatus.CANCELLED
-                else TurnStatus.FAILED
-            )
-            turn = Turn(
-                thread_id=thread.id,
-                ordinal=turns.next_ordinal(thread.id),
-                prompt=f"Recovered workflow task {task.task_id}",
-                executor=TurnExecutor.WORKFLOW,
-                status=turn_status,
-                stop_reason="session_task_projection",
-                error_code=(
-                    "SESSION_TASK_NOT_LIVE"
-                    if turn_status is TurnStatus.FAILED
-                    else None
-                ),
-                error_message=(
-                    "Workflow runtime state was not available after projection rebuild"
-                    if turn_status is TurnStatus.FAILED
-                    else None
-                ),
-                started_at=created,
-                completed_at=updated,
-            )
-            turns.add(turn)
-            metadata = task.metadata or {}
-            preferred_run_id = str(metadata.get("workflowRunId") or "")
-            if (
-                not preferred_run_id.startswith("wfr_")
-                or workflows.get(preferred_run_id) is not None
-            ):
-                preferred_run_id = new_id("wfr")
-            retry_candidate = str(metadata.get("retryOf") or "")
-            run = WorkflowRun(
-                id=preferred_run_id,
-                thread_id=thread.id,
-                turn_id=turn.id,
-                kind="paper2code",
-                status=status,
-                input=(
-                    metadata.get("input")
-                    if isinstance(metadata.get("input"), dict)
-                    else {}
-                ),
-                result=(
-                    metadata.get("result")
-                    if isinstance(metadata.get("result"), dict)
-                    else {}
-                ),
-                attempt=self._positive_int(metadata.get("attempt")),
-                retry_of=(
-                    retry_candidate
-                    if retry_candidate.startswith("wfr_")
-                    and workflows.get(retry_candidate) is not None
-                    else None
-                ),
-                checkpoint={
-                    **(
-                        metadata.get("checkpoint")
-                        if isinstance(metadata.get("checkpoint"), dict)
-                        else {}
-                    ),
-                    "sessionTaskId": task.task_id,
-                    "taskDir": task.task_dir,
-                    "projectedFromSession": True,
-                },
-                created_at=created,
-                updated_at=updated,
-                started_at=created,
-                completed_at=updated,
-                error_code=(
-                    "SESSION_TASK_NOT_LIVE" if status is WorkflowStatus.FAILED else None
-                ),
-                error_message=(
-                    "Workflow runtime state was not available after projection rebuild"
-                    if status is WorkflowStatus.FAILED
-                    else None
-                ),
-            )
-            workflows.add(run)
-            completion = Item(
-                thread_id=thread.id,
-                turn_id=turn.id,
-                ordinal=items.next_ordinal(turn.id),
-                kind=ItemKind.COMPLETION,
-                status=(
-                    ItemStatus.COMPLETED
-                    if status is WorkflowStatus.COMPLETED
-                    else ItemStatus.FAILED
-                ),
-                summary=f"Workflow {status.value}",
-                payload={
-                    "workflowRunId": run.id,
-                    "sessionTaskId": task.task_id,
-                    "status": status.value,
-                    "projectedFromSession": True,
-                },
-                created_at=updated,
-                updated_at=updated,
-            )
-            items.add(completion)
-            events.extend(
-                (
-                    event_repo.append(
-                        thread_id=thread.id,
-                        turn_id=turn.id,
-                        type="turn.projected",
-                        payload={"turn": turn_view(turn)},
-                    ),
-                    event_repo.append(
-                        thread_id=thread.id,
-                        turn_id=turn.id,
-                        type="workflow.projected",
-                        payload={"workflow": workflow_view(run)},
-                    ),
-                    event_repo.append(
-                        thread_id=thread.id,
-                        turn_id=turn.id,
-                        item_id=completion.id,
-                        type="item.projected",
-                        payload={"item": item_view(completion)},
-                    ),
-                )
-            )
-            existing_task_ids.add(task.task_id)
-        return events
-
-    @staticmethod
-    def _workflow_status_for_task(raw: str) -> WorkflowStatus:
-        normalized = raw.strip().lower()
-        if normalized in {"completed", "complete"}:
-            return WorkflowStatus.COMPLETED
-        if normalized in {"cancelled", "canceled"}:
-            return WorkflowStatus.CANCELLED
-        return WorkflowStatus.FAILED
-
-    @staticmethod
-    def _positive_int(raw) -> int:
-        try:
-            return max(1, int(raw or 1))
-        except (TypeError, ValueError):
-            return 1
-
-    def _adopt_sqlite_only_threads(self) -> None:
-        """Resolve projection rows whose canonical Session file is missing.
-
-        One-way data flow (the dsh invariant): JSONL owns identity, so a
-        Thread row is promoted back into the canonical store only when SQLite
-        is genuinely its system of record — a P1-P6 legacy import, or an
-        Automation bootstrap whose idempotent Session materialization has not
-        landed yet. Any other projection-only Thread is a stale shadow of a
-        Session removed outside DeepCode; it is dropped from the projection
-        instead of resurrected.
-        """
-        with self.database.read() as connection:
-            threads = ThreadRepository(connection).list_all(
-                include_archived=True,
-                limit=100_000,
-            )
-        for thread in threads:
-            if self.session_store.get_session(
-                thread.id
-            ) is not None or self.session_store.is_deletion_pending(thread.id):
-                continue
-            if self._session_unreadable(thread.id):
-                continue
-            if self._sqlite_is_system_of_record(thread.id):
-                self._adopt_thread(thread)
-            else:
-                self._drop_stale_projection(thread)
-
-    def _session_unreadable(self, thread_id: str) -> bool:
-        """True when the Session is on disk but could not be loaded.
-
-        Its Thread is then neither adopted, which would rewrite the transcript,
-        nor dropped, which would delete its turns, approvals and events for
-        good. A later read can still succeed: the file may be locked, mid-sync
-        or briefly unreadable.
-        """
-
-        if self.session_store.is_missing(thread_id):
-            return False
-        if thread_id not in self._unreadable_reported:
-            self._unreadable_reported.add(thread_id)
-            logger.warning(
-                "Session %s is on disk but could not be read; its thread is kept",
-                thread_id,
-            )
-        return True
-
-    def _sqlite_is_system_of_record(self, thread_id: str) -> bool:
-        """True when this Thread legitimately predates its canonical Session."""
-
-        with self.database.read() as connection:
-            if (
-                LegacyImportRepository(connection).source_for_thread(thread_id)
-                is not None
-            ):
-                return True
-            return (
-                AutomationRepository(connection).get_for_thread(
-                    thread_id,
-                    include_retired=True,
-                )
-                is not None
-            )
-
-    def _drop_stale_projection(self, thread: Thread) -> None:
-        with self.database.transaction() as connection:
-            removed = ThreadRepository(connection).remove(thread.id)
-        if removed:
-            logger.warning(
-                "Dropped stale thread projection %s (%r): its canonical Session "
-                "no longer exists and SQLite was never its system of record",
-                thread.id,
-                thread.title,
-            )
-
-    def _adopt_thread(self, thread: Thread) -> None:
-        """Promote P1-P6 SQLite-only data into the canonical JSONL store."""
-
-        with self.database.read() as connection:
-            messages = ItemRepository(connection).conversation_for_thread(thread.id)
-            legacy_source = LegacyImportRepository(connection).source_for_thread(
-                thread.id
-            )
-        if legacy_source is not None:
-            source_key, source_session_id = legacy_source
-            source_root, separator, _source_id = source_key.rpartition("::")
-            canonical_source = self.session_store.get_session(source_session_id)
-            if (
-                separator
-                and Path(source_root).resolve() == self.session_store.root.resolve()
-                and canonical_source is not None
-                and self._merge_projection_tail(
-                    canonical_source,
-                    messages,
-                    projection_thread_id=thread.id,
-                )
-            ):
-                return
-        session = self.materialize_session(thread.id)
-        self._merge_projection_tail(
-            session,
-            messages,
-            projection_thread_id=thread.id,
-        )
-
-    def _materialization_snapshot(
-        self,
-        thread_id: str,
-    ) -> tuple[Thread, str, str | None]:
-        """Read Thread ownership in one SQLite snapshot."""
-
-        with self.database.read() as connection:
-            thread = ThreadRepository(connection).get(thread_id)
-            if thread is None:
-                raise ThreadNotFoundError(f"thread not found: {thread_id}")
-            project = ProjectRepository(connection).get(thread.project_id)
-            if project is None:
-                raise ThreadNotFoundError(
-                    f"thread project no longer exists: {thread_id}"
-                )
-            automation = AutomationRepository(connection).get_for_thread(
-                thread_id,
-                include_retired=True,
-            )
-        return (
-            thread,
-            project.canonical_path,
-            automation.id if automation is not None else None,
-        )
-
-    @staticmethod
-    def _materialization_metadata(
-        thread: Thread,
-        *,
-        project_path: str,
-        automation_id: str | None,
-    ) -> dict:
-        metadata = {
-            "kind": (_AUTOMATION_KIND if automation_id is not None else _DESKTOP_KIND),
-            "workspace": thread.workspace_path,
-            "project_path": project_path,
-            "mode": thread.mode.value,
-            "model": thread.model,
-            "connection_id": thread.connection_id,
-            "reasoning_effort": thread.reasoning_effort,
-            "context_window": thread.context_window,
-            "access_preset_override": (
-                thread.access_preset_override.value
-                if thread.access_preset_override is not None
-                else None
-            ),
-            "archived": thread.status is ThreadStatus.ARCHIVED,
-            "archived_at": (
-                thread.archived_at.isoformat()
-                if thread.archived_at is not None
-                else None
-            ),
-        }
-        if automation_id is not None:
-            metadata["automation_id"] = automation_id
-        if thread.parent_thread_id is not None:
-            metadata["parent_session_id"] = thread.parent_thread_id
-        return metadata
-
-    @staticmethod
-    def _materialization_signature(
-        thread: Thread,
-        *,
-        project_path: str,
-        automation_id: str | None,
-    ) -> tuple[object, ...]:
-        """Fields a new empty Session would make canonical on projection."""
-
-        return (
-            thread.id,
-            thread.project_id,
-            thread.parent_thread_id,
-            thread.title,
-            thread.mode,
-            thread.workspace_path,
-            thread.model,
-            thread.connection_id,
-            thread.reasoning_effort,
-            thread.context_window,
-            thread.access_preset_override,
-            thread.status is ThreadStatus.ARCHIVED,
-            thread.archived_at,
-            project_path,
-            automation_id,
-        )
-
-    @staticmethod
-    def _session_matches_materialization(
-        session: Session,
-        *,
-        thread: Thread,
-        project_path: str,
-        automation_id: str | None,
-    ) -> bool:
-        """Reject identity collisions while allowing later presentation edits."""
-
-        if session.session_id != thread.id:
-            return False
-        # Outside the narrow DB-first Automation bootstrap, JSONL remains
-        # canonical. A concurrently appearing CLI/TUI Session may legitimately
-        # have a different surface kind; ordinary projection reconciliation
-        # owns those metadata semantics.
-        if automation_id is None:
-            return True
-        metadata = session.metadata or {}
-        return bool(
-            metadata.get("kind") == _AUTOMATION_KIND
-            and metadata.get("automation_id") == automation_id
-            and metadata.get("workspace") == thread.workspace_path
-            and metadata.get("project_path") == project_path
-            and metadata.get("mode") == thread.mode.value
-        )
-
-    def _discard_new_empty_automation_session(
-        self,
-        thread_id: str,
-        *,
-        automation_id: str,
-        expected_fingerprint: tuple[object, ...],
-    ) -> bool:
-        """Remove only this materializer's untouched, now-ownerless Session."""
-
-        with self.session_store.deletion_guard(thread_id) as guarded:
-            if not guarded.exists or guarded.pending:
-                return False
-            session = self.session_store.get_session(thread_id)
-            if (
-                session is None
-                or session.messages
-                or session.tasks
-                or session.metadata.get("kind") != _AUTOMATION_KIND
-                or session.metadata.get("automation_id") != automation_id
-            ):
-                return False
-            if self._empty_session_fingerprint(session) != expected_fingerprint:
-                return False
-            try:
-                children = {child.name for child in guarded.directory.iterdir()}
-            except OSError:
-                return False
-            if children != {"session.jsonl"}:
-                return False
-            ticket = guarded.stage()
-            return guarded.finalize(ticket)
-
-    @staticmethod
-    def _empty_session_fingerprint(session: Session) -> tuple[object, ...]:
-        return (
-            session.session_id,
-            session.title,
-            session.created_at,
-            session.updated_at,
-            dict(session.metadata),
-        )
-
-    def _merge_projection_tail(
-        self,
-        canonical: Session,
-        projected_items: list[Item],
-        *,
-        projection_thread_id: str,
-    ) -> bool:
-        projected_items = _visible_conversation_items(projected_items)
-        canonical_pairs = [
-            (message.role, message.content)
-            for message in canonical.messages
-            if message.role in {"user", "assistant"}
-            and message.content
-            and not is_context_note(message)
-        ]
-        projected_pairs = [
-            (
-                "user" if item.kind is ItemKind.USER_MESSAGE else "assistant",
-                str(item.payload.get("text", item.summary)),
-            )
-            for item in projected_items
-        ]
-        if projected_pairs == canonical_pairs[: len(projected_pairs)]:
-            return True
-        if canonical_pairs != projected_pairs[: len(canonical_pairs)]:
-            return False
-        for item, (role, content) in zip(
-            projected_items[len(canonical_pairs) :],
-            projected_pairs[len(canonical_pairs) :],
-            strict=True,
-        ):
-            stored = self.session_store.append_message(
-                canonical.session_id,
-                role,
-                content,
-                metadata={
-                    "recoveredFromP6Projection": projection_thread_id,
-                    "recoveredFromItemId": item.id,
-                    "createdAt": item.created_at.isoformat(),
-                },
-            )
-            if stored is None:
-                return False
-        return True
-
-    def _project_for_workspace(
-        self,
-        projects: ProjectRepository,
-        workspace: Path,
-        *,
-        project_hint: str | None,
-    ) -> Project:
-        if project_hint is not None:
-            hinted = projects.get(project_hint)
-            if hinted is None:
-                raise ProjectNotFoundError(f"project not found: {project_hint}")
-            if not self._is_within(workspace, Path(hinted.canonical_path)):
-                raise WorkspaceOutOfScopeError(
-                    f"workspace is outside project boundary: {workspace}"
-                )
-            return hinted
-
-        candidates = [
-            project
-            for project in projects.list(limit=100_000)
-            if self._is_within(workspace, Path(project.canonical_path))
-        ]
-        manual = [
-            project
-            for project in candidates
-            if not bool(project.settings.get("sessionDiscovered"))
-        ]
-        selected = manual or candidates
-        if selected:
-            return max(
-                selected, key=lambda project: len(Path(project.canonical_path).parts)
-            )
-
-        now = utc_now()
-        canonical = str(workspace)
-        digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
-        project = Project(
-            id=f"proj_{digest}",
-            canonical_path=canonical,
-            display_name=workspace.name or canonical,
-            trust_state=TrustState.UNTRUSTED,
-            settings={"sessionDiscovered": True},
-            created_at=now,
-            updated_at=now,
-            last_opened_at=now,
-        )
-        projects.add(project)
-        return project
-
-    def _workspace_for(self, session: Session) -> Path:
-        raw = str((session.metadata or {}).get("workspace") or "").strip()
-        if raw:
-            path = Path(raw).expanduser()
-            if not path.is_absolute():
-                path = Path.cwd() / path
-            return path.resolve(strict=False)
-        return (
-            self.session_store.root / _MISSING_WORKSPACE_DIR / session.session_id
-        ).resolve(strict=False)
-
-    @staticmethod
-    def _parent_for(metadata: dict, threads: ThreadRepository) -> str | None:
-        raw = metadata.get("parent_session_id") or metadata.get("branched_from")
-        if not raw:
-            return None
-        parent_id = str(raw)
-        return parent_id if threads.get(parent_id) is not None else None
-
-    @staticmethod
-    def _mode_for(session: Session) -> ThreadMode:
-        metadata = session.metadata or {}
-        inferred = (
-            ThreadMode.PAPER
-            if any(task.task_kind == "paper" for task in session.tasks)
-            else ThreadMode.CODE
-        )
-        raw = str(metadata.get("mode") or inferred)
-        try:
-            return ThreadMode(raw)
-        except ValueError:
-            return ThreadMode.CODE
-
-    @staticmethod
-    def _model_for(metadata: dict) -> str | None:
-        raw = metadata.get("model")
-        if raw is None:
-            return None
-        return str(raw).strip() or None
-
-    @staticmethod
-    def _connection_for(metadata: dict) -> str | None:
-        raw = metadata.get("connection_id") or metadata.get("connectionId")
-        if raw is None:
-            return None
-        return str(raw).strip().lower() or None
-
-    @staticmethod
-    def _reasoning_for(metadata: dict) -> str | None:
-        raw = metadata.get("reasoning_effort") or metadata.get("reasoningEffort")
-        return normalize_reasoning_effort(str(raw)) if raw is not None else None
-
-    @staticmethod
-    def _context_window_for(metadata: dict) -> int | None:
-        raw = metadata.get("context_window") or metadata.get("contextWindow")
-        if (
-            isinstance(raw, bool)
-            or not isinstance(raw, int)
-            or raw < MIN_CONTEXT_WINDOW_TOKENS
-            or raw > MAX_CONTEXT_WINDOW_TOKENS
-        ):
-            return None
-        return raw
-
-    @staticmethod
-    def _normalize_context_window(value: int | None) -> int | None:
-        if value is not None and (
-            isinstance(value, bool) or not isinstance(value, int)
-        ):
-            raise InvalidArgumentError("context_window must be an integer or None")
-        try:
-            return ExecutionSelection(context_window=value).normalized().context_window
-        except ValueError as exc:
-            raise InvalidArgumentError(str(exc)) from exc
-
-    @staticmethod
-    def _access_preset_for(metadata: dict) -> ExecutionAccessPreset | None:
-        try:
-            return parse_access_preset_override(metadata)
-        except ValueError:
-            # Keep the application recoverable while never interpreting
-            # damaged metadata as inheritance (which could resolve to Full
-            # access). Admission still rejects the corrupt canonical value
-            # until the user saves a valid Session selection.
-            return ExecutionAccessPreset.ASK
-
-    @staticmethod
-    def _execution_security_for(
-        messages: list[SessionMessage],
-    ) -> ExecutionSecurityProfile | None:
-        """Recover one canonical Turn snapshot without guessing on damage."""
-
-        selected: ExecutionSecurityProfile | None = None
-        for message in messages:
-            metadata = message.metadata or {}
-            if "executionSecurityProfile" not in metadata:
-                continue
-            raw = metadata["executionSecurityProfile"]
-            if raw is None:
-                # Explicit null is the canonical representation of an older
-                # Turn that predates complete security snapshots.
-                continue
-            parsed = ExecutionSecurityProfile.from_dict(raw)
-            if parsed is None:
-                raise ConflictError(
-                    "canonical Session contains an invalid execution security "
-                    "profile; projection rebuild stopped fail-closed"
-                )
-            if selected is not None and parsed != selected:
-                raise ConflictError(
-                    "canonical Session contains conflicting execution security "
-                    "profiles for one Turn"
-                )
-            selected = parsed
-        return selected
-
-    @staticmethod
-    def _goal_id_for(messages: list[SessionMessage]) -> str | None:
-        selected: str | None = None
-        for message in messages:
-            raw = (message.metadata or {}).get("goalId")
-            if raw is None:
-                continue
-            candidate = str(raw).strip()
-            if not candidate.startswith("goal_"):
-                raise ConflictError("canonical Session contains an invalid goalId")
-            if selected is not None and candidate != selected:
-                raise ConflictError(
-                    "canonical Session contains conflicting goalId values"
-                )
-            selected = candidate
-        return selected
-
-    @staticmethod
-    def _execution_class_for(messages: list[SessionMessage]) -> ExecutionClass:
-        selected: ExecutionClass | None = None
-        for message in messages:
-            raw = (message.metadata or {}).get("executionClass")
-            if raw is None:
-                continue
-            try:
-                candidate = ExecutionClass(str(raw))
-            except ValueError as exc:
-                raise ConflictError(
-                    "canonical Session contains an invalid executionClass"
-                ) from exc
-            if selected is not None and candidate is not selected:
-                raise ConflictError(
-                    "canonical Session contains conflicting executionClass values"
-                )
-            selected = candidate
-        return selected or ExecutionClass.INTERACTIVE
-
-    @staticmethod
-    def _parse_time(raw: str) -> datetime:
-        try:
-            parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-            if parsed.tzinfo is None:
-                parsed = parsed.replace(tzinfo=UTC)
-            return parsed.astimezone(UTC)
-        except (TypeError, ValueError):
-            return utc_now()
-
-    @staticmethod
-    def _is_within(workspace: Path, project: Path) -> bool:
-        workspace = workspace.expanduser().resolve(strict=False)
-        project = project.expanduser().resolve(strict=False)
-        return workspace == project or workspace.is_relative_to(project)
-
-    @staticmethod
-    def _existing_directory(path: str) -> Path:
-        if not str(path).strip():
-            raise InvalidArgumentError("workspace path must not be empty")
-        try:
-            workspace = Path(path).expanduser().resolve(strict=True)
-        except OSError as exc:
-            raise InvalidArgumentError(
-                f"workspace path does not exist: {path}"
-            ) from exc
-        if not workspace.is_dir():
-            raise InvalidArgumentError("workspace path must be a directory")
-        return workspace
-
-    @classmethod
-    def _workspace_within(cls, workspace_path: str, project_path: str) -> Path:
-        workspace = cls._existing_directory(workspace_path)
-        if not cls._is_within(workspace, Path(project_path)):
-            raise WorkspaceOutOfScopeError(
-                f"workspace is outside project boundary: {workspace}"
-            )
-        return workspace
-
-    @staticmethod
-    def _configured_default_preset(workspace: Path):
-        """The configured default composition for new Sessions, if usable.
-
-        Failures are deliberately swallowed: a stale preset name (or an
-        unreadable config) must never block creating a Session — it simply
-        starts with the default composition, and the roster view is where a
-        broken preset gets surfaced.
-        """
-        try:
-            configured = load_config_for_workspace(
-                workspace
-            ).agents.defaults.default_preset
-        except ConfigError:
-            return None
-        if configured is None or not configured.strip():
-            return None
-        try:
-            return resolve_agent_preset(configured.strip(), workspace)
-        except AgentPresetError:
-            logger.warning(
-                "configured default agent preset %r is not resolvable; "
-                "starting the Session without it",
-                configured,
-            )
-            return None

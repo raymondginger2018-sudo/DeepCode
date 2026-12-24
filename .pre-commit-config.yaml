@@ -47,6 +47,12 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-commit]
+      - id: check-import-boundaries
+        name: check-import-boundaries
+        entry: python scripts/check_import_boundaries.py
+        language: system
+        pass_filenames: false
+        stages: [pre-commit]
       # Skill/harness dependency layer (2026-09-13). The audit is cheap and only runs
       # on files that can change the answer; pre-existing mirror asymmetry and pin debt
       # warn, while a NEW hygiene violation (skill dir without SKILL.md, SKILL.md

@@ -81,7 +81,7 @@ class NativeRpcClient:
         if self._session is not None:
             raise RuntimeError("connection already opened")
         if start:
-            from cli.service_cli import start_service
+            from app_server.service_lifecycle import start_service
 
             await asyncio.to_thread(
                 start_service, self.files, port=port, previous_port=previous_port
@@ -157,7 +157,7 @@ class NativeRpcClient:
                 "when that work finishes, or run `deepcode service restart` to "
                 "wait for it.",
             )
-        from cli.service_cli import restart_service
+        from app_server.service_lifecycle import restart_service
 
         logger.info(
             "Restarting the idle DeepCode %s service from this installation (%s)",
@@ -166,7 +166,12 @@ class NativeRpcClient:
         )
         try:
             await asyncio.to_thread(
-                restart_service, self.files, port=None, timeout=10, cancel_running=False
+                restart_service,
+                self.files,
+                port=None,
+                timeout=10,
+                cancel_running=False,
+                previous_port=record.port,
             )
         except (ServiceUnavailable, ServiceOperationError) as exc:
             raise _version_mismatch(

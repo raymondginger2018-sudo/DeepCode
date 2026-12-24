@@ -1,11 +1,15 @@
 """Native grep + glob tools (P2).
 
 grep uses ripgrep when available (fast, respects .gitignore) and falls back to
-a pure-Python regex walk otherwise — same output either way. glob uses
-pathlib, so no external dependency. Both are read-only and scoped to the
-workspace. Unless protection is off (Full access), neither returns anything
-from a protected credential file found inside the searched directory: the
-permission engine only sees the directory the model named.
+a pure-Python regex walk otherwise — same output either way. That fallback is
+bounded (file count and time budget): uncapped, it ignores .gitignore and a
+single whole-workspace grep on a big tree pinned the service for tens of
+minutes. glob uses a pruned os.scandir walk so ignored directories are
+skipped before they are entered and huge trees stop at a bounded entry/match
+count. Both are read-only and scoped to the workspace. Unless protection is off (Full
+access), neither returns anything from a protected credential file found
+inside the searched directory: the permission engine only sees the directory
+the model named.
 """
 
 from __future__ import annotations
@@ -14,7 +18,9 @@ import asyncio
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +29,10 @@ from core.agent_runtime.tools.base import Tool, tool_parameters
 from core.harness.permissions import is_sensitive_path
 
 _MAX_MATCHES = 200
+_MAX_SCAN_ENTRIES = 50_000
+_MAX_PY_SCAN_FILES = 50_000
+_PY_SCAN_BUDGET_S = 30.0
+_TOOL_TIMEOUT_S = 120.0
 _MAX_CONTEXT_LINES = 50
 _MAX_CONTENT_LINES = 1_000
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
@@ -43,6 +53,29 @@ def _clamped(value: Any, *, low: int, high: int, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return max(low, min(high, number))
+
+
+_RG_UNREADABLE_PATH = re.compile(
+    r"(permission denied|拒绝访问|access is denied|os error (?:5|13)\b)",
+    re.IGNORECASE,
+)
+
+
+def _rg_failed_only_on_unreadable_paths(stderr: bytes) -> bool:
+    """True when rg's error exit came only from paths it could not open.
+
+    rg keeps searching the readable tree and exits 2 when any single path
+    raises (permission denied, locked file); stdout is still complete for
+    everything it could read. The service workspace has unreadable temp
+    directories, so treating rc=2 as a failure sent every whole-workspace
+    grep into the pure-Python walk instead of answering from rg's output.
+    """
+    lines = [
+        line.strip()
+        for line in stderr.decode("utf-8", errors="replace").splitlines()
+        if line.strip()
+    ]
+    return bool(lines) and all(_RG_UNREADABLE_PATH.search(line) for line in lines)
 
 
 @tool_parameters(
@@ -126,6 +159,10 @@ class GrepTool(Tool):
     def read_only(self) -> bool:
         return True
 
+    @property
+    def timeout_s(self) -> float:
+        return _TOOL_TIMEOUT_S
+
     async def execute(self, **kwargs: Any) -> Any:
         pattern = kwargs.get("pattern", "")
         if not pattern:
@@ -172,14 +209,22 @@ class GrepTool(Tool):
         # Either search can take seconds (rg is allowed 30). Neither runs on
         # the event loop, which the service shares with every other session.
         if shutil.which("rg"):
-            found = await self._ripgrep(pattern, root, include, mode, ignore_case)
+            outcome = await self._ripgrep(pattern, root, include, mode, ignore_case)
         else:
-            found = await asyncio.to_thread(
+            outcome = await asyncio.to_thread(
                 self._python_grep, pattern, root, include, mode, ignore_case
             )
-        if found is None:
+        if outcome is None:
             return f"Error: invalid regular expression: {pattern}"
-        return self._render(mode, found, before, after, head_limit)
+        found, stopped = outcome
+        rendered = self._render(mode, found, before, after, head_limit)
+        # R5 (core.code_intel_modules): 40 KiB cap, 2/3 head + 1/3 tail.
+        from core.code_intel_modules import trim_tool_output
+
+        rendered = trim_tool_output(rendered)
+        if stopped:
+            return f"{rendered}\n... ({stopped})"
+        return rendered
 
     # -- search backends -------------------------------------------------------
 
@@ -190,7 +235,7 @@ class GrepTool(Tool):
         include: str | None,
         mode: str,
         ignore_case: bool,
-    ) -> list[_Match] | list[str] | dict[str, int] | None:
+    ) -> tuple[list[_Match] | list[str] | dict[str, int], str | None] | None:
         argv = ["rg", "--no-heading", "--color", "never"]
         # Every match starts with its file's path, ended by NUL, so the path
         # can be checked against the protected-path guard below.
@@ -221,9 +266,15 @@ class GrepTool(Tool):
         if returncode not in (0, 1):  # 1 = no matches; >1 = error
             if b"regex parse error" in stderr.lower():
                 return None
-            return await asyncio.to_thread(
-                self._python_grep, pattern, root, include, mode, ignore_case
-            )
+            # rg exits 2 when some path it skipped could not be opened
+            # (permission denied, locked file) even though the search itself
+            # completed — stdout is still complete for the readable tree.
+            # Falling back to the Python walk here ignored .gitignore and
+            # crawled the whole workspace (see _rg_failed_only_on_unreadable_paths).
+            if not _rg_failed_only_on_unreadable_paths(stderr):
+                return await asyncio.to_thread(
+                    self._python_grep, pattern, root, include, mode, ignore_case
+                )
         text = stdout.decode("utf-8", errors="replace")
         if mode == "files_with_matches":
             files: list[str] = []
@@ -231,7 +282,7 @@ class GrepTool(Tool):
                 path = path.strip()
                 if path and not (self._protect and is_sensitive_path(path)):
                     files.append(self._relativize(path))
-            return files
+            return files, None
         if mode == "count":
             counts: dict[str, int] = {}
             for line in text.splitlines():
@@ -242,7 +293,7 @@ class GrepTool(Tool):
                     counts[self._relativize(path)] = int(number.strip() or 0)
                 except ValueError:
                     continue
-            return counts
+            return counts, None
         matches: list[_Match] = []
         for line in text.splitlines():
             path, sep, rest = line.partition("\0")
@@ -263,7 +314,7 @@ class GrepTool(Tool):
                     content,
                 )
             )
-        return matches
+        return matches, None
 
     def _python_grep(
         self,
@@ -272,14 +323,36 @@ class GrepTool(Tool):
         include: str | None,
         mode: str = "content",
         ignore_case: bool = False,
-    ) -> list[_Match] | list[str] | dict[str, int] | None:
+    ) -> tuple[list[_Match] | list[str] | dict[str, int], str | None] | None:
         try:
             regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
         except re.error:
             return None
+        stopped: list[str | None] = [None]
+
+        def targets():
+            # Bounded: this walk ignores .gitignore, so an unbounded scan of
+            # a big workspace reads hundreds of thousands of files and pins
+            # the service (one core) for tens of minutes.
+            deadline = time.monotonic() + _PY_SCAN_BUDGET_S
+            for scanned, file in enumerate(self._walk_targets(root, include), start=1):
+                if scanned > _MAX_PY_SCAN_FILES:
+                    stopped[0] = (
+                        f"scan stopped after {_MAX_PY_SCAN_FILES} files; "
+                        "narrow the path or pattern"
+                    )
+                    return
+                if time.monotonic() > deadline:
+                    stopped[0] = (
+                        f"scan stopped after {_PY_SCAN_BUDGET_S:g}s; "
+                        "narrow the path or pattern"
+                    )
+                    return
+                yield file
+
         if mode == "files_with_matches":
             files: list[str] = []
-            for file in self._walk_targets(root, include):
+            for file in targets():
                 if self._protect and is_sensitive_path(str(file)):
                     continue
                 try:
@@ -290,10 +363,10 @@ class GrepTool(Tool):
                     files.append(os.path.relpath(file, self._workspace))
                     if len(files) > _MAX_MATCHES * 5:
                         break
-            return files
+            return files, stopped[0]
         if mode == "count":
             counts: dict[str, int] = {}
-            for file in self._walk_targets(root, include):
+            for file in targets():
                 if self._protect and is_sensitive_path(str(file)):
                     continue
                 try:
@@ -305,9 +378,9 @@ class GrepTool(Tool):
                     counts[os.path.relpath(file, self._workspace)] = count
                     if len(counts) > _MAX_MATCHES * 5:
                         break
-            return counts
+            return counts, stopped[0]
         results: list[_Match] = []
-        for file in self._walk_targets(root, include):
+        for file in targets():
             if self._protect and is_sensitive_path(str(file)):
                 continue
             try:
@@ -319,8 +392,8 @@ class GrepTool(Tool):
                 if regex.search(line):
                     results.append(_Match(file, rel, i, line.strip()[:300]))
                     if len(results) > _MAX_MATCHES * 5:
-                        return results
-        return results
+                        return results, stopped[0]
+        return results, stopped[0]
 
     def _walk_targets(self, root: Path, include: str | None):
         return [root] if root.is_file() else self._walk(root, include)
@@ -344,7 +417,7 @@ class GrepTool(Tool):
         head_limit: int,
     ) -> str:
         if mode == "files_with_matches":
-            files = list(found) if not isinstance(found, dict) else list(found)
+            files = list(found)
             if not files:
                 return "No matches."
             shown = files[:head_limit]
@@ -440,6 +513,24 @@ class GrepTool(Tool):
         return path
 
 
+class _GlobStop(Exception):
+    """Internal control flow: stop a glob walk once a cap is reached."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _entry_is_link(entry: os.DirEntry) -> bool:
+    try:
+        if entry.is_symlink():
+            return True
+        is_junction = getattr(entry, "is_junction", None)
+        return bool(is_junction()) if is_junction is not None else False
+    except OSError:
+        return True
+
+
 @tool_parameters(
     {
         "type": "object",
@@ -479,6 +570,10 @@ class GlobTool(Tool):
     def read_only(self) -> bool:
         return True
 
+    @property
+    def timeout_s(self) -> float:
+        return _TOOL_TIMEOUT_S
+
     async def execute(self, **kwargs: Any) -> Any:
         pattern = kwargs.get("pattern", "")
         if not pattern:
@@ -490,26 +585,133 @@ class GlobTool(Tool):
         base = (Path(self._workspace) / (path or ".")).resolve()
         if not base.exists():
             return f"Error: path not found: {path}"
-        matches = []
-        for p in sorted(base.glob(pattern)):
-            # Prune relative to the base only. ``p.parts`` also carries the
-            # workspace's own ancestors, so a workspace rooted under a
-            # directory named e.g. "build" or "venv" skipped every file.
-            rel = os.path.relpath(p, base)
-            if any(part in _SKIP_DIRS for part in Path(rel).parts):
+        if not base.is_dir():
+            return "No files matched."
+        normalized = str(pattern).strip().replace("\\", "/")
+        if (
+            not normalized
+            or normalized.endswith("/")
+            or normalized.startswith("/")
+            or (len(normalized) >= 2 and normalized[1] == ":")
+        ):
+            return "No files matched."
+        raw_parts = [part for part in normalized.split("/") if part not in ("", ".")]
+        if not raw_parts or ".." in raw_parts:
+            return "No files matched."
+        parts: list[str] = []
+        for part in raw_parts:
+            if part == "**" and parts and parts[-1] == "**":
                 continue
-            if self._protect and is_sensitive_path(str(p)):
-                continue
-            if p.is_file():
-                # POSIX-style separators: the model file-reads these paths and
-                # Claude-Code-style tools report them this way on every OS.
-                matches.append(Path(os.path.relpath(p, self._workspace)).as_posix())
+            parts.append(part)
+        pattern_parts = tuple(parts)
+
+        matches: list[str] = []
+        entries_scanned = 0
+        listings: dict[Path, tuple[list[tuple[Path, str]], list[tuple[Path, str]]]] = {}
+        stop_reason: str | None = None
+
+        def list_dir(
+            directory: Path,
+        ) -> tuple[list[tuple[Path, str]], list[tuple[Path, str]]]:
+            nonlocal entries_scanned
+            cached = listings.get(directory)
+            if cached is not None:
+                return cached
+            files: list[tuple[Path, str]] = []
+            dirs: list[tuple[Path, str]] = []
+            try:
+                with os.scandir(directory) as iterator:
+                    raw_entries = []
+                    for entry in iterator:
+                        entries_scanned += 1
+                        if entries_scanned > _MAX_SCAN_ENTRIES:
+                            raise _GlobStop("scan")
+                        raw_entries.append(entry)
+            except OSError:
+                listings[directory] = (files, dirs)
+                return files, dirs
+            raw_entries.sort(key=lambda entry: entry.name.casefold())
+            for entry in raw_entries:
+                try:
+                    if _entry_is_link(entry):
+                        # Never descend through links/junctions (loops and
+                        # workspace escapes); a link to a file may still
+                        # match, as pathlib's glob does.
+                        if entry.is_file(follow_symlinks=True):
+                            files.append((Path(entry.path), entry.name))
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name in _SKIP_DIRS:
+                            continue
+                        dirs.append((Path(entry.path), entry.name))
+                    elif entry.is_file(follow_symlinks=False):
+                        files.append((Path(entry.path), entry.name))
+                except OSError:
+                    continue
+            listings[directory] = (files, dirs)
+            return files, dirs
+
+        def record(file_path: Path) -> None:
+            if self._protect and is_sensitive_path(str(file_path)):
+                return
+            # POSIX-style separators: the model file-reads these paths and
+            # Claude-Code-style tools report them this way on every OS.
+            matches.append(Path(os.path.relpath(file_path, self._workspace)).as_posix())
+            if len(matches) > _MAX_MATCHES:
+                raise _GlobStop("capped")
+
+        stack: list[tuple[Path, tuple[str, ...]]] = [(base, pattern_parts)]
+        try:
+            while stack:
+                directory, remaining = stack.pop()
+                head = remaining[0]
+                rest = remaining[1:]
+                if head == "**":
+                    if not rest:
+                        files, dirs = list_dir(directory)
+                        for file_path, _name in files:
+                            record(file_path)
+                        for child, _name in reversed(dirs):
+                            stack.append((child, remaining))
+                    else:
+                        _files, dirs = list_dir(directory)
+                        # ``**`` may consume one directory: revisit each child
+                        # with the same pattern tail.
+                        for child, _name in reversed(dirs):
+                            stack.append((child, remaining))
+                        # ...or zero directories: match ``rest`` here next.
+                        stack.append((directory, rest))
+                else:
+                    files, dirs = list_dir(directory)
+                    if not rest:
+                        for file_path, name in files:
+                            if fnmatch(name, head):
+                                record(file_path)
+                    else:
+                        for child, name in reversed(dirs):
+                            if fnmatch(name, head):
+                                stack.append((child, rest))
+        except _GlobStop as exc:
+            stop_reason = exc.reason
+
         if not matches:
+            if stop_reason == "scan":
+                return (
+                    "No files matched "
+                    f"(scan stopped after {_MAX_SCAN_ENTRIES} entries; "
+                    "narrow the pattern or path)."
+                )
             return "No files matched."
         out = matches[:_MAX_MATCHES]
-        suffix = (
-            f"\n... ({len(matches) - _MAX_MATCHES} more)"
-            if len(matches) > _MAX_MATCHES
-            else ""
-        )
+        if stop_reason == "capped":
+            suffix = (
+                f"\n... (results capped at {_MAX_MATCHES}; narrow the pattern or path)"
+            )
+        elif stop_reason == "scan":
+            suffix = (
+                f"\n... (scan stopped after {_MAX_SCAN_ENTRIES} entries; "
+                "refine the pattern or path)"
+            )
+        else:
+            suffix = ""
         return "\n".join(out) + suffix

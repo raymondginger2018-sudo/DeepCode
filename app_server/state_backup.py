@@ -11,9 +11,8 @@ import hashlib
 import json
 import os
 import shutil
-import sqlite3
 import tempfile
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -22,6 +21,10 @@ from app_server.service_state import ServiceFiles
 from core.config import deepcode_home, home_config_path
 from core.file_lock import FileLease
 from core.persistence.database import Database
+from core.persistence.state_backup_sqlite import (
+    snapshot_database,
+    verify_snapshot_database,
+)
 from core.private_storage import (
     atomic_write_private_json,
     ensure_private_directory,
@@ -220,24 +223,11 @@ def _snapshot(
                 continue
             present.append(name)
             if name == "database.sqlite3":
-                target = staging / name
-                os.close(
-                    open_private_file(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                snapshot_database(
+                    source,
+                    staging / name,
+                    require_idle=require_idle,
                 )
-                with (
-                    closing(
-                        sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)
-                    ) as reader,
-                    closing(sqlite3.connect(target)) as writer,
-                ):
-                    if require_idle:
-                        _require_idle_database(reader)
-                    reader.backup(writer)
-                    writer.execute("PRAGMA journal_mode=DELETE")
-                    if writer.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                        raise ValueError("Snapshot database integrity check failed")
-                with target.open("rb+") as stream:
-                    os.fsync(stream.fileno())
             else:
                 for relative, original in _files(source, prefix=Path(name)):
                     _copy_file(original, staging / relative)
@@ -272,20 +262,6 @@ def create_snapshot(paths: StatePaths, destination: Path) -> dict:
                 "Resume the pending restore before making another snapshot"
             )
         return _snapshot(paths, destination.expanduser().absolute())
-
-
-def _require_idle_database(connection):
-    if (
-        connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='turns'"
-        ).fetchone()
-        and connection.execute(
-            "SELECT 1 FROM turns WHERE status IN ('queued', 'running', 'waiting_approval') LIMIT 1"
-        ).fetchone()
-    ):
-        raise ValueError(
-            "Runtime snapshots require all Turns to be settled. Drain or explicitly cancel pending work first."
-        )
 
 
 def _manifest(snapshot: Path, paths: StatePaths) -> dict:
@@ -331,13 +307,7 @@ def _manifest(snapshot: Path, paths: StatePaths) -> dict:
         if path.parts[0] not in {"sessions", "revisions"} and len(path.parts) != 1:
             raise ValueError("Snapshot file destination is invalid")
     if "database.sqlite3" in expected:
-        with closing(
-            sqlite3.connect(
-                (snapshot / "database.sqlite3").as_uri() + "?mode=ro&immutable=1",
-                uri=True,
-            )
-        ) as connection:
-            _require_idle_database(connection)
+        verify_snapshot_database(snapshot / "database.sqlite3")
     return value
 
 

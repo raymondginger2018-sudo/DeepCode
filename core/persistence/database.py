@@ -23,7 +23,7 @@ from core.persistence.migrations import (
     current_version,
     migrate,
 )
-from core.persistence.sqlite_journal import journal_mode_for_path
+from core.sqlite_journal import journal_mode_for_path
 from core.private_storage import (
     UnsafePrivateFileError,
     ensure_private_directory,

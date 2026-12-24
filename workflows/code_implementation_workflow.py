@@ -36,7 +36,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from core.agent_runtime.hook import AgentHook, AgentHookContext
-from core.agent_runtime.runner import AgentRunner, AgentRunSpec
+from core.agent_runtime.runner import AgentRunSpec
+from core.agent_runtime.runner_factory import run_agent_spec
 from core.agent_runtime.tools.alias import AliasedTool, build_aliased_registry
 from core.agent_runtime.tools.registry import ToolRegistry
 from core.harness.approval import TerminalApprover
@@ -48,7 +49,8 @@ from core.verification import discover_verification_commands, run_verification
 from core.compat import Agent, get_runtime
 from core.llm_runtime import attach_workflow_llm, get_workflow_provider
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if __package__ in (None, ""):
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from prompts.code_prompts import (  # noqa: E402
     GENERAL_CODE_IMPLEMENTATION_SYSTEM_PROMPT,
     PURE_CODE_IMPLEMENTATION_SYSTEM_PROMPT_INDEX,
@@ -969,8 +971,7 @@ Requirements:
             llm_timeout_s=0,
         )
 
-        runner = AgentRunner(provider)
-        result = await runner.run(spec)
+        result = await run_agent_spec(provider, spec)
 
         status, reason = self._map_run_status(result, state, memory_agent)
         elapsed_total = time.time() - state.start_time

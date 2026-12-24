@@ -17,7 +17,7 @@ from core.domain.execution_permission import ExecutionPermissionMode
 from core.domain.execution_profile import ExecutionProfile
 from core.domain.execution_security import ExecutionSecurityProfile
 from core.domain.runtime_coordination import ExecutionClass
-from core.skills.models import MAX_SELECTED_SKILLS, SkillSelection
+from core.domain.skill_selection import MAX_SELECTED_SKILLS, SkillSelection
 
 
 class TurnStatus(StrEnum):

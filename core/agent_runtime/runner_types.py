@@ -11,6 +11,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+UNSET = object()
+
 # PreCompact checkpoint re-injection (bounded, provider-safe). A PreCompact
 # hook may attach ``additional_contexts`` that must survive a successful
 # compaction so the post-compaction model can restore working context. The
@@ -97,3 +99,9 @@ class AgentRunResult:
     error: str | None = None
     tool_events: list[dict[str, str]] = field(default_factory=list)
     had_injections: bool = False
+    # R4 (bench_protocol.classify_failure): transient | refusal | fatal.
+    # Empty unless the run ended on a model error.
+    failure_class: str = ""
+    # R2 failure_router: next-step route for that error (re_read_context /
+    # new_strategy / reanalyze_root_cause / retry_same / stop); empty otherwise.
+    failure_route: str = ""

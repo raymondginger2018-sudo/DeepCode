@@ -67,7 +67,7 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
     if arguments[:1] == [RUN_SCRIPT_FLAG] and len(arguments) > 1:
         return _run_script(arguments[1], arguments[2:])
     if "--service" in arguments:
-        from cli.service_cli import run as service_cli_main
+        from app_server.service_lifecycle import run as service_cli_main
 
         return service_cli_main([value for value in arguments if value != "--service"])
     if "--serve" in arguments:

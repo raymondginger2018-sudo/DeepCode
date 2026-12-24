@@ -17,7 +17,7 @@ from core.domain.common import (
     require_prefixed_id,
     utc_now,
 )
-from core.skills.models import MAX_SELECTED_SKILLS, SkillSelection
+from core.domain.skill_selection import MAX_SELECTED_SKILLS, SkillSelection
 
 
 GOAL_OBJECTIVE_INPUT_MAX_CHARS = 4_000

@@ -32,7 +32,7 @@ else:
         )
     from openai import AsyncOpenAI
 
-from core.harness.redaction import redact_messages
+from core.redaction import redact_messages
 from core.providers.base import (
     LLMProvider,
     LLMResponse,

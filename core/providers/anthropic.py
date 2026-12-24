@@ -13,7 +13,7 @@ from typing import Any
 import json_repair
 from loguru import logger
 
-from core.harness.redaction import redact_messages
+from core.redaction import redact_messages
 from core.observability import log_llm_call
 from core.providers.base import (
     LLMProvider,

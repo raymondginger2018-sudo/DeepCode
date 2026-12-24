@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from core.config import home_config_path, project_config_path
+from core.config_store import ConfigStore
 from core.skills.models import SkillScope, SkillValidationError
 
 _SKILL_ID_RE = re.compile(r"^sk_[0-9a-f]{24}$")
@@ -23,10 +24,6 @@ class SkillPolicyStore:
         user_config: str | Path | None = None,
         project_config: str | Path | None = None,
     ) -> None:
-        # Imported lazily to keep the Skills domain independent from the
-        # application package's eager public facade during module bootstrap.
-        from core.application.config_store import ConfigStore
-
         self.workspace = Path(workspace).expanduser().resolve(strict=False)
         self.user_store = ConfigStore(user_config or home_config_path())
         self.project_store = ConfigStore(
@@ -78,7 +75,16 @@ class SkillPolicyStore:
             return updated
 
         updated = store.mutate(mutate)
-        return frozenset(_disabled_from_raw(updated.get("skills")))
+        disabled = frozenset(_disabled_from_raw(updated.get("skills")))
+        # Mirror under the namespaced extension state (per workspace) so
+        # doctor/exports can read skill policy without sharing a global bag.
+        try:
+            from core.extension_api.runtime_bridge import record_skill_policy_state
+
+            record_skill_policy_state(self.workspace, sorted(disabled))
+        except Exception:  # noqa: BLE001 - mirroring never blocks policy edits
+            pass
+        return disabled
 
     def _store(self, scope: SkillScope) -> Any:
         if scope is SkillScope.USER:
