@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from core.providers.base import LLMProvider
+
 from .openai_compat_common import (
     _extract_tc_extras,
     _get,
@@ -411,7 +413,7 @@ class OpenAICompatProviderOps:
             "error_kind": error_kind,
             "error_type": error_type,
             "error_code": error_code,
-            "error_retry_after_s": cls._extract_retry_after_from_headers(headers),
+            "error_retry_after_s": LLMProvider._extract_retry_after_from_headers(headers),
             "error_should_retry": should_retry,
         }
 
