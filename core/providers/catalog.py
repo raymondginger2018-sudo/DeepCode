@@ -268,7 +268,7 @@ _SEED: dict[str, ModelInfo] = {
     ),
     # Retired by the vendor: the router still maps a lingering ``deepseek-r1``
     # request onto V4 Pro and bills it at V4 Pro's rate
-    # (``core/mcp_servers/router_mcp_server.py`` MODEL_ID_MAP). The row stays so
+    # (``deepcode_security/mcp_servers/router_mcp_server.py`` MODEL_ID_MAP). The row stays so
     # the id keeps resolving to its reasoning capability; the price below is the
     # historical R1 list price, not what such a request costs today.
     "deepseek-r1": ModelInfo(

@@ -270,7 +270,7 @@ def test_mcp_imports_run_triage_by_default() -> None:
     import sys
 
     root = Path(__file__).resolve().parents[1]
-    mcp_dir = str(root / "core" / "mcp_servers")
+    mcp_dir = str(root / "deepcode_security" / "mcp_servers")
     if mcp_dir not in sys.path:
         sys.path.insert(0, mcp_dir)
     if str(root) not in sys.path:

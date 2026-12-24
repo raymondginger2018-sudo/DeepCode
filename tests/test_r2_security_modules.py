@@ -153,7 +153,7 @@ from deepcode_security.patch_ladder import (
     ValidationResult,
     pre_build_symbol_check,
 )
-from core.plan_steps import AgentPlanStep, PlanExecutor
+from core.agent_runtime.plan_steps import AgentPlanStep, PlanExecutor
 from deepcode_security.prompt_guards import (
     ANTI_PATCH_HACK_CLAUSE,
     ATTRIBUTION_RULES,

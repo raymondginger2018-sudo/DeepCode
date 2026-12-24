@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-_MCP_DIR = str(ROOT / "core" / "mcp_servers")
+_MCP_DIR = str(ROOT / "deepcode_security" / "mcp_servers")
 if _MCP_DIR not in sys.path:
     sys.path.insert(0, _MCP_DIR)
 

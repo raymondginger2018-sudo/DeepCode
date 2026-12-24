@@ -175,5 +175,9 @@ score_output*.txt
 patches/
 # DeepCode Engine MCP (独立仓库)
 deepcode-engine-mcp/
+# 兼容旧桌面快捷方式/脚本的 ink -> tui 目录联接（勿提交）
+/ink/
 !.env.example
 !*.env.example
+# 本机临时数据/缓存（保留在磁盘，不纳入版本控制）
+/tmp/

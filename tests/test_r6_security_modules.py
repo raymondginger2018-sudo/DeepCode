@@ -339,7 +339,7 @@ def test_r6_wiring_and_mcp_tools(tmp_path):
     )
     assert result.startswith("Error:") and "fuzzer harness files is prohibited" in result
 
-    mcp_dir = str(Path(__file__).resolve().parent.parent / "core" / "mcp_servers")
+    mcp_dir = str(Path(__file__).resolve().parent.parent / "deepcode_security" / "mcp_servers")
     if mcp_dir not in sys.path:
         sys.path.insert(0, mcp_dir)
     import bounty_mcp as bm
