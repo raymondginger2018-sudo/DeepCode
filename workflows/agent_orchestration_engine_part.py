@@ -11,11 +11,6 @@ except ImportError:
         run_code_analyzer,
     )
 
-try:
-    from .agent_orchestration_engine_part_part import execute_multi_agent_research_pipeline, paper_code_preparation, execute_chat_based_planning_pipeline
-except ImportError:
-    from agent_orchestration_engine_part_part import execute_multi_agent_research_pipeline, paper_code_preparation, execute_chat_based_planning_pipeline  # type: ignore
-
 """
 Intelligent Agent Orchestration Engine for Research-to-Code Automation
 
@@ -794,3 +789,9 @@ Please provide a detailed implementation plan that covers all aspects needed for
         print(f"Exception details: {type(e).__name__}: {str(e)}")
         raise
 
+
+from .agent_orchestration_engine_part_part import (
+    execute_multi_agent_research_pipeline,
+    paper_code_preparation,
+    execute_chat_based_planning_pipeline,
+)
