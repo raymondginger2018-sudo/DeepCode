@@ -16,6 +16,16 @@ about.
 
 from __future__ import annotations
 
+
+def _agent_setup_attr(name: str):
+    """Resolve monkeypatchable helpers through core.agent_setup."""
+    import sys
+
+    mod = sys.modules.get("core.agent_setup")
+    if mod is not None and hasattr(mod, name):
+        return getattr(mod, name)
+    return globals()[name]
+
 from core.agent_runtime.agent_prompts import SYSTEM_PROMPT
 
 try:
@@ -187,7 +197,7 @@ def build_agent_session(
             _directories.append(resolved)
     resolved_additional_directories = tuple(_directories)
 
-    active_runtime = runtime or get_runtime()
+    active_runtime = runtime or _agent_setup_attr("get_runtime")()
 
     # Built-in execution profile (Burp BuiltInConfigs pattern) maps its data
     # to real session knobs: model iterations, delegation parallelism, the
@@ -218,7 +228,7 @@ def build_agent_session(
     resolver = getattr(active_runtime, "resolve_execution_profile", None)
     if execution_profile is not None:
         resolved_execution = execution_profile
-        provider, profile = get_workflow_provider(
+        provider, profile = _agent_setup_attr("get_workflow_provider")(
             phase="implementation",
             connection_id=resolved_execution.connection_id,
             model=resolved_execution.model_id,
@@ -232,7 +242,7 @@ def build_agent_session(
             reasoning_effort=reasoning_effort,
             phase="implementation",
         )
-        provider, profile = get_workflow_provider(
+        provider, profile = _agent_setup_attr("get_workflow_provider")(
             phase="implementation",
             connection_id=resolved_execution.connection_id,
             model=resolved_execution.model_id,
@@ -240,7 +250,7 @@ def build_agent_session(
             runtime=active_runtime,
         )
     else:
-        provider, profile = get_workflow_provider(
+        provider, profile = _agent_setup_attr("get_workflow_provider")(
             phase="implementation",
             connection_id=connection_id,
             model=model,

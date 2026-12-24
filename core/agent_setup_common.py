@@ -142,15 +142,11 @@ def _completion_verifier(
     """
     from core.agent_runtime.goal_verifier import CompletionGate
 
-    # Checks get the agent's own command sandbox: the agent may have written
-    # the code they run.
     sandbox_enabled = (
         security_profile.command_sandbox if security_profile is not None else None
     )
     if mode != "reviewer":
-        from core.harness.agents.session_contract import build_agent_session
-
-    return CompletionGate(
+        return CompletionGate(
             rule=mode == "rule", workspace=workspace, sandbox_enabled=sandbox_enabled
         )
     from core.harness.agents.goal_reviewer import (
@@ -158,6 +154,7 @@ def _completion_verifier(
         reviewer_security_profile,
         session_review_runner,
     )
+    from core.harness.agents.session_contract import build_agent_session
 
     return CompletionGate(
         rule=True,
