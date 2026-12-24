@@ -36,7 +36,7 @@ escapes the memory directory.
 from __future__ import annotations
 
 try:
-    from .memory import (
+    from .memory_common import (
         _COMPACTION_NOTE,
         _INDEX_FILE,
         _MAX_COMPACTION_CHARS,

@@ -35,6 +35,8 @@ escapes the memory directory.
 
 from __future__ import annotations
 
+from .memory_common import _COMPACTION_NOTE, _INDEX_FILE, _MAX_COMPACTION_CHARS, core_memory_enabled, fetch_memory_topic, memory_dir, TopicFetch, _CORE_MEMORY_ENV, _MEMORY_SUBDIR, _TOPIC_BODY_MAX_CHARS, _read_capped, _topic_refusal_reason, resolve_topic_path, _TRUNCATION_MARK
+
 
 import os
 import re
@@ -46,8 +48,6 @@ from typing import Any
 
 from core.agent_runtime.tools.base import Tool, tool_parameters
 
-_MEMORY_SUBDIR = ".deepcode/memory"
-_INDEX_FILE = "MEMORY.md"
 _PROJECT_FILES = ("AGENTS.md", "DEEPCODE.md", "CLAUDE.md")
 # Claude Code layers that may sit beside the primary file and load *in
 # addition* to it: the gitignored local override and the ``.claude`` copy.
@@ -90,7 +90,6 @@ def memory_inject_budget(context_window_tokens: int | None) -> int:
 
 # Marker for every clipped read/write in this module, so a truncated value is
 # always visibly truncated rather than silently short.
-_TRUNCATION_MARK = "…[truncated]"
 _REMINDER_OPEN = "<system-reminder>"
 _REMINDER_CLOSE = "</system-reminder>"
 _REMINDER_CLOSE_ESCAPED = "&lt;/system-reminder&gt;"
@@ -159,16 +158,8 @@ def _instruction_excluded(candidate: Path, *, root: Path | None = None) -> bool:
     return False
 
 
-def memory_dir(workspace: str | Path) -> Path:
-    return Path(workspace) / _MEMORY_SUBDIR
 
 
-def _read_capped(path: Path, cap: int) -> str:
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
-    return text[:cap] + "\n" + _TRUNCATION_MARK if len(text) > cap else text
 
 
 # ``@path`` imports are a Claude Code memory feature. They are expanded only
@@ -575,21 +566,8 @@ _MEMORY_HINT_RULE = (
     "check it against the current state of the code, before relying on it."
 )
 
-_CORE_MEMORY_ENV = "DEEPCODE_CORE_MEMORY"
 
 
-def core_memory_enabled() -> bool:
-    """Whether the workspace memory layer is active (env: ``DEEPCODE_CORE_MEMORY``).
-
-    Unset/empty means on; an explicit falsy value (``0``/``off``/``false``/``no``)
-    retires the Claude-Code-style layer: the index and the memory-tool prompt
-    are left out of the preamble, and the memory/session-summary tools plus the
-    side-query hooks are not registered.
-    """
-    value = os.environ.get(_CORE_MEMORY_ENV, "").strip().lower()
-    if not value:
-        return True
-    return value not in {"0", "false", "off", "no"}
 
 
 _MEMORY_USAGE = (
@@ -659,112 +637,14 @@ def system_preamble(
 # reference that leaves it is *refused*, never resolved. The index is untrusted
 # data — anyone with the repository can edit it — so an index line must not be
 # able to turn "read my note" into an arbitrary file read.
-_TOPIC_BODY_MAX_CHARS = 32_000
 
 
-@dataclass(frozen=True)
-class TopicFetch:
-    """Result of reading one topic file.
-
-    ``status`` is ``ok`` / ``not_found`` / ``refused`` / ``error``. A topic that
-    is missing (or empty) is deliberately *not* an exception: an index that
-    points at a topic nobody has written yet degrades to index-only mode, which
-    is exactly what the pre-P2-2 behaviour was.
-    """
-
-    ok: bool
-    status: str
-    name: str
-    text: str = ""
-    reason: str = ""
-
-    def __bool__(self) -> bool:
-        return self.ok
 
 
-def _topic_refusal_reason(reference: str) -> str:
-    """Why ``reference`` may not be resolved, or ``''`` when it may be."""
-    ref = str(reference or "").strip()
-    if not ref:
-        return "empty topic reference"
-    if "\x00" in ref:
-        return "topic reference contains a NUL byte"
-    if ":" in ref:
-        # Windows drive-relative paths (``C:notes.md``) and alternate data
-        # streams (``notes.md::$DATA``) both hide behind a colon.
-        return "topic reference contains ':'"
-    # Normalize separators so ``..\\x`` cannot slip past on POSIX, where a
-    # backslash is an ordinary filename character.
-    normalized = ref.replace("\\", "/")
-    if normalized.startswith("/"):
-        return "absolute topic paths are refused"
-    if ".." in [part for part in normalized.split("/") if part]:
-        return "topic reference may not contain '..'"
-    return ""
 
 
-def resolve_topic_path(workspace: str | Path, reference: str) -> Path | None:
-    """The absolute topic path for ``reference``, or ``None`` when refused.
-
-    Refused covers an empty reference, an absolute or drive-qualified path, any
-    ``..`` component, and anything that — after symlinks are resolved — is not
-    strictly inside the memory directory. Symlinks matter: a link planted in the
-    memory directory would otherwise make an in-root reference read an
-    out-of-root file.
-    """
-    if _topic_refusal_reason(reference):
-        return None
-    normalized = str(reference).strip().replace("\\", "/")
-    root = memory_dir(workspace).resolve()
-    try:
-        candidate = (root / normalized).resolve()
-    except (OSError, RuntimeError):
-        return None
-    if candidate == root or not candidate.is_relative_to(root):
-        return None
-    return candidate
 
 
-def fetch_memory_topic(workspace: str | Path, reference: str) -> TopicFetch:
-    """Read one topic file named by an index pointer (layer 2's reader).
-
-    Never raises. A missing topic returns ``status='not_found'`` so a caller
-    can fall back to the index alone; a reference that would leave the memory
-    root returns ``status='refused'`` and no text at all. The body is capped
-    (:data:`_TOPIC_BODY_MAX_CHARS`) because "on demand" must not mean "whatever
-    size the file happens to be".
-    """
-    name = str(reference or "").strip()
-    reason = _topic_refusal_reason(name)
-    if reason:
-        return TopicFetch(False, "refused", name, reason=reason)
-    path = resolve_topic_path(workspace, name)
-    if path is None:
-        return TopicFetch(
-            False,
-            "refused",
-            name,
-            reason="topic reference escapes the memory directory",
-        )
-    if not path.is_file():
-        return TopicFetch(
-            False,
-            "not_found",
-            name,
-            reason=f"no topic file at {_MEMORY_SUBDIR}/{path.name}",
-        )
-    try:
-        text = _read_capped(path, _TOPIC_BODY_MAX_CHARS)
-    except OSError as exc:  # pragma: no cover - _read_capped already guards
-        return TopicFetch(False, "error", name, reason=f"unreadable topic: {exc}")
-    if not text.strip():
-        return TopicFetch(
-            False,
-            "not_found",
-            name,
-            reason=f"topic file {path.name} is empty",
-        )
-    return TopicFetch(True, "ok", name, text=text)
 
 
 # ---------------------------------------------------------------------------
@@ -1137,8 +1017,6 @@ def consolidate_pointer_index(workspace: str | Path) -> bool:
 # Memory note that receives handoff summaries from compaction. Kept separate
 # from MEMORY.md (the index) so compressed transcripts do not pollute the
 # index the agent reads as standing facts.
-_COMPACTION_NOTE = "compactions.md"
-_MAX_COMPACTION_CHARS = 32_000
 
 
 try:

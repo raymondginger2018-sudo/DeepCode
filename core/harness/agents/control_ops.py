@@ -22,7 +22,7 @@ so it gets no delegation tools and cannot recurse.
 
 from __future__ import annotations
 
-from .control import (
+from .control_common import (
     DEFAULT_NATIVE_MAX_ITERATIONS,
     SubAgent,
 )

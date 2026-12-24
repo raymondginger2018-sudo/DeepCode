@@ -18,7 +18,7 @@
 from __future__ import annotations
 
 try:
-    from .bounty_plus import (
+    from .bounty_plus_common import (
         latest_dedupe,
         latest_verifications,
     )

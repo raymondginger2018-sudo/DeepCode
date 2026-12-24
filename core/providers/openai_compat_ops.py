@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .openai_compat import (
+from .openai_compat_common import (
     _extract_tc_extras,
     _get,
     _loads_tool_arguments,

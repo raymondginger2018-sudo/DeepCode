@@ -16,7 +16,7 @@ never writes settings.
 from __future__ import annotations
 
 try:
-    from .doctor_cli import (
+    from .doctor_cli_common import (
         build_report,
     )
 except ImportError:

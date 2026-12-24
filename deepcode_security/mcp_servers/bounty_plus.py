@@ -17,6 +17,8 @@
 
 from __future__ import annotations
 
+from .bounty_plus_common import latest_dedupe, latest_verifications
+
 
 import hashlib
 import importlib.util
@@ -1084,22 +1086,8 @@ ADVANCED_STATUSES = frozenset(
 )
 
 
-def latest_verifications(conn: sqlite3.Connection, finding_id: int) -> dict[str, str]:
-    rows = conn.execute(
-        "SELECT lens, verdict FROM verifications WHERE finding_id = ? ORDER BY id DESC",
-        (finding_id,),
-    ).fetchall()
-    latest: dict[str, str] = {}
-    for r in rows:
-        latest.setdefault(r["lens"], r["verdict"])
-    return latest
 
 
-def latest_dedupe(conn: sqlite3.Connection, finding_id: int) -> sqlite3.Row | None:
-    return conn.execute(
-        "SELECT * FROM dedupe_checks WHERE finding_id = ? ORDER BY id DESC LIMIT 1",
-        (finding_id,),
-    ).fetchone()
 
 
 def refresh_finding_status(conn: sqlite3.Connection, finding_id: int) -> str:

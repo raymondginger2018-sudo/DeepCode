@@ -25,7 +25,7 @@ one implementation:
 from __future__ import annotations
 
 try:
-    from .bounty_enhance import (
+    from .bounty_enhance_common import (
         _FINDING_WRITABLE_CLAIM_FIELDS,
         _finding_dict,
         _now,
