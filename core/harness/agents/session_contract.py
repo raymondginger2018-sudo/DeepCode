@@ -17,7 +17,14 @@ def register_session_builder(builder: Callable[..., Any]) -> None:
 
 
 def build_agent_session(*args: Any, **kwargs: Any) -> Any:
-    builder = _SESSION_BUILDER
+    import sys
+
+    # Prefer the live attribute so tests/extension hooks monkeypatching
+    # ``core.agent_setup.build_agent_session`` remain effective after the split.
+    agent_setup = sys.modules.get("core.agent_setup")
+    builder = getattr(agent_setup, "build_agent_session", None) if agent_setup else None
+    if builder is None:
+        builder = _SESSION_BUILDER
     if builder is None:
         import importlib
 
