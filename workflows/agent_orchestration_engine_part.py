@@ -1,15 +1,9 @@
-try:
-    from .agent_orchestration_engine import (
-        get_chat_planning_server_names,
-        github_repo_download,
-        run_code_analyzer,
-    )
-except ImportError:
-    from agent_orchestration_engine import (
-        get_chat_planning_server_names,
-        github_repo_download,
-        run_code_analyzer,
-    )
+
+
+def _root_module():
+    import importlib
+
+    return importlib.import_module("workflows.agent_orchestration_engine")
 
 """
 Intelligent Agent Orchestration Engine for Research-to-Code Automation
@@ -328,7 +322,7 @@ async def orchestrate_code_planning_agent(
 
         print(f"📄 Found markdown file for analysis: {os.path.basename(md_files[0])}")
 
-        initial_plan_result = await run_code_analyzer(
+        initial_plan_result = await _root_module().run_code_analyzer(
             dir_info["paper_dir"],
             logger,
             use_segmentation=use_segmentation,
@@ -393,7 +387,7 @@ async def automate_repository_acquisition_agent(
     await asyncio.sleep(5)  # Brief pause for stability
 
     try:
-        download_result = await github_repo_download(
+        download_result = await _root_module().github_repo_download(
             reference_result, dir_info["paper_dir"], logger
         )
 
@@ -710,7 +704,7 @@ async def run_chat_planning_agent(user_input: str, logger) -> str:
         chat_planning_agent = Agent(
             name="ChatPlanningAgent",
             instruction=CHAT_AGENT_PLANNING_PROMPT,
-            server_names=get_chat_planning_server_names(user_input),
+            server_names=_root_module().get_chat_planning_server_names(user_input),
         )
 
         async with chat_planning_agent:
