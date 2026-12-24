@@ -87,3 +87,8 @@ from core.providers.catalog import resolve_model_info
 
 
 from .agent_setup_part import SYSTEM_PROMPT, build_agent_session
+
+
+from core.harness.agents.session_contract import register_session_builder as _register_session_builder
+
+_register_session_builder(build_agent_session)

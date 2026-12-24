@@ -339,7 +339,7 @@ def _ai_prompt_executor(
 ) -> PromptResponse:
     if _AI_EXECUTOR_OVERRIDE is not None:
         return _AI_EXECUTOR_OVERRIDE(messages, options)
-    from core.llm_runtime import get_workflow_provider
+    from core.extension_api.provider_bridge import get_workflow_provider
 
     payload = [{"role": m.role.value, "content": m.content} for m in messages]
     provider, profile = get_workflow_provider(phase="default")

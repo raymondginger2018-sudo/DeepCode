@@ -148,7 +148,7 @@ def _completion_verifier(
         security_profile.command_sandbox if security_profile is not None else None
     )
     if mode != "reviewer":
-        from .agent_setup_part import build_agent_session
+        from core.harness.agents.session_contract import build_agent_session
 
     return CompletionGate(
             rule=mode == "rule", workspace=workspace, sandbox_enabled=sandbox_enabled

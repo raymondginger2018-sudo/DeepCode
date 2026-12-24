@@ -431,7 +431,7 @@ def session_review_runner(
     async def run(
         section: str, task: str, on_usage: UsageSink
     ) -> dict[str, Any] | None:
-        from core.agent_setup import SYSTEM_PROMPT
+        from core.agent_runtime.agent_prompts import SYSTEM_PROMPT
         from core.events import UserInput
         from core.harness.agents.structured_result import (
             CAPTURE_TOOL_NAME,

@@ -42,7 +42,8 @@ from core.harness.permissions import PermissionMode
 
 class AgentControlOps:
     async def _run_subagent(self, sub: SubAgent, workspace: str) -> str:
-        from core.agent_setup import SYSTEM_PROMPT, build_agent_session
+        from core.agent_runtime.agent_prompts import SYSTEM_PROMPT
+        from core.harness.agents.session_contract import build_agent_session
         from core.events import UserInput
 
         # Per-child composition. The persona and the capture contract ride the

@@ -131,3 +131,8 @@ async def attach_workflow_llm(
         llm.provider.generation.reasoning_effort,
     )
     return llm
+
+
+from core.extension_api.provider_bridge import register_workflow_provider_getter as _register_provider_getter
+
+_register_provider_getter(get_workflow_provider)
