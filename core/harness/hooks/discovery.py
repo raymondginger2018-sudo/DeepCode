@@ -50,8 +50,12 @@ from core.harness.hooks.trust import (
     MISSING,
     UNREADABLE,
     ProjectHookApproval,
+    _claude_config_dir,
+    _hook_source_files,
+    _load_hook_events,
     canonical_declaration,
     digest_declarations,
+    project_declaration_digest,
 )
 
 _DEFAULT_TIMEOUT_SEC = 600
@@ -107,28 +111,8 @@ class DiscoveryResult:
     project_hooks_skipped: bool = False
 
 
-def _claude_config_dir(home_dir: Path) -> Path:
-    override = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
-    if override:
-        try:
-            return Path(os.path.expanduser(override))
-        except (OSError, RuntimeError):
-            pass
-    return home_dir / ".claude"
 
 
-def _hook_source_files(workspace: str, home: str | None) -> list[tuple[Path, str]]:
-    """The (path, source-label) list, lowest precedence first."""
-    home_dir = Path(home) if home is not None else Path.home()
-    ws = Path(workspace)
-    claude_dir = _claude_config_dir(home_dir)
-    return [
-        (home_dir / ".deepcode" / "hooks.json", "user"),
-        (claude_dir / "settings.json", "user"),
-        (ws / ".deepcode" / "hooks.json", "project"),
-        (ws / ".claude" / "settings.json", "project"),
-        (ws / ".claude" / "settings.local.json", "project"),
-    ]
 
 
 def discover_hooks(
@@ -254,37 +238,8 @@ def discover_hooks(
     )
 
 
-def project_declaration_digest(workspace: str) -> str:
-    """Digest of ``workspace``'s project hook declarations, without warnings."""
-    workspace_root = Path(workspace)
-    declarations = [
-        (path.relative_to(workspace_root).as_posix(), _load_hook_events(path, [])[1])
-        for path, source in _hook_source_files(workspace, None)
-        if source == "project"
-        and (path.is_file() or path.name != "settings.local.json")
-    ]
-    return digest_declarations(declarations)
 
 
-def _load_hook_events(
-    path: Path, warnings: list[str]
-) -> tuple[dict | None, bytes, bool]:
-    """Read one config file: ``hooks``, canonical declarations, disable flag."""
-    if not path.is_file():
-        return None, MISSING, False
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        warnings.append(f"failed to read hooks config {path}: {exc}")
-        return None, UNREADABLE, False
-    canonical = canonical_declaration(data)
-    if not isinstance(data, dict):
-        return None, canonical, False
-    disable_all = data.get("disableAllHooks") is True
-    hooks = data.get("hooks")
-    if not isinstance(hooks, dict):
-        return None, canonical, disable_all
-    return hooks, canonical, disable_all
 
 
 def _append_group(
