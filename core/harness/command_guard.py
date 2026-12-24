@@ -35,6 +35,8 @@ real protection underneath.
 
 from __future__ import annotations
 
+from core.harness.command_args import _CONTROL_CHARS, _OPERATOR_SPLIT, _ASSIGNMENT, _command_argvs, _env_split_string, _program, _unwrap
+
 import os
 import re
 import shlex
@@ -60,11 +62,9 @@ __all__ = [
 # from the next. The lexer returns them as tokens of their own, so "x;" or
 # "/tmp&&" cannot hide the following command, while an operator inside quotes
 # (``bash -c 'a; b'``) stays part of its word.
-_CONTROL_CHARS = ";&|\n"
 
 # Fallback for a command the lexer cannot tokenise (an unbalanced quote): split
 # the raw text on the operators and tokenise each piece on its own.
-_OPERATOR_SPLIT = re.compile(r"(?:\|\||\||&&|&|;|\n)")
 
 
 def _has_flag(flag_tokens: list[str], *letters: str) -> bool:
@@ -150,38 +150,6 @@ def _is_git_clean(cmd: str, args: list[str]) -> bool:
 # options that take a separate value, so the value is not mistaken for the
 # command. ``timeout`` also takes a duration before it. ``sudo`` is refused on
 # its own, so it needs no unwrapping.
-_COMMAND_WRAPPERS: dict[str, frozenset[str]] = {
-    "env": frozenset({"-u", "--unset", "-C", "--chdir"}),
-    "nohup": frozenset(),
-    "nice": frozenset({"-n", "--adjustment"}),
-    "timeout": frozenset({"-s", "--signal", "-k", "--kill-after"}),
-    "command": frozenset(),
-    "exec": frozenset({"-a"}),
-    "time": frozenset({"-f", "--format", "-o", "--output"}),
-    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
-    # GNU and BSD xargs; the rest of the line is the command run on the input.
-    "xargs": frozenset(
-        {
-            "-n",
-            "-I",
-            "-L",
-            "-P",
-            "-d",
-            "-s",
-            "-E",
-            "-a",
-            "-J",
-            "-R",
-            "-S",
-            "--max-args",
-            "--max-procs",
-            "--max-chars",
-            "--delimiter",
-            "--arg-file",
-            "--process-slot-var",
-        }
-    ),
-}
 
 # Shells whose ``-c`` argument is a script of its own, screened like a command
 # line up to this many levels deep.
@@ -192,53 +160,14 @@ _SHELL_OPTION_VALUES = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-fi
 _MAX_SHELL_NESTING = 4
 
 # ``NAME=value`` before a command only sets its environment.
-_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 # A Windows script named like a system program (Tomcat's ``bin/shutdown.bat``)
 # is the project's own; the system programs are ``.exe``.
 _SCRIPT_SUFFIXES = (".bat", ".cmd", ".ps1")
 
 
-def _unwrap(tokens: list[str]) -> list[str]:
-    """The command that environment assignments and wrappers end up running."""
-
-    while tokens:
-        if _ASSIGNMENT.match(tokens[0]):
-            tokens = tokens[1:]
-            continue
-        program = _program(tokens[0])
-        value_flags = _COMMAND_WRAPPERS.get(program)
-        if value_flags is None:
-            return tokens
-        tokens = tokens[1:]
-        while tokens and tokens[0].startswith("-"):
-            flag = tokens.pop(0)
-            if flag == "--":
-                break
-            split = _env_split_string(flag, tokens) if program == "env" else None
-            if split is not None:
-                # ``env -S`` splits its string into the arguments that follow.
-                try:
-                    tokens = shlex.split(split) + tokens
-                except ValueError:
-                    return []
-            elif flag in value_flags and tokens:
-                tokens.pop(0)
-        if program == "timeout" and tokens:
-            tokens = tokens[1:]  # the duration
-    return tokens
 
 
-def _env_split_string(flag: str, rest: list[str]) -> str | None:
-    """The string of ``env -S STRING`` (any spelling), taken from ``rest``."""
-
-    if flag in ("-S", "--split-string"):
-        return rest.pop(0) if rest else ""
-    if flag.startswith("--split-string="):
-        return flag.partition("=")[2]
-    if flag.startswith("-S"):
-        return flag[2:]
-    return None
 
 
 def _shell_script(tokens: list[str]) -> str | None:
@@ -286,32 +215,6 @@ def _powershell_script(tokens: list[str]) -> str | None:
     return None
 
 
-def _command_argvs(command: str) -> list[list[str]]:
-    """The argv of each simple command, split on unquoted control operators."""
-
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=_CONTROL_CHARS)
-    lexer.whitespace = " \t\r"
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    try:
-        tokens = list(lexer)
-    except ValueError:
-        # Unbalanced quotes etc.: screen the pieces that still parse and
-        # don't guess at the rest; the sandbox remains the boundary.
-        pieces = []
-        for raw in _OPERATOR_SPLIT.split(command):
-            try:
-                pieces.append(shlex.split(raw, comments=False, posix=True))
-            except ValueError:
-                continue
-        return pieces
-    commands: list[list[str]] = [[]]
-    for token in tokens:
-        if token and all(char in _CONTROL_CHARS for char in token):
-            commands.append([])
-        else:
-            commands[-1].append(token)
-    return commands
 
 
 def _classify(cmd: str, args: list[str]) -> str | None:
@@ -647,14 +550,6 @@ def _pipeline_stages(simple_command: str) -> list[list[str]]:
     return stages
 
 
-def _program(token: str) -> str:
-    """The bare program name, without directory or Windows extension."""
-
-    name = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
-    for suffix in (".exe", ".cmd", ".bat", ".ps1"):
-        if name.endswith(suffix):
-            name = name.removesuffix(suffix)
-    return name
 
 
 def is_backslash_subdir_executable(token: str) -> bool:

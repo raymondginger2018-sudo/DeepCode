@@ -32,7 +32,7 @@ from typing import Any
 
 from loguru import logger
 
-from core.harness.command_guard import _command_argvs, _unwrap
+from core.harness.command_args import _command_argvs, _unwrap
 
 ALLOW_ALL_ENV = "DEEPCODE_ALLOW_ALL_COMMANDS"
 POLICY_FILENAME = "command_policy.yaml"

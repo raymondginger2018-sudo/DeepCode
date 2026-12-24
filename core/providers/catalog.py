@@ -38,7 +38,7 @@ from typing import Any
 
 from loguru import logger
 
-from core.providers.reasoning import ModelReasoningCapabilities
+from core.providers.reasoning_types import ModelReasoningCapabilities
 
 
 @dataclass(frozen=True, slots=True)
