@@ -15,7 +15,6 @@ MCP entry point: ``deepcode_security/mcp_servers/retools_mcp_server.py`` (server
 """
 
 from core.retools import binaries, catalog, launch, managed
-from core.retools.bridge import install_into_host, register_bridge
 from core.retools.catalog import TOOLS, catalog as catalog_dict, health
 from core.retools.runner import RetoolError
 
@@ -26,8 +25,12 @@ __all__ = [
     "catalog",
     "catalog_dict",
     "health",
-    "install_into_host",
     "launch",
     "managed",
-    "register_bridge",
 ]
+
+def __getattr__(attr: str):
+    if attr in ("install_into_host", "register_bridge"):
+        from core.retools import bridge
+        return getattr(bridge, attr)
+    raise AttributeError(attr)

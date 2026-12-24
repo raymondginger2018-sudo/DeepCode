@@ -23,7 +23,7 @@ from core.agent_setup import build_agent_session
 from core.events import UserInput
 from core.harness.hooks.trust import ProjectHookApproval
 from core.harness.memory import consolidate_pointer_index, memory_dir
-from core.loop import autodream_safety as safety
+import core.loop.autodream_safety as safety
 
 _CONSOLIDATE_PROMPT = (
     "Consolidate your persistent memory. Use ONLY the `memory` tool — do not "

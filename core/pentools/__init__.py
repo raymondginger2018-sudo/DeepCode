@@ -12,7 +12,6 @@ Subprocess safety is shared with ``core.retools.runner``.
 """
 
 from core.pentools import catalog, launch, wrappers
-from core.pentools.bridge import install_into_host, register_bridge
 from core.pentools.catalog import TOOLS, catalog as catalog_dict, health
 from core.retools.runner import RetoolError as PentoolError
 
@@ -22,8 +21,12 @@ __all__ = [
     "catalog",
     "catalog_dict",
     "health",
-    "install_into_host",
     "launch",
-    "register_bridge",
     "wrappers",
 ]
+
+def __getattr__(attr: str):
+    if attr in ("install_into_host", "register_bridge"):
+        from core.pentools import bridge
+        return getattr(bridge, attr)
+    raise AttributeError(attr)
