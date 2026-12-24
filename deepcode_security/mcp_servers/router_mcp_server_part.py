@@ -1,3 +1,39 @@
+from .router_mcp_server import cascade  # noqa: E402
+from .router_mcp_tools import _force_route  # noqa: E402
+
+try:
+    from .router_mcp_server import (
+        API_KEY,
+        CHAN_THEORY_PATTERNS,
+        CODE_PATTERNS,
+        COMPLEX_PATTERNS,
+        DATA_QUERY_PATTERNS,
+        DEEPSEEK_BASE,
+        DEEP_PATTERNS,
+        GRUNT_PATTERNS,
+        MODEL_COSTS,
+        MODEL_ID_MAP,
+        PRO_SIGNALS,
+        _stats,
+        effort_to_model,
+    )
+except ImportError:
+    from router_mcp_server import (
+        API_KEY,
+        CHAN_THEORY_PATTERNS,
+        CODE_PATTERNS,
+        COMPLEX_PATTERNS,
+        DATA_QUERY_PATTERNS,
+        DEEPSEEK_BASE,
+        DEEP_PATTERNS,
+        GRUNT_PATTERNS,
+        MODEL_COSTS,
+        MODEL_ID_MAP,
+        PRO_SIGNALS,
+        _stats,
+        effort_to_model,
+    )
+
 """
 █▀█ █░█ █▀█ █▄▄ █▀█ █▀▀
 █▀▄ █▄█ █▀▀ █▄█ █▄█ ██▄

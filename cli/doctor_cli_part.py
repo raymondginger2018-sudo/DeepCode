@@ -15,6 +15,15 @@ never writes settings.
 
 from __future__ import annotations
 
+try:
+    from .doctor_cli import (
+        build_report,
+    )
+except ImportError:
+    from doctor_cli import (
+        build_report,
+    )
+
 import argparse
 import ast
 import json

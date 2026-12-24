@@ -1,3 +1,14 @@
+try:
+    from .test_server import (
+        _messages,
+        _request,
+    )
+except ImportError:
+    from test_server import (
+        _messages,
+        _request,
+    )
+
 
 
 import asyncio

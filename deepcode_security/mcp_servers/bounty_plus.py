@@ -17,11 +17,6 @@
 
 from __future__ import annotations
 
-try:
-    from .bounty_plus_part import _evidence_manifest_state, finding_gate, render_retro_md, score_findings
-except ImportError:
-    from bounty_plus_part import _evidence_manifest_state, finding_gate, render_retro_md, score_findings  # type: ignore
-
 
 import hashlib
 import importlib.util
@@ -1147,9 +1142,8 @@ RETRO_OUTCOMES = ("miss", "dup", "reject", "na", "triaged", "paid", "informative
 
 # ─────────────────────────── 靶场计分 ───────────────────────────
 
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v
+
+try:
+    from .bounty_plus_part import _evidence_manifest_state, finding_gate, render_retro_md, score_findings
+except ImportError:
+    from bounty_plus_part import _evidence_manifest_state, finding_gate, render_retro_md, score_findings

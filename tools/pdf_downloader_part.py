@@ -1,3 +1,28 @@
+try:
+    from .pdf_downloader import (
+        LocalPathExtractor,
+        PathExtractor,
+        URLExtractor,
+        check_url_accessible,
+        download_file,
+        format_error_message,
+        format_file_operation_result,
+        move_local_file,
+        perform_document_conversion,
+    )
+except ImportError:
+    from pdf_downloader import (
+        LocalPathExtractor,
+        PathExtractor,
+        URLExtractor,
+        check_url_accessible,
+        download_file,
+        format_error_message,
+        format_file_operation_result,
+        move_local_file,
+        perform_document_conversion,
+    )
+
 """
 Smart PDF Downloader MCP Tool
 

@@ -39,11 +39,6 @@ per-user toolchain must have it installed machine-wide or named through
 
 from __future__ import annotations
 
-try:
-    from .sandbox_user_part import firewall_rule_present, sandbox_user_diagnostics, lookup_sid, workspace_grant_command, workspace_read_grant_command, grant_remove_command, current_user_sid, _machine_path, build_env, extend_path_with_interpreter, encode_environment_block, spec_paths
-except ImportError:
-    from sandbox_user_part import firewall_rule_present, sandbox_user_diagnostics, lookup_sid, workspace_grant_command, workspace_read_grant_command, grant_remove_command, current_user_sid, _machine_path, build_env, extend_path_with_interpreter, encode_environment_block, spec_paths  # type: ignore
-
 
 import base64
 import ctypes
@@ -1113,9 +1108,8 @@ __all__ = [
     "write_state",
 ]
 
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v
+
+try:
+    from .sandbox_user_part import firewall_rule_present, sandbox_user_diagnostics, lookup_sid, workspace_grant_command, workspace_read_grant_command, grant_remove_command, current_user_sid, _machine_path, build_env, extend_path_with_interpreter, encode_environment_block, spec_paths
+except ImportError:
+    from sandbox_user_part import firewall_rule_present, sandbox_user_diagnostics, lookup_sid, workspace_grant_command, workspace_read_grant_command, grant_remove_command, current_user_sid, _machine_path, build_env, extend_path_with_interpreter, encode_environment_block, spec_paths

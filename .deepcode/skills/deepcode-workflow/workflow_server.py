@@ -1,8 +1,3 @@
-try:
-    from .workflow_server_part import tool_analyze_context, _count_files, _classify_entry, _parse_deps, _generate_context_suggestions, tool_implement_code, _parse_spec, _generate_impl_plan, _generate_code_skeleton, _python_skeletons, _typescript_skeletons, _arkts_skeletons, _cpp_skeletons, _generate_test_plan, _suggest_impl_verify, tool_auto_fix_execute_v5, _instruction_for_error, _format_fix_summary, tool_cascade_execute_v5, _suggest_step_verify, tool_auto_fix_hybrid_v51, make_result, make_error, _get_schema, handle_request, _auto_compact_check, _compress_output
-except ImportError:
-    from workflow_server_part import tool_analyze_context, _count_files, _classify_entry, _parse_deps, _generate_context_suggestions, tool_implement_code, _parse_spec, _generate_impl_plan, _generate_code_skeleton, _python_skeletons, _typescript_skeletons, _arkts_skeletons, _cpp_skeletons, _generate_test_plan, _suggest_impl_verify, tool_auto_fix_execute_v5, _instruction_for_error, _format_fix_summary, tool_cascade_execute_v5, _suggest_step_verify, tool_auto_fix_hybrid_v51, make_result, make_error, _get_schema, handle_request, _auto_compact_check, _compress_output  # type: ignore
-
 #!/usr/bin/env python3
 """
 deepcode-workflow MCP Server v5.0 — SKILL 驱动 + MCP 原子执行 + 闭环引擎
@@ -1001,6 +996,12 @@ _COMPACT_LAST_CHECK = 0
 
 
 
+
+try:
+    from .workflow_server_part import tool_analyze_context, _count_files, _classify_entry, _parse_deps, _generate_context_suggestions, tool_implement_code, _parse_spec, _generate_impl_plan, _generate_code_skeleton, _python_skeletons, _typescript_skeletons, _arkts_skeletons, _cpp_skeletons, _generate_test_plan, _suggest_impl_verify, tool_auto_fix_execute_v5, _instruction_for_error, _format_fix_summary, tool_cascade_execute_v5, _suggest_step_verify, tool_auto_fix_hybrid_v51, make_result, make_error, _get_schema, handle_request, _auto_compact_check, _compress_output
+except ImportError:
+    from workflow_server_part import tool_analyze_context, _count_files, _classify_entry, _parse_deps, _generate_context_suggestions, tool_implement_code, _parse_spec, _generate_impl_plan, _generate_code_skeleton, _python_skeletons, _typescript_skeletons, _arkts_skeletons, _cpp_skeletons, _generate_test_plan, _suggest_impl_verify, tool_auto_fix_execute_v5, _instruction_for_error, _format_fix_summary, tool_cascade_execute_v5, _suggest_step_verify, tool_auto_fix_hybrid_v51, make_result, make_error, _get_schema, handle_request, _auto_compact_check, _compress_output
+
 if __name__ == "__main__":
     for line in sys.stdin:
         line = line.strip()
@@ -1013,10 +1014,3 @@ if __name__ == "__main__":
                 print(json.dumps(response), flush=True)
         except json.JSONDecodeError:
             continue
-
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

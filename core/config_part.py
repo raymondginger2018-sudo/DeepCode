@@ -28,6 +28,37 @@ Public API:
 
 from __future__ import annotations
 
+try:
+    from .config import (
+        ConfigError,
+        DeepCodeConfig,
+        ProviderConfig,
+        ResolvedAgentSettings,
+        _LAYER_VALUE_PREVIEW_CHARS,
+        _SENSITIVE_CONFIG_SEGMENT,
+        _deep_merge,
+        _load_raw,
+        _resolve_env_refs,
+        _validated,
+        home_config_path,
+        project_config_path,
+    )
+except ImportError:
+    from config import (
+        ConfigError,
+        DeepCodeConfig,
+        ProviderConfig,
+        ResolvedAgentSettings,
+        _LAYER_VALUE_PREVIEW_CHARS,
+        _SENSITIVE_CONFIG_SEGMENT,
+        _deep_merge,
+        _load_raw,
+        _resolve_env_refs,
+        _validated,
+        home_config_path,
+        project_config_path,
+    )
+
 import json
 import os
 import re

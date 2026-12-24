@@ -1130,10 +1130,3 @@ __all__ = [
     "get_default_store",
 ]
 
-# Late-bind module globals into the mixin module so inherited methods resolve
-# helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import store_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v

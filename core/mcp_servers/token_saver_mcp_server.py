@@ -53,11 +53,6 @@ from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("token-saver-mcp")
 
-try:
-    from .token_saver_mcp_server_part import weekly_report, weekly_report_md, _cli
-except ImportError:
-    from token_saver_mcp_server_part import weekly_report, weekly_report_md, _cli  # type: ignore
-
 
 # ════════════════════════════════════════════════════════════════
 # 配置(env 可覆盖)
@@ -1143,6 +1138,12 @@ def prewarm() -> Dict[str, Any]:
 
 
 
+
+try:
+    from .token_saver_mcp_server_part import weekly_report, weekly_report_md, _cli
+except ImportError:
+    from token_saver_mcp_server_part import weekly_report, weekly_report_md, _cli
+
 if __name__ == "__main__":
     import sys
 
@@ -1150,10 +1151,3 @@ if __name__ == "__main__":
         _cli()
     else:
         mcp.run()
-
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

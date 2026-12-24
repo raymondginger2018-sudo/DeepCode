@@ -1,8 +1,3 @@
-try:
-    from .token_saver_server_part import tool_auto_protect, tool_memory, tool_savings_report, tool_watchdog, tool_headroom, make_result, make_error, handle_request
-except ImportError:
-    from token_saver_server_part import tool_auto_protect, tool_memory, tool_savings_report, tool_watchdog, tool_headroom, make_result, make_error, handle_request  # type: ignore
-
 #!/usr/bin/env python3
 """
 Token Saver MCP Server v6.0 — HEADROOM 透明压缩引擎
@@ -1140,6 +1135,12 @@ TOOLS = {
 
 
 
+
+try:
+    from .token_saver_server_part import tool_auto_protect, tool_memory, tool_savings_report, tool_watchdog, tool_headroom, make_result, make_error, handle_request
+except ImportError:
+    from token_saver_server_part import tool_auto_protect, tool_memory, tool_savings_report, tool_watchdog, tool_headroom, make_result, make_error, handle_request
+
 if __name__ == "__main__":
     for line in sys.stdin:
         line = line.strip()
@@ -1152,10 +1153,3 @@ if __name__ == "__main__":
                 print(json.dumps(response), flush=True)
         except json.JSONDecodeError:
             continue
-
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

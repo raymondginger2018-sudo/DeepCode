@@ -24,11 +24,6 @@ one implementation:
 
 from __future__ import annotations
 
-try:
-    from .bounty_enhance_part import _poc_candidate, poc_gate_finding, load_threat_model_file, load_org_context_file, org_veto_finding, threat_veto_finding, gate_extras, verifier_input, apply_verifier_verdict, tiered_verify, patch_gate_finding, apply_claim_to_finding, validate_findings_payload, _resolve_workspace, rank_workspace, sinks_workspace, workspace_snapshot, arch_profile_workspace, impact_workspace, prune_workspace
-except ImportError:
-    from bounty_enhance_part import _poc_candidate, poc_gate_finding, load_threat_model_file, load_org_context_file, org_veto_finding, threat_veto_finding, gate_extras, verifier_input, apply_verifier_verdict, tiered_verify, patch_gate_finding, apply_claim_to_finding, validate_findings_payload, _resolve_workspace, rank_workspace, sinks_workspace, workspace_snapshot, arch_profile_workspace, impact_workspace, prune_workspace  # type: ignore
-
 
 import json
 import sqlite3
@@ -1136,9 +1131,5 @@ __all__ = [
     "workspace_snapshot",
 ]
 
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v
+
+from .bounty_enhance_part import _poc_candidate, poc_gate_finding, load_threat_model_file, load_org_context_file, org_veto_finding, threat_veto_finding, gate_extras, verifier_input, apply_verifier_verdict, tiered_verify, patch_gate_finding, apply_claim_to_finding, validate_findings_payload, _resolve_workspace, rank_workspace, sinks_workspace, workspace_snapshot, arch_profile_workspace, impact_workspace, prune_workspace

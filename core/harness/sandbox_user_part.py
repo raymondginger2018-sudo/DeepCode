@@ -39,6 +39,61 @@ per-user toolchain must have it installed machine-wide or named through
 
 from __future__ import annotations
 
+try:
+    from .sandbox_user import (
+        FIREWALL_GROUP,
+        USER_PATH_ENV,
+        _ERROR_INSUFFICIENT_BUFFER,
+        _KEEP_ENV,
+        _OI_CI_MODIFY,
+        _PASS_THROUGH_ENV,
+        _PROXY_ENV,
+        _TOKEN_USER,
+        _free,
+        _legacy_state_details,
+        _network_mode,
+        acl_has_deny,
+        acl_has_grant,
+        acl_has_low_integrity,
+        acl_output,
+        credential_acl_hardened,
+        credential_path,
+        io_dir,
+        io_dir_acl_hardened,
+        is_windows,
+        job_limit_settings,
+        read_state,
+        sandbox_username,
+        valid_sid,
+    )
+except ImportError:
+    from sandbox_user import (
+        FIREWALL_GROUP,
+        USER_PATH_ENV,
+        _ERROR_INSUFFICIENT_BUFFER,
+        _KEEP_ENV,
+        _OI_CI_MODIFY,
+        _PASS_THROUGH_ENV,
+        _PROXY_ENV,
+        _TOKEN_USER,
+        _free,
+        _legacy_state_details,
+        _network_mode,
+        acl_has_deny,
+        acl_has_grant,
+        acl_has_low_integrity,
+        acl_output,
+        credential_acl_hardened,
+        credential_path,
+        io_dir,
+        io_dir_acl_hardened,
+        is_windows,
+        job_limit_settings,
+        read_state,
+        sandbox_username,
+        valid_sid,
+    )
+
 import base64
 import ctypes
 import ctypes.wintypes as wt

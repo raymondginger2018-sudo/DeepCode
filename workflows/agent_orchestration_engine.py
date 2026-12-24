@@ -1,8 +1,3 @@
-try:
-    from .agent_orchestration_engine_part import orchestrate_document_preprocessing_agent, orchestrate_code_planning_agent, automate_repository_acquisition_agent, orchestrate_codebase_intelligence_agent, synthesize_code_implementation_agent, run_chat_planning_agent, execute_multi_agent_research_pipeline, paper_code_preparation, execute_chat_based_planning_pipeline
-except ImportError:
-    from agent_orchestration_engine_part import orchestrate_document_preprocessing_agent, orchestrate_code_planning_agent, automate_repository_acquisition_agent, orchestrate_codebase_intelligence_agent, synthesize_code_implementation_agent, run_chat_planning_agent, execute_multi_agent_research_pipeline, paper_code_preparation, execute_chat_based_planning_pipeline  # type: ignore
-
 """
 Intelligent Agent Orchestration Engine for Research-to-Code Automation
 
@@ -1093,9 +1088,5 @@ async def orchestrate_reference_intelligence_agent(
 
 # Backward compatibility alias (deprecated)
 
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v
+
+from .agent_orchestration_engine_part import orchestrate_document_preprocessing_agent, orchestrate_code_planning_agent, automate_repository_acquisition_agent, orchestrate_codebase_intelligence_agent, synthesize_code_implementation_agent, run_chat_planning_agent, execute_multi_agent_research_pipeline, paper_code_preparation, execute_chat_based_planning_pipeline

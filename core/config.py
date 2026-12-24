@@ -28,11 +28,6 @@ Public API:
 
 from __future__ import annotations
 
-try:
-    from .config_part import effective_config_layers, load_config_for_workspace, _resolve_spec_for_phase, enforce_provider_egress, make_llm_provider
-except ImportError:
-    from config_part import effective_config_layers, load_config_for_workspace, _resolve_spec_for_phase, enforce_provider_egress, make_llm_provider  # type: ignore
-
 
 import json
 import os
@@ -1127,9 +1122,5 @@ __all__ = [
     "split_project_security",
 ]
 
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v
+
+from .config_part import effective_config_layers, load_config_for_workspace, _resolve_spec_for_phase, enforce_provider_egress, make_llm_provider

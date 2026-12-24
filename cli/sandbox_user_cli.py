@@ -13,11 +13,6 @@ user, and **never printed** — not in the summary, not in ``status``, not in
 
 from __future__ import annotations
 
-try:
-    from .sandbox_user_cli_part import _smoke, _setup, _workspace_acl, _status, _uninstall, _yes_no, run
-except ImportError:
-    from sandbox_user_cli_part import _smoke, _setup, _workspace_acl, _status, _uninstall, _yes_no, run  # type: ignore
-
 
 import argparse
 import base64
@@ -1110,12 +1105,9 @@ def _ensure_read_only_bash_mirror(bash: str) -> tuple[str | None, str | None]:
 __all__ = ["run"]
 
 
+
+
+from .sandbox_user_cli_part import _smoke, _setup, _workspace_acl, _status, _uninstall, _yes_no, run
+
 if __name__ == "__main__":
     raise SystemExit(run())
-
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

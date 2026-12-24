@@ -1064,10 +1064,3 @@ class ConciseMemoryAgent(ConciseMemoryAgentOps):
 
             # self.logger.info(f"📊 Essential tool result recorded: {tool_name} ({len(self.current_round_tool_results)} total)")
 
-# Late-bind module globals into the mixin module so inherited methods resolve
-# helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import memory_agent_concise_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v

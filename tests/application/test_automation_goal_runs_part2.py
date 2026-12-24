@@ -1,5 +1,9 @@
-
 from __future__ import annotations
+
+try:  # noqa: E402
+    from .test_automation_goal_runs import _GoalAwareFactory, _TurnStep, _application, _fact_counts, _runs, _turns, _wait_for_run, _wait_for_turn_count, _wait_until
+except ImportError:
+    from test_automation_goal_runs import _GoalAwareFactory, _TurnStep, _application, _fact_counts, _runs, _turns, _wait_for_run, _wait_for_turn_count, _wait_until
 
 import asyncio
 import threading

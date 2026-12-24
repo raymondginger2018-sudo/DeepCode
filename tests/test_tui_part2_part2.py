@@ -9,9 +9,17 @@ DEEPCODE_SESSIONS_DIR.
 from __future__ import annotations
 
 try:
-    from .test_tui_part2_part2_part2 import test_status_footer_shows_model_effort_access_context_and_hints, test_status_footer_drops_hints_before_state_on_a_narrow_terminal, test_shift_tab_cycle_never_escalates_to_full_access, test_cycle_access_commits_without_a_running_loop, test_commit_access_serializes_and_refreshes_the_prompt
+    from .test_tui import (
+        ROOT,
+        _run_async,
+        _run_tui,
+    )
 except ImportError:
-    from test_tui_part2_part2_part2 import test_status_footer_shows_model_effort_access_context_and_hints, test_status_footer_drops_hints_before_state_on_a_narrow_terminal, test_shift_tab_cycle_never_escalates_to_full_access, test_cycle_access_commits_without_a_running_loop, test_commit_access_serializes_and_refreshes_the_prompt  # type: ignore
+    from test_tui import (
+        ROOT,
+        _run_async,
+        _run_tui,
+    )
 
 
 import asyncio
@@ -1125,12 +1133,3 @@ def test_last_input_tokens_keeps_the_latest_request_across_turns():
 
     renderer.on_event(Event("3", ModelUsageRecorded(2, {"input_tokens": 20000})))
     assert renderer.last_input_tokens == 20000
-
-import sys as _sys
-try:
-    from . import test_tui_part2_part2_part2 as _part_mod
-except ImportError:
-    import test_tui_part2_part2_part2 as _part_mod
-for _k, _v in list(globals().items()):
-    if _k not in _part_mod.__dict__:
-        _part_mod.__dict__[_k] = _v

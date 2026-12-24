@@ -1,10 +1,5 @@
 from __future__ import annotations
 
-try:
-    from .test_turn_service_part2 import test_interrupted_reasoning_preserves_partial_text_and_closes_live_item, test_projection_preserves_interleaved_message_and_tool_order, test_plan_updates_replay_without_creating_transcript_items, test_failed_command_event_projects_a_failed_desktop_item, test_turns_reuse_one_agent_session_until_application_close, test_approval_round_trip_resumes_the_same_turn, test_a_refused_plan_update_is_no_error, test_a_call_the_user_denies_is_declined_not_failed, test_interrupt_cancels_background_turn_and_leaves_terminal_state, test_interrupted_turn_persists_usage_and_accounts_it_to_active_goal, test_duplicate_response_usage_is_idempotent, test_legacy_session_usage_remains_compatible_without_incremental_events, test_interrupt_cancels_pending_approval, test_open_recovers_incomplete_turn_and_pending_approval, test_execution_registry_bounds_concurrent_turns, test_application_close_drains_running_and_queued_turns, test_image_turn_is_refused_at_admission_when_model_is_text_only
-except ImportError:
-    from test_turn_service_part2 import test_interrupted_reasoning_preserves_partial_text_and_closes_live_item, test_projection_preserves_interleaved_message_and_tool_order, test_plan_updates_replay_without_creating_transcript_items, test_failed_command_event_projects_a_failed_desktop_item, test_turns_reuse_one_agent_session_until_application_close, test_approval_round_trip_resumes_the_same_turn, test_a_refused_plan_update_is_no_error, test_a_call_the_user_denies_is_declined_not_failed, test_interrupt_cancels_background_turn_and_leaves_terminal_state, test_interrupted_turn_persists_usage_and_accounts_it_to_active_goal, test_duplicate_response_usage_is_idempotent, test_legacy_session_usage_remains_compatible_without_incremental_events, test_interrupt_cancels_pending_approval, test_open_recovers_incomplete_turn_and_pending_approval, test_execution_registry_bounds_concurrent_turns, test_application_close_drains_running_and_queued_turns, test_image_turn_is_refused_at_admission_when_model_is_text_only  # type: ignore
-
 
 import asyncio
 import os
@@ -1108,10 +1103,3 @@ def test_reasoning_projects_once_and_replays_from_durable_events(
         )
     finally:
         reopened.close()
-
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

@@ -16,7 +16,6 @@ about.
 
 from __future__ import annotations
 
-from .agent_setup_part import SYSTEM_PROMPT, build_agent_session
 
 
 import inspect
@@ -470,8 +469,6 @@ def _build_harness_write_scope(
         extra_protected_config_patterns=extra_protected,
     )
 
-import sys as _sys
-from . import agent_setup_part as _part_mod
-for _k, _v in list(globals().items()):
-    if _k not in _part_mod.__dict__:
-        _part_mod.__dict__[_k] = _v
+
+
+from .agent_setup_part import SYSTEM_PROMPT, build_agent_session

@@ -35,6 +35,25 @@ escapes the memory directory.
 
 from __future__ import annotations
 
+try:
+    from .memory import (
+        _COMPACTION_NOTE,
+        _INDEX_FILE,
+        _MAX_COMPACTION_CHARS,
+        core_memory_enabled,
+        fetch_memory_topic,
+        memory_dir,
+    )
+except ImportError:
+    from memory import (
+        _COMPACTION_NOTE,
+        _INDEX_FILE,
+        _MAX_COMPACTION_CHARS,
+        core_memory_enabled,
+        fetch_memory_topic,
+        memory_dir,
+    )
+
 import os
 import re
 from collections.abc import Sequence

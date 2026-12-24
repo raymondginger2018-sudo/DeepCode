@@ -1,3 +1,30 @@
+try:
+    from .token_saver_mcp_server import (
+        COST_IN,
+        COST_OUT,
+        DB_PATH,
+        _connect,
+        _init_db,
+        health,
+        prewarm,
+        stats,
+        summarize,
+        trim_tool_output,
+    )
+except ImportError:
+    from token_saver_mcp_server import (
+        COST_IN,
+        COST_OUT,
+        DB_PATH,
+        _connect,
+        _init_db,
+        health,
+        prewarm,
+        stats,
+        summarize,
+        trim_tool_output,
+    )
+
 """
 █▀█ █▀█ █▀█ █▀█ █▀▀ █▀▀ █▀▄▀█ █▀▀ █▀█
 █▄█ █▀▄ █▄█ █▄█ █▄▄ █▄▄ █░▀░█ ██▄ █▄█

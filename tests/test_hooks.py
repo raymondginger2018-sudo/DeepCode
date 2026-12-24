@@ -6,11 +6,6 @@ exit with a code), so we test the true execution path, not a mock of it.
 
 from __future__ import annotations
 
-try:
-    from .test_hooks_part2 import test_equal_priority_keeps_declaration_order, test_priority_orders_additional_context, test_priority_picks_the_deny_reason_on_the_permission_path, test_discovery_parses_priority, test_discovery_priority_defaults_to_zero_on_junk, test_discovery_blocks_project_hooks_when_project_untrusted, test_discovery_is_dormant_when_every_handler_is_blocked, test_discovery_reads_user_claude_settings_hooks, test_discovery_reads_trusted_project_local_settings, test_disable_all_hooks_in_user_settings_wins, test_project_disable_all_hooks_needs_trust, test_notification_event_matches_type_and_injects_context, test_pre_tool_use_ask_is_a_decision_not_a_failure, test_prompt_hook_runs_through_the_session_model_runner, test_prompt_hook_without_runner_fails_closed_without_blocking, test_builtin_role_guard_blocks_restricted_subagent_without_external_hook
-except ImportError:
-    from test_hooks_part2 import test_equal_priority_keeps_declaration_order, test_priority_orders_additional_context, test_priority_picks_the_deny_reason_on_the_permission_path, test_discovery_parses_priority, test_discovery_priority_defaults_to_zero_on_junk, test_discovery_blocks_project_hooks_when_project_untrusted, test_discovery_is_dormant_when_every_handler_is_blocked, test_discovery_reads_user_claude_settings_hooks, test_discovery_reads_trusted_project_local_settings, test_disable_all_hooks_in_user_settings_wins, test_project_disable_all_hooks_needs_trust, test_notification_event_matches_type_and_injects_context, test_pre_tool_use_ask_is_a_decision_not_a_failure, test_prompt_hook_runs_through_the_session_model_runner, test_prompt_hook_without_runner_fails_closed_without_blocking, test_builtin_role_guard_blocks_restricted_subagent_without_external_hook  # type: ignore
-
 
 import asyncio
 import json
@@ -1118,10 +1113,3 @@ def test_priority_overrides_declaration_order_for_blocks(tmp_path):
 
 
 # -- Claude settings sources, Notification, ask, and model-backed hooks -----
-
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

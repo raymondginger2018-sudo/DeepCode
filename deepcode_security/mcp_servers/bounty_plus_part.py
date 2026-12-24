@@ -17,6 +17,17 @@
 
 from __future__ import annotations
 
+try:
+    from .bounty_plus import (
+        latest_dedupe,
+        latest_verifications,
+    )
+except ImportError:
+    from bounty_plus import (
+        latest_dedupe,
+        latest_verifications,
+    )
+
 import hashlib
 import importlib.util
 import json

@@ -42,11 +42,6 @@ except Exception:  # noqa: BLE001 — 任何异常都不影响主服务
 
 mcp = FastMCP("router-mcp")
 
-try:
-    from .router_mcp_server_part import classify, classify_tier, _summarize_complex_triggers, _get_chan_system_prompt, local_compute, _handle_date_time, _is_math_query, _handle_math, _handle_finance_query, _handle_exchange_rate, _handle_conversion, _handle_text_process, call_deepseek, format_llm_output, router_query
-except ImportError:
-    from router_mcp_server_part import classify, classify_tier, _summarize_complex_triggers, _get_chan_system_prompt, local_compute, _handle_date_time, _is_math_query, _handle_math, _handle_finance_query, _handle_exchange_rate, _handle_conversion, _handle_text_process, call_deepseek, format_llm_output, router_query  # type: ignore
-
 
 # ════════════════════════════════════════════════════════════════
 # 配置
@@ -1126,12 +1121,11 @@ for _name in _ROUTER_TOOLS:
     globals()[_name] = getattr(_router_mcp_tools_module, _name)
 
 
+
+try:
+    from .router_mcp_server_part import classify, classify_tier, _summarize_complex_triggers, _get_chan_system_prompt, local_compute, _handle_date_time, _is_math_query, _handle_math, _handle_finance_query, _handle_exchange_rate, _handle_conversion, _handle_text_process, call_deepseek, format_llm_output, router_query
+except ImportError:
+    from router_mcp_server_part import classify, classify_tier, _summarize_complex_triggers, _get_chan_system_prompt, local_compute, _handle_date_time, _is_math_query, _handle_math, _handle_finance_query, _handle_exchange_rate, _handle_conversion, _handle_text_process, call_deepseek, format_llm_output, router_query
+
 if __name__ == "__main__":
     mcp.run()
-
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

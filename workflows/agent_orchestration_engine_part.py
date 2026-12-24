@@ -1,4 +1,17 @@
 try:
+    from .agent_orchestration_engine import (
+        get_chat_planning_server_names,
+        github_repo_download,
+        run_code_analyzer,
+    )
+except ImportError:
+    from agent_orchestration_engine import (
+        get_chat_planning_server_names,
+        github_repo_download,
+        run_code_analyzer,
+    )
+
+try:
     from .agent_orchestration_engine_part_part import execute_multi_agent_research_pipeline, paper_code_preparation, execute_chat_based_planning_pipeline
 except ImportError:
     from agent_orchestration_engine_part_part import execute_multi_agent_research_pipeline, paper_code_preparation, execute_chat_based_planning_pipeline  # type: ignore
@@ -781,9 +794,3 @@ Please provide a detailed implementation plan that covers all aspects needed for
         print(f"Exception details: {type(e).__name__}: {str(e)}")
         raise
 
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

@@ -1,3 +1,24 @@
+try:
+    from .code_implementation_server import (
+        OPERATION_HISTORY,
+        _normalize_file_path,
+        ensure_workspace_exists,
+        initialize_workspace,
+        log_operation,
+        logger,
+        validate_path,
+    )
+except ImportError:
+    from code_implementation_server import (
+        OPERATION_HISTORY,
+        _normalize_file_path,
+        ensure_workspace_exists,
+        initialize_workspace,
+        log_operation,
+        logger,
+        validate_path,
+    )
+
 """
 Code Implementation MCP Server
 

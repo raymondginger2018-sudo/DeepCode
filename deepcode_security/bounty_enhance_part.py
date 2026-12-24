@@ -24,6 +24,27 @@ one implementation:
 
 from __future__ import annotations
 
+try:
+    from .bounty_enhance import (
+        _FINDING_WRITABLE_CLAIM_FIELDS,
+        _finding_dict,
+        _now,
+        ensure_fingerprint,
+        ensure_tables,
+        finding_occurrences,
+        set_verification_level,
+    )
+except ImportError:
+    from bounty_enhance import (
+        _FINDING_WRITABLE_CLAIM_FIELDS,
+        _finding_dict,
+        _now,
+        ensure_fingerprint,
+        ensure_tables,
+        finding_occurrences,
+        set_verification_level,
+    )
+
 import json
 import sqlite3
 from collections.abc import Iterable, Mapping

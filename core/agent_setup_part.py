@@ -16,6 +16,33 @@ about.
 
 from __future__ import annotations
 
+try:
+    from .agent_setup import (
+        _DELEGATION_PROMPT,
+        _build_harness_audit_logger,
+        _build_harness_write_scope,
+        _completion_verifier,
+        _compose_tool_filters,
+        _env_value,
+        _legacy_execution_profile,
+        _register_engine_bridge,
+        _wire_code_mode,
+        _wire_tool_permissions,
+    )
+except ImportError:
+    from agent_setup import (
+        _DELEGATION_PROMPT,
+        _build_harness_audit_logger,
+        _build_harness_write_scope,
+        _completion_verifier,
+        _compose_tool_filters,
+        _env_value,
+        _legacy_execution_profile,
+        _register_engine_bridge,
+        _wire_code_mode,
+        _wire_tool_permissions,
+    )
+
 import inspect
 import os
 from collections.abc import Awaitable, Callable

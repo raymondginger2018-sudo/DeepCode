@@ -1,8 +1,3 @@
-try:
-    from .test_server_part2 import test_management_methods_round_trip_real_project_state, test_mcp_presets_and_real_probe_round_trip_through_app_server, test_skill_file_change_invalidates_catalog_and_notifies_client, test_plugin_protocol_registers_and_contributes_skills, _AutomationSession, _AutomationFactory, test_json_rpc_automation_lifecycle_uses_a_real_goal_thread, test_live_event_is_pushed_while_server_waits_for_input, test_stdio_process_reopens_the_same_state, _ApprovalSession, _ApprovalFactory, test_json_rpc_turn_approval_and_terminal_replay, _start_server, _send, _read, _stderr, _read_pipe, _read_until, test_directory_list_browses_folders_on_the_service_machine, test_task_agent_memory_and_workflow_views
-except ImportError:
-    from test_server_part2 import test_management_methods_round_trip_real_project_state, test_mcp_presets_and_real_probe_round_trip_through_app_server, test_skill_file_change_invalidates_catalog_and_notifies_client, test_plugin_protocol_registers_and_contributes_skills, _AutomationSession, _AutomationFactory, test_json_rpc_automation_lifecycle_uses_a_real_goal_thread, test_live_event_is_pushed_while_server_waits_for_input, test_stdio_process_reopens_the_same_state, _ApprovalSession, _ApprovalFactory, test_json_rpc_turn_approval_and_terminal_replay, _start_server, _send, _read, _stderr, _read_pipe, _read_until, test_directory_list_browses_folders_on_the_service_machine, test_task_agent_memory_and_workflow_views  # type: ignore
-
 import asyncio
 import io
 import json
@@ -1046,10 +1041,3 @@ def test_connection_and_model_protocol_is_shared_secret_safe_state(
     assert canonical.metadata["model"] == "moonshotai/kimi-k3"
     assert canonical.metadata["reasoning_effort"] == "high"
     assert canonical.metadata["context_window"] is None
-
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

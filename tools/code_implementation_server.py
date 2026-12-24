@@ -44,11 +44,6 @@ logger = logging.getLogger(__name__)
 # Create FastMCP server instance
 mcp = FastMCP("code-implementation-server")
 
-try:
-    from .code_implementation_server_part import _remove_common_prefixes, _extract_file_section_alternative, search_code, get_file_structure, set_workspace, get_operation_history, main
-except ImportError:
-    from code_implementation_server_part import _remove_common_prefixes, _extract_file_section_alternative, search_code, get_file_structure, set_workspace, get_operation_history, main  # type: ignore
-
 
 # Global variables: workspace directory and operation history
 WORKSPACE_DIR = None
@@ -1150,12 +1145,9 @@ def _paths_match(
 
 
 
+
+
+from .code_implementation_server_part import _remove_common_prefixes, _extract_file_section_alternative, search_code, get_file_structure, set_workspace, get_operation_history, main
+
 if __name__ == "__main__":
     main()
-
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

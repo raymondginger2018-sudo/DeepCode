@@ -1,8 +1,3 @@
-try:
-    from .pdf_downloader_part import download_files, parse_download_urls, download_file_to, move_file_to
-except ImportError:
-    from pdf_downloader_part import download_files, parse_download_urls, download_file_to, move_file_to  # type: ignore
-
 #!/usr/bin/env python3
 """
 Smart PDF Downloader MCP Tool
@@ -1053,12 +1048,9 @@ async def move_local_file(source_path: str, destination: str) -> Dict[str, Any]:
 
 
 
+
+
+from .pdf_downloader_part import download_files, parse_download_urls, download_file_to, move_file_to
+
 if __name__ == "__main__":
     import_module("tools.pdf_downloader_server").run()
-
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v

@@ -6,6 +6,25 @@ exit with a code), so we test the true execution path, not a mock of it.
 
 from __future__ import annotations
 
+try:
+    from .test_hooks import (
+        _block,
+        _context,
+        _deny,
+        _emitter,
+        _engine,
+        _handler,
+    )
+except ImportError:
+    from test_hooks import (
+        _block,
+        _context,
+        _deny,
+        _emitter,
+        _engine,
+        _handler,
+    )
+
 import asyncio
 import json
 import shlex

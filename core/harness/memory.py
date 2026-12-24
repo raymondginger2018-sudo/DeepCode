@@ -35,11 +35,6 @@ escapes the memory directory.
 
 from __future__ import annotations
 
-try:
-    from .memory_part import MemoryTool, __all__, write_compaction_summary, compaction_sink_enabled
-except ImportError:
-    from memory_part import MemoryTool, __all__, write_compaction_summary, compaction_sink_enabled  # type: ignore
-
 
 import os
 import re
@@ -1145,9 +1140,8 @@ def consolidate_pointer_index(workspace: str | Path) -> bool:
 _COMPACTION_NOTE = "compactions.md"
 _MAX_COMPACTION_CHARS = 32_000
 
-import sys as _sys
-for _mname, _mod in list(_sys.modules.items()):
-    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
-        for _k, _v in list(globals().items()):
-            if _k not in _mod.__dict__:
-                _mod.__dict__[_k] = _v
+
+try:
+    from .memory_part import compaction_sink_enabled, write_compaction_summary, __all__, MemoryTool
+except ImportError:
+    from memory_part import compaction_sink_enabled, write_compaction_summary, __all__, MemoryTool
