@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+from .goal_extension import (
+    GOAL_STALLED_TURN_LIMIT,
+    GOAL_UNATTENDED_CONTINUATION_LIMIT,
+    GoalContinuationRejected,
+    GoalContinueDisposition,
+    GoalContinueResult,
+    _checklist_section,
+    _goal_work,
+    logger,
+)
+
 import logging
 import threading
 from collections.abc import Callable, Iterable
@@ -58,7 +69,6 @@ from core.sessions.thread_goal_store import (
     ThreadGoalStore,
 )
 from core.skills.models import MAX_SELECTED_SKILLS, SkillSelection
-import sys as _sys
 
 
 class GoalExtensionOps:

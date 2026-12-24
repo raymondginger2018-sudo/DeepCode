@@ -142,7 +142,6 @@ from app_server.acp_support import (
     usage_total as _usage_total,
 )
 from core.version import __version__
-import sys as _sys
 
 
 class DeepCodeAcpAgentOps:

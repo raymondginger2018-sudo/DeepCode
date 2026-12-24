@@ -1,3 +1,7 @@
+from .document_segmentation_server import (
+    DocumentSegment,
+)
+
 
 
 import os
@@ -10,7 +14,6 @@ from datetime import datetime
 from dataclasses import dataclass, asdict
 from core.platform_compat import configure_utf8_stdio
 from mcp.server.fastmcp import FastMCP
-import sys as _sys
 
 
 class DocumentSegmenterOps:

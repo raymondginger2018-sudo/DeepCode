@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from .goal_extension_ops import GoalExtensionOps
 
 import logging
 import threading
@@ -185,6 +184,8 @@ class GoalContinuationRejected(ConflictError):
 class GoalIdentityRetiredError(ConflictError):
     """A caller-owned Goal was explicitly cleared and cannot be recreated."""
 
+
+from .goal_extension_ops import GoalExtensionOps
 
 class GoalExtension(GoalExtensionOps, GoalRuntimeHandler):
     """Persist one optional Goal and react to ordinary Turn lifecycle events."""
@@ -1147,10 +1148,3 @@ __all__ = [
     "GoalUpdateSink",
 ]
 
-# Late-bind module globals into the mixin module so inherited methods resolve
-# helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import goal_extension_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from .openai_compat_ops import OpenAICompatProviderOps
 
 import asyncio
 import hashlib
@@ -300,6 +299,8 @@ def _responses_circuit_key(
     effort = reasoning_effort.lower() if isinstance(reasoning_effort, str) else ""
     return f"{model_name}:{effort}"
 
+
+from .openai_compat_ops import OpenAICompatProviderOps
 
 class OpenAICompatProvider(OpenAICompatProviderOps, LLMProvider):
     """Unified provider for all OpenAI-compatible APIs.
@@ -1005,8 +1006,3 @@ class OpenAICompatProvider(OpenAICompatProviderOps, LLMProvider):
 
 # Late-bind module globals into the mixin module so inherited methods resolve
 # helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import openai_compat_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v

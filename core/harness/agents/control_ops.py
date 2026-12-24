@@ -22,6 +22,11 @@ so it gets no delegation tools and cannot recurse.
 
 from __future__ import annotations
 
+from .control import (
+    DEFAULT_NATIVE_MAX_ITERATIONS,
+    SubAgent,
+)
+
 import asyncio
 import os
 import re
@@ -33,7 +38,6 @@ from loguru import logger
 from core.agent_runtime.injections import SubagentMessage, TurnInputSink
 from core.harness.agents.journal import AgentJournal
 from core.harness.permissions import PermissionMode
-import sys as _sys
 
 
 class AgentControlOps:

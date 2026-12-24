@@ -28,6 +28,12 @@ summary**: a settled error shows its first error line, not a generic mark.
 
 from __future__ import annotations
 
+from .renderer import (
+    _ELBOW_MIN_CELLS,
+    _STOP_REASON_TEXT,
+    _elapsed_label,
+)
+
 import re
 from dataclasses import dataclass, field
 from time import monotonic
@@ -49,7 +55,6 @@ from cli.tui.text import (
 )
 from core.events.protocol import RESULT_ELISION, Event
 from core.reasoning import ReasoningAvailability, ReasoningChannel
-import sys as _sys
 
 
 class EventRendererOps:

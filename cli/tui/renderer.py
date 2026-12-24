@@ -28,7 +28,6 @@ summary**: a settled error shows its first error line, not a generic mark.
 
 from __future__ import annotations
 
-from .renderer_ops import EventRendererOps
 
 import re
 from dataclasses import dataclass, field
@@ -276,6 +275,8 @@ def _refusal_reason(line: str) -> str:
             return line[len(prefix) :]
     return line
 
+
+from .renderer_ops import EventRendererOps
 
 class EventRenderer(EventRendererOps):
     """Render events to a rich console, reconciling streamed deltas."""
@@ -1125,10 +1126,3 @@ class EventRenderer(EventRendererOps):
                     )
         self._gap_pending = True
 
-# Late-bind module globals into the mixin module so inherited methods resolve
-# helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import renderer_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v

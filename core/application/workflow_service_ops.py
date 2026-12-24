@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from .workflow_service import (
+    MAX_SUMMARY_LENGTH,
+    _InteractionWaiter,
+)
+
 import asyncio
 import logging
 import threading
@@ -66,7 +71,6 @@ from core.persistence.project_repository import ProjectRepository
 from core.persistence.thread_repository import ThreadRepository
 from core.persistence.workflow_repository import ArtifactRepository, WorkflowRepository
 from core.sessions import SessionStore
-import sys as _sys
 
 
 class WorkflowServiceOps:
@@ -847,3 +851,25 @@ class WorkflowServiceOps:
     def _wake_interaction_waiter(future: asyncio.Future[None]) -> None:
         if not future.done():
             future.set_result(None)
+
+
+def _bounded_json(value: JsonObject, name: str) -> JsonObject:
+    validate_json_object(value, name)
+    import json
+
+    if len(json.dumps(value, ensure_ascii=False)) > 64 * 1024:
+        raise InvalidArgumentError(f"{name} exceeds 64 KiB")
+    return dict(value)
+
+
+def _interaction_matches_claim(
+    interaction: dict[str, Any],
+    claim: ResourceClaim,
+) -> bool:
+    turn_epoch = interaction.get("turnEpoch")
+    return bool(
+        interaction.get("workerId") == claim.worker_id
+        and not isinstance(turn_epoch, bool)
+        and isinstance(turn_epoch, int)
+        and turn_epoch == claim.turn_epoch
+    )

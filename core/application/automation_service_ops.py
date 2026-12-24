@@ -91,7 +91,6 @@ from core.persistence.event_repository import EventRepository
 from core.persistence.execution_repository import TurnRepository
 from core.persistence.project_repository import ProjectRepository
 from core.persistence.thread_repository import ThreadRepository
-import sys as _sys
 
 
 class AutomationServiceOps:

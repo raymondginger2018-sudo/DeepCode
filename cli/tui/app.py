@@ -18,7 +18,6 @@ persistence/resume · ``theme`` visual vocabulary.
 
 from __future__ import annotations
 
-from .app_ops import TuiAppOps
 
 import argparse
 import asyncio
@@ -111,6 +110,8 @@ def _next_access_preset(
         return ExecutionAccessPreset.ASK
     return ExecutionAccessPreset.READ_ONLY
 
+
+from .app_ops import TuiAppOps, _APPROVAL_ANSWERS, _error_text
 
 class TuiApp(TuiAppOps):
     """State + REPL loop; slash commands drive it via the public methods."""
@@ -993,20 +994,8 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
     return asyncio.run(app.repl())
 
 
-_APPROVAL_ANSWERS = {
-    "y": ApprovalStatus.APPROVED_ONCE,
-    "yes": ApprovalStatus.APPROVED_ONCE,
-    "a": ApprovalStatus.APPROVED_SESSION,
-    "always": ApprovalStatus.APPROVED_SESSION,
-    "n": ApprovalStatus.DENIED,
-    "no": ApprovalStatus.DENIED,
-}
 
 
-def _error_text(exc: BaseException) -> str:
-    if isinstance(exc, ApplicationError):
-        return exc.user_message
-    return str(exc) or type(exc).__name__
 
 
 def _bootstrap_quiet_logging() -> None:
@@ -1145,10 +1134,3 @@ def _confirm_trust(project: Project) -> bool:
 if __name__ == "__main__":
     raise SystemExit(main())
 
-# Late-bind module globals into the mixin module so inherited methods resolve
-# helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import app_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v

@@ -18,6 +18,13 @@ persistence/resume · ``theme`` visual vocabulary.
 
 from __future__ import annotations
 
+from .app import (
+    _BACKGROUND_POLL_SECONDS,
+    _QUEUE_PROBE_SECONDS,
+    _TERMINAL_TURN_STATUSES,
+    logger,
+)
+
 import argparse
 import asyncio
 import concurrent.futures
@@ -65,7 +72,6 @@ from core.file_lock import FileLease
 from core.providers.catalog import context_window_for
 from core.providers.reasoning import normalize_reasoning_effort
 from core.sessions.transcript import is_compaction_checkpoint, is_context_note
-import sys as _sys
 
 
 class TuiAppOps:
@@ -1086,3 +1092,19 @@ class TuiAppOps:
                 self._session_activity.close()
                 self._session_activity = None
                 self._leased_session_id = None
+
+
+_APPROVAL_ANSWERS = {
+    "y": ApprovalStatus.APPROVED_ONCE,
+    "yes": ApprovalStatus.APPROVED_ONCE,
+    "a": ApprovalStatus.APPROVED_SESSION,
+    "always": ApprovalStatus.APPROVED_SESSION,
+    "n": ApprovalStatus.DENIED,
+    "no": ApprovalStatus.DENIED,
+}
+
+
+def _error_text(exc: BaseException) -> str:
+    if isinstance(exc, ApplicationError):
+        return exc.user_message
+    return str(exc) or type(exc).__name__

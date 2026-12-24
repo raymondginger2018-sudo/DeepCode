@@ -1,3 +1,8 @@
+from .code_indexer import (
+    FileSummary,
+    RepoIndex,
+)
+
 
 
 import asyncio
@@ -11,7 +16,6 @@ from dataclasses import dataclass, asdict
 from typing import List, Dict, Any
 from core.llm_runtime import get_workflow_provider
 from utils.llm_utils import get_default_models
-import sys as _sys
 
 
 class CodeIndexerOps:

@@ -1,4 +1,3 @@
-from .code_indexer_ops import CodeIndexerOps
 """
 Code Indexer for Repository Analysis
 
@@ -65,6 +64,8 @@ class RepoIndex:
     relationships: List[FileRelationship]
     analysis_metadata: Dict[str, Any]
 
+
+from .code_indexer_ops import CodeIndexerOps
 
 class CodeIndexer(CodeIndexerOps):
     """Main class for building code repository indexes"""
@@ -1144,10 +1145,3 @@ if __name__ == "__main__":
     else:
         asyncio.run(main())
 
-# Late-bind module globals into the mixin module so inherited methods resolve
-# helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import code_indexer_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v

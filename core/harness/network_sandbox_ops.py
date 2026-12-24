@@ -45,6 +45,13 @@ need a kernel-enforced fence must run the command in WSL or use WFP through
 
 from __future__ import annotations
 
+from .network_sandbox import (
+    AttributionRecord,
+    BodyBudgetExceeded,
+    SecretBinding,
+    _MAX_VIOLATIONS,
+)
+
 import base64
 import datetime
 import ipaddress
@@ -60,7 +67,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from loguru import logger
 from core.network.hostnames import is_domain_allowed
-import sys as _sys
 
 
 class EgressProxyOps:
@@ -261,3 +267,93 @@ class EgressProxyOps:
             "Forbidden",
             f"Blocked by the DeepCode sandbox network policy: {host}:{port}.",
         )
+
+
+def _body_rewritable(lines: list[bytes]) -> bool:
+    """Whether a body may be buffered and rewritten without breaking its framing.
+
+    Only identity-encoded bodies without trailer/digest integrity headers are
+    rewritten; anything else is forwarded byte-for-byte (the placeholder then
+    simply fails upstream authentication — the real secret never leaks).
+    """
+
+    for line in lines[1:]:
+        name, sep, value = line.partition(b":")
+        if not sep:
+            continue
+        header = name.strip().lower()
+        if header == b"content-encoding":
+            codings = [part.strip().lower() for part in value.split(b",")]
+            if any(coding not in (b"", b"identity") for coding in codings):
+                return False
+        if header in (
+            b"trailer",
+            b"x-amz-trailer",
+            b"x-amz-decoded-content-length",
+            b"content-md5",
+            b"digest",
+            b"content-digest",
+            b"repr-digest",
+            b"x-amz-content-sha256",
+        ) or header.startswith(b"x-amz-checksum-"):
+            return False
+    return True
+
+
+def _content_length(lines: list[bytes]) -> int | None:
+    for line in lines[1:]:
+        name, sep, value = line.partition(b":")
+        if sep and name.strip().lower() == b"content-length":
+            text = value.strip()
+            if not text.isdigit():
+                raise ValueError("malformed content-length")
+            return int(text)
+    return None
+
+
+def _is_chunked(lines: list[bytes]) -> bool:
+    for line in lines[1:]:
+        name, sep, value = line.partition(b":")
+        if sep and name.strip().lower() == b"transfer-encoding":
+            if b"chunked" in value.lower():
+                return True
+    return False
+
+
+def _read_exact(client: socket.socket, rest: bytes, length: int) -> bytes | None:
+    if length <= 0:
+        return b""
+    buffer = bytearray(rest[:length])
+    while len(buffer) < length:
+        try:
+            chunk = client.recv(min(64 * 1024, length - len(buffer)))
+        except (socket.timeout, ssl.SSLWantReadError):
+            return None
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buffer.extend(chunk)
+    return bytes(buffer)
+
+
+def _respond(
+    client: socket.socket,
+    status: int,
+    reason: str,
+    message: str,
+    headers: tuple[tuple[str, str], ...] = (),
+) -> None:
+    body = (message + "\n").encode("utf-8")
+    extra = "".join(f"{name}: {value}\r\n" for name, value in headers)
+    head = (
+        f"HTTP/1.1 {status} {reason}\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        f"{extra}"
+        f"Content-Length: {len(body)}\r\n"
+        "Connection: close\r\n\r\n"
+    ).encode("ascii")
+    try:
+        client.sendall(head + body)
+    except OSError:
+        pass

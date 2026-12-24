@@ -22,7 +22,6 @@ so it gets no delegation tools and cannot recurse.
 
 from __future__ import annotations
 
-from .control_ops import AgentControlOps
 
 import asyncio
 import os
@@ -216,6 +215,8 @@ def _format_result_message(sub: SubAgent) -> str:
         f"Payload:\n{sub.result}"
     )
 
+
+from .control_ops import AgentControlOps
 
 class AgentControl(AgentControlOps):
     """Per-parent-session registry, concurrency limit, and result mailbox."""
@@ -1047,10 +1048,3 @@ class AgentControl(AgentControlOps):
 
     # -- mailbox ---------------------------------------------------------------
 
-# Late-bind module globals into the mixin module so inherited methods resolve
-# helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import control_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v

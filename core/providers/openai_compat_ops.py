@@ -2,6 +2,13 @@
 
 from __future__ import annotations
 
+from .openai_compat import (
+    _extract_tc_extras,
+    _get,
+    _loads_tool_arguments,
+    _short_tool_id,
+)
+
 import asyncio
 import hashlib
 import importlib.util
@@ -13,6 +20,9 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from core.providers.registry import ProviderSpec
 import json_repair
 from loguru import logger
 from openai import Omit
@@ -45,7 +55,6 @@ from core.providers.timeouts import (
     resolve_stream_idle_timeout_s,
 )
 from core.reasoning import ReasoningChannel
-import sys as _sys
 
 
 class OpenAICompatProviderOps:
@@ -459,7 +468,7 @@ class OpenAICompatProviderOps:
             content=msg,
             finish_reason="error",
             retry_after=retry_after,
-            **OpenAICompatProvider._extract_error_metadata(e),
+            **OpenAICompatProviderOps._extract_error_metadata(e),
         )
 
 

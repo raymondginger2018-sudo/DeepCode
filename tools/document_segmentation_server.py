@@ -1,4 +1,3 @@
-from .document_segmentation_server_ops import DocumentSegmenterOps
 #!/usr/bin/env python3
 """
 Document Segmentation MCP Server
@@ -300,6 +299,8 @@ class DocumentAnalyzer:
 
         return min(1.0, detail_score / 50)
 
+
+from .document_segmentation_server_ops import DocumentSegmenterOps
 
 class DocumentSegmenter(DocumentSegmenterOps):
     """Creates intelligent segments from documents"""
@@ -1119,10 +1120,3 @@ if __name__ == "__main__":
     # Run the MCP server
     mcp.run()
 
-# Late-bind module globals into the mixin module so inherited methods resolve
-# helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import document_segmentation_server_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v

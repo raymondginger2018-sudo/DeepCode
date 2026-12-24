@@ -37,7 +37,6 @@ Evaluation precedence (first decisive wins):
 
 from __future__ import annotations
 
-from .permissions_ops import PermissionEngineOps
 
 import fnmatch
 import logging
@@ -653,6 +652,8 @@ def confirmation_reason(tool_name: str) -> str:
     return f"{tool_name} can make changes, so it needs your approval."
 
 
+from .permissions_ops import PermissionEngineOps
+
 @dataclass
 class PermissionEngine(PermissionEngineOps):
     """Evaluate tool calls to allow / ask / deny.
@@ -1102,10 +1103,3 @@ def make_engine(
         risk_evaluator=risk_evaluator,
     )
 
-# Late-bind module globals into the mixin module so inherited methods resolve
-# helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import permissions_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v

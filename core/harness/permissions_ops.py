@@ -37,6 +37,16 @@ Evaluation precedence (first decisive wins):
 
 from __future__ import annotations
 
+from .permissions import (
+    PermissionDecision,
+    PermissionMode,
+    PermissionRule,
+    _is_file_edit_tool,
+    _is_shell_like_tool,
+    confirmation_reason,
+    is_file_edit_tool,
+)
+
 import fnmatch
 import logging
 import os
@@ -60,7 +70,6 @@ from core.harness.tool_kind import FILE_EDIT_TOOL_NAMES as _KIND_FILE_EDIT_TOOL_
 from core.harness.tool_kind import READ_ONLY_TOOL_NAMES as _KIND_READ_ONLY_TOOL_NAMES
 from core.harness.tool_kind import SHELL_TOOL_NAMES as _KIND_SHELL_TOOL_NAMES
 from core.harness.write_scope import WriteScope
-import sys as _sys
 
 
 class PermissionEngineOps:

@@ -69,7 +69,6 @@ from core.sessions.search import (
 from core.sessions.search import (
     search_sessions as _search_sessions,
 )
-import sys as _sys
 
 
 class SessionStoreOps:

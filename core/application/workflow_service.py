@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from .workflow_service_ops import WorkflowServiceOps
 
 import asyncio
 import logging
@@ -100,6 +99,8 @@ class _InteractionWaiter:
     loop: asyncio.AbstractEventLoop
     future: asyncio.Future[None]
 
+
+from .workflow_service_ops import WorkflowServiceOps, _bounded_json, _interaction_matches_claim
 
 class WorkflowService(WorkflowServiceOps):
     """Own workflow lifecycle, checkpoints, interactions, and artifacts."""
@@ -1064,17 +1065,6 @@ def _validate_input(
     return clean_kind, clean_source_type, clean_source, clean_options
 
 
-def _interaction_matches_claim(
-    interaction: dict[str, Any],
-    claim: ResourceClaim,
-) -> bool:
-    turn_epoch = interaction.get("turnEpoch")
-    return bool(
-        interaction.get("workerId") == claim.worker_id
-        and not isinstance(turn_epoch, bool)
-        and isinstance(turn_epoch, int)
-        and turn_epoch == claim.turn_epoch
-    )
 
 
 def _require_object(value: Any, name: str) -> JsonObject:
@@ -1083,13 +1073,6 @@ def _require_object(value: Any, name: str) -> JsonObject:
     return value
 
 
-def _bounded_json(value: JsonObject, name: str) -> JsonObject:
-    validate_json_object(value, name)
-    import json
-
-    if len(json.dumps(value, ensure_ascii=False)) > 64 * 1024:
-        raise InvalidArgumentError(f"{name} exceeds 64 KiB")
-    return dict(value)
 
 
 def _workflow_prompt(source_type: str, source: str) -> str:
@@ -1117,10 +1100,3 @@ def _is_text_artifact(artifact: Artifact, path: Path) -> bool:
         ".html",
     }
 
-# Late-bind module globals into the mixin module so inherited methods resolve
-# helpers/constants defined anywhere in this module.
-import sys as _sys
-from . import workflow_service_ops as _ops_mod
-for _k, _v in list(globals().items()):
-    if _k not in _ops_mod.__dict__:
-        _ops_mod.__dict__[_k] = _v
