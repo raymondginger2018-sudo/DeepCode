@@ -242,9 +242,9 @@ def credential_variables() -> set[str]:
         except (ConfigError, OSError):
             continue
         if project:
-            from core.config_project_layer import _project_runtime_layer
+            import importlib
 
-            raw = _project_runtime_layer(raw)
+            raw = importlib.import_module("core.config_project_layer")._project_runtime_layer(raw)
         for section in ("providers", "dictation"):
             collect(raw.get(section))
     names.discard("")

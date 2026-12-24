@@ -330,9 +330,10 @@ def _strict_write_fence_requires_approval() -> bool:
     """Opt-in fail-closed posture for backends that cannot fence writes."""
 
     # Lazy import: sandbox imports this module at top level.
-    from core.harness.sandbox import fences_writes, strict_write_fence_enabled
+    import importlib
 
-    return strict_write_fence_enabled() and not fences_writes()
+    sandbox = importlib.import_module("core.harness.sandbox")
+    return sandbox.strict_write_fence_enabled() and not sandbox.fences_writes()
 
 
 # Shell operators are split off the words around them. A newline ends a
