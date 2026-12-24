@@ -65,14 +65,12 @@ STUB_MARKERS = (
 _SHIM_SUFFIXES = (".cmd", ".bat")
 _EXE_SUFFIXES = (".exe", ".com", "")
 
-
 class Finding(TypedDict):
     severity: str  # fail | warn | info
     code: str
     server: str
     detail: str
     repairable: bool
-
 
 class ProbeResult(TypedDict):
     name: str
@@ -86,7 +84,6 @@ class ProbeResult(TypedDict):
     server_info: dict[str, Any]
     elapsed_ms: int
     stderr_tail: list[str]
-
 
 # --------------------------------------------------------------------------
 # config layers
@@ -104,10 +101,8 @@ def project_root(explicit: str | None = None) -> Path:
             return candidate
     return cur
 
-
 def user_settings_path() -> Path:
     return Path(os.path.expanduser("~")) / ".deepcode" / "settings.json"
-
 
 def read_json(path: Path) -> dict[str, Any] | None:
     """Read a settings file; tolerate BOM, never raise (a broken file is a finding)."""
@@ -121,7 +116,6 @@ def read_json(path: Path) -> dict[str, Any] | None:
         return None
     return data if isinstance(data, dict) else None
 
-
 def extract_mcp_env(env: dict[str, Any] | None) -> dict[str, str]:
     """``MCP_FOO=bar`` in a settings ``env`` block becomes ``FOO=bar`` for servers."""
     out: dict[str, str] = {}
@@ -130,7 +124,6 @@ def extract_mcp_env(env: dict[str, Any] | None) -> dict[str, str]:
             out[key[4:]] = str(value)
     return out
 
-
 class MergedServer(TypedDict):
     name: str
     command: str
@@ -138,7 +131,6 @@ class MergedServer(TypedDict):
     env: dict[str, str]
     sources: dict[str, str]
     raw: dict[str, dict[str, Any]]
-
 
 def merge_servers(
     user_settings: dict[str, Any] | None,
@@ -213,7 +205,6 @@ def merge_servers(
         )
     return merged
 
-
 # --------------------------------------------------------------------------
 # static checks (no spawn — this is the hook fast path)
 # --------------------------------------------------------------------------
@@ -229,7 +220,6 @@ def resolve_command(command: str) -> str | None:
         candidate = Path(command)
         return str(candidate) if candidate.exists() else None
     return shutil.which(command)
-
 
 def _pair_never_written_together(cfg: MergedServer) -> bool:
     """True when no layer ever wrote this exact (command, args) pair.
@@ -250,7 +240,6 @@ def _pair_never_written_together(cfg: MergedServer) -> bool:
         if (str(layer_cfg["command"]), layer_args) == merged:
             return False
     return True
-
 
 def static_findings(servers: dict[str, MergedServer]) -> list[Finding]:
     findings: list[Finding] = []
@@ -291,14 +280,12 @@ def static_findings(servers: dict[str, MergedServer]) -> list[Finding]:
                     )
     return findings
 
-
 def _scalar_fields(cfg: MergedServer):
     yield "command", cfg["command"]
     for index, arg in enumerate(cfg["args"]):
         yield f"args[{index}]", arg
     for key, value in cfg["env"].items():
         yield f"env.{key}", value
-
 
 def canonical_drift_note(
     root: Path, servers: dict[str, MergedServer]
@@ -327,7 +314,6 @@ def canonical_drift_note(
         "info", "canonical_drift", ",".join(only_project[:5]), detail, False
     )
 
-
 # --------------------------------------------------------------------------
 # probe: spawn the server the way the host does, then speak JSON-RPC
 # --------------------------------------------------------------------------
@@ -347,7 +333,6 @@ def build_invocation(
         return f'"{comspec}" /d /s /c "{inner}"', comspec
     return [command, *args], None
 
-
 def _pump(
     stream, sink: deque, tag: str, out_q: "queue.Queue[tuple[str, bytes]]"
 ) -> None:
@@ -363,10 +348,8 @@ def _pump(
         if tag == "out":
             out_q.put((tag, b""))
 
-
 def _decode(lines) -> list[str]:
     return [raw.decode("utf-8", errors="replace").rstrip() for raw in lines]
-
 
 def probe_server(
     name: str,
@@ -527,7 +510,6 @@ def probe_server(
         except OSError:
             pass
 
-
 # --------------------------------------------------------------------------
 # repair (evidence-gated)
 # --------------------------------------------------------------------------
@@ -537,7 +519,6 @@ class Repair(TypedDict):
     applied: bool
     backup: str
     evidence: str
-
 
 def _finding(
     severity: str, code: str, server: str, detail: str, repairable: bool
@@ -551,13 +532,11 @@ def _finding(
         repairable=repairable,
     )
 
-
 def _repair(server: str, action: str, evidence: str) -> Repair:
     """Build a Repair record; ``applied``/``backup`` are filled in by the caller."""
     return Repair(
         server=server, action=action, applied=False, backup="", evidence=evidence
     )
-
 
 def _candidate_interpreters(root: Path) -> list[str]:
     """Real interpreters, most specific first. Never a bare bare name."""
@@ -577,7 +556,6 @@ def _candidate_interpreters(root: Path) -> list[str]:
             out.append(found)
     seen: set[str] = set()
     return [p for p in out if not (p in seen or seen.add(p))]
-
 
 def _candidate_commands(root: Path, command: str) -> list[str]:
     """Alternatives for a command path that no longer exists."""
@@ -605,7 +583,6 @@ def _candidate_commands(root: Path, command: str) -> list[str]:
                     candidates.append(str(candidate))
     seen: set[str] = set()
     return [p for p in candidates if not (p in seen or seen.add(p))]
-
 
 def plan_repair(
     cfg: MergedServer,
@@ -711,7 +688,6 @@ def plan_repair(
 
     return None, None
 
-
 def apply_layer_updates(
     path: Path,
     updates: dict[str, Any],
@@ -761,7 +737,6 @@ def apply_layer_updates(
         return False, str(backup)
     return True, str(backup)
 
-
 def apply_repair(
     contract: dict[str, Any],
     root: Path,
@@ -788,7 +763,6 @@ def apply_repair(
             if backup:
                 backups.append(backup)
     return applied, backups
-
 
 # --------------------------------------------------------------------------
 # reports
@@ -829,7 +803,6 @@ def write_reports(report_dir: Path, report: dict[str, Any]) -> None:
         ),
     )
 
-
 def render_markdown(report: dict[str, Any]) -> str:
     lines = [
         f"# MCP self-check {report['ts']}",
@@ -867,7 +840,6 @@ def render_markdown(report: dict[str, Any]) -> str:
     lines.append("")
     return "\n".join(lines)
 
-
 def summarize(servers: list[ProbeResult]) -> dict[str, int]:
     return {
         "ok": sum(1 for s in servers if s["status"] == "ok"),
@@ -875,7 +847,6 @@ def summarize(servers: list[ProbeResult]) -> dict[str, int]:
         "dead": sum(1 for s in servers if s["status"] == "dead"),
         "total": len(servers),
     }
-
 
 # --------------------------------------------------------------------------
 # modes
@@ -899,7 +870,6 @@ def load_merged(root: Path) -> tuple[dict[str, MergedServer], dict[str, Any]]:
         "project_present": project_settings is not None,
     }
     return servers, meta
-
 
 def run_check(
     root: Path,
@@ -1013,7 +983,6 @@ def run_check(
     }
     return report
 
-
 def hook_mode(root: Path, max_age_min: int, quiet: bool) -> int:
     """SessionStart fast path: seconds, never blocks, never raises the exit code.
 
@@ -1073,7 +1042,6 @@ def hook_mode(root: Path, max_age_min: int, quiet: bool) -> int:
         print("[mcp-selfcheck] run: py scripts/mcp_selfcheck.py")
     return 0
 
-
 def _spawn_detached(root: Path, report_dir: Path) -> bool:
     """Start a full scan that outlives this hook process (no console, no wait)."""
     lock = report_dir / "scan.lock"
@@ -1118,7 +1086,6 @@ def _spawn_detached(root: Path, report_dir: Path) -> bool:
         except OSError:
             pass
         return False
-
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="MCP self-check / self-heal")
@@ -1197,7 +1164,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.static_only:
         return 0 if not unresolved else 1
     return 0 if not unhealthy and not unresolved else 1
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
