@@ -20,7 +20,7 @@ from core.agent_runtime.tools.model_notes import with_hook_context
 from core.providers.base import ToolCallRequest
 
 if TYPE_CHECKING:
-    from core.agent_runtime.runner import AgentRunSpec
+    from core.agent_runtime.runner_spec import AgentRunSpec
 
 _ANOMALY_MODULE: Any | None = None
 _ANOMALY_MODULE_UNAVAILABLE = False

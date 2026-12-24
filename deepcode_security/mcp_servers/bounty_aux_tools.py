@@ -78,17 +78,23 @@ _FUNCTIONS = (
 )
 
 
+_PARENT_MODULE = None
+
+
 def _root():
     """Resolve BOUNTY_ROOT from the parent module so tests can monkeypatch it."""
     import sys
 
-    parent = sys.modules.get("bounty_mcp")
+    parent = _PARENT_MODULE or sys.modules.get("bounty_mcp") or sys.modules.get("deepcode_security.mcp_servers.bounty_mcp")
     root = getattr(parent, "ROOT", None) if parent is not None else None
     return root if root is not None else ROOT
 
 
 def register(mcp, ns):
     """Inject shared helpers and register every tool on ``mcp``."""
+    global _PARENT_MODULE
+    import sys
+    _PARENT_MODULE = sys.modules.get(ns.get("__name__", ""))
     g = globals()
     for key, value in ns.items():
         if key in _INJECTED and (key not in g or g[key] is None) and value is not None:

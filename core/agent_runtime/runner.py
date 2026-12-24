@@ -107,9 +107,6 @@ from core.secret_placeholders import (
 
 _PERSISTED_MODEL_ERROR_PLACEHOLDER = "[Assistant reply unavailable due to model error.]"
 # CodeMender P0-4: tool result recorded for a skipped identical tool-call batch.
-_DEGENERATE_TOOL_LOOP_RESULT = (
-    "[skipped] identical tool-call batch not re-executed (degenerate loop guard)."
-)
 _DEFAULT_MAX_ITERATIONS_MESSAGE = (
     "I reached the maximum number of tool call iterations ({max_iterations}) and "
     "stopped here. Those iterations ran {tool_calls} tool calls, and any file "
@@ -120,40 +117,19 @@ _NO_PROGRESS_MESSAGE = (
     "I stopped because {reason} in this turn, so I was not making progress. "
     "Tell me how you would like to proceed."
 )
-_DEFAULT_INTEGRATION_STEP_MESSAGE = (
-    "I stopped at the harness integration step: {count} consecutive tool "
-    "results added no new evidence and tool calls were disabled, but I kept "
-    "requesting tools instead of answering, so the run ended here. Those "
-    "{tool_calls} earlier tool calls already ran and their effects are still "
-    "in place — so check the current state before assuming the work is "
-    "unfinished. To continue, ask me to carry on from here."
-)
 # Denial hint for a tool call refused at the integration step. Deliberately
 # NOT _HINT below: "try a different approach" would invite exactly the
 # querying this step exists to stop.
-_MAX_EMPTY_RETRIES = 2
 # Replies in a row that only call nameless tools before the reply is taken as
 # one without tool calls (and so ends the Turn like any reply without them).
 _MAX_NAMELESS_RETRIES = 2
-_MAX_PSEUDO_TOOL_NUDGES = 1
 # Said to the model when its reply carried a tool call that names no function.
 # Such a call is not run (nothing to run) and not kept (the API rejects every
 # later request that replays one), so without this the model never learns its
 # call went nowhere and sends the same reply again.
-_NAMELESS_CALL_NOTE = (
-    "Your previous reply contained a tool call with no function name, so it "
-    "was not run. If you meant to call a tool, call it again by its name."
-)
 # Said once when a reply ends the turn but its text encodes a tool call as
 # prose (e.g. ``call:api:read_file{...}`` or ``<tool_call>``). Such text does
 # nothing; a single bounded nudge asks for a real function-calling turn.
-_PSEUDO_TOOL_CALL_NOTE = (
-    "Your previous reply ended the run without doing the work: the text looks "
-    "like a tool call written as prose (for example 'call:api:read_file{...}' "
-    "or a <tool_call> block), which does nothing. Tool calls must go through "
-    "the function-calling interface. Continue the task with real tool calls."
-)
-_MAX_LENGTH_RECOVERIES = 3
 # Claude Code asks for one retry after an unparseable tool call, then reports
 # that the retry also failed. The malformed call is never executed, so the
 # budget is about giving the model a chance to re-emit valid arguments, not
@@ -209,6 +185,16 @@ _SNIP_SAFETY_BUFFER = 1024
 # missing or broken screen degrades to "no screening" rather than to a broken
 # tool loop.
 
+
+from core.agent_runtime.runner_constants import (
+    _DEFAULT_INTEGRATION_STEP_MESSAGE,
+    _DEGENERATE_TOOL_LOOP_RESULT,
+    _MAX_EMPTY_RETRIES,
+    _MAX_LENGTH_RECOVERIES,
+    _MAX_PSEUDO_TOOL_NUDGES,
+    _NAMELESS_CALL_NOTE,
+    _PSEUDO_TOOL_CALL_NOTE,
+)
 
 from core.agent_runtime.runner_finish_turn import RunnerFinishTurnMixin
 from core.agent_runtime.runner_tool_turn import RunnerToolTurnMixin
@@ -1037,12 +1023,3 @@ class AgentRunner(RunnerToolTurnMixin, RunnerFinishTurnMixin,
             return
         messages.append(build_assistant_message(_PERSISTED_MODEL_ERROR_PLACEHOLDER))
 
-import sys as _sys
-from . import runner_tool_turn as _tool_turn_mod
-for _k, _v in list(globals().items()):
-    if _k not in _tool_turn_mod.__dict__:
-        _tool_turn_mod.__dict__[_k] = _v
-from . import runner_finish_turn as _finish_turn_mod
-for _k, _v in list(globals().items()):
-    if _k not in _finish_turn_mod.__dict__:
-        _finish_turn_mod.__dict__[_k] = _v

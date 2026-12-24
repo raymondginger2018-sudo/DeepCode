@@ -29,7 +29,7 @@ from core.providers.base import LLMResponse
 from core.providers.timeouts import resolve_request_timeout_s
 
 if TYPE_CHECKING:
-    from core.agent_runtime.runner import AgentRunSpec
+    from core.agent_runtime.runner_spec import AgentRunSpec
 
 _SNIP_SAFETY_BUFFER = 1024
 

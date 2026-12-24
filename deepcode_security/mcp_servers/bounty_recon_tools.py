@@ -2,6 +2,47 @@
 
 from __future__ import annotations
 
+from .bounty_mcp import (
+    BIN,
+    Path,
+    STAGE_TIMEOUT_CAP,
+    _ARTIFACTS,
+    _NEXT_STAGE,
+    _RUNNING,
+    _RUN_LOCK,
+    _SCRIPTS,
+    _STAGES,
+    _STAGE_INPUTS,
+    _apply_policy_to_argv,
+    _clamp_flag,
+    _db,
+    _enh,
+    _err,
+    _katana_field_scope,
+    _load_policy,
+    _now,
+    _ok,
+    _program_watch_warning,
+    _require_authorized,
+    _set_flag,
+    _slug,
+    json,
+    kill_tree,
+    quiescence_state,
+    re,
+    sqlite3,
+    subprocess,
+    threading,
+    time,
+)
+
+from .bounty_plus import (
+    filter_artifact,
+    filter_lines,
+    load_program_scope_text,
+)
+
+
 import sys
 
 STAGE_TIMEOUT = int(__import__("os").environ.get("BOUNTY_STAGE_TIMEOUT", "600"))
@@ -38,11 +79,8 @@ _FUNCTIONS = (
 
 def register(mcp, ns):
     global _PARENT_MODULE
-    g = globals()
     _PARENT_MODULE = sys.modules.get(ns.get("__name__", ""))
-    for key, value in ns.items():
-        if key not in g:
-            g[key] = value
+    g = globals()
     for name in _FUNCTIONS:
         if not name.startswith("_"):
             mcp.tool()(g[name])

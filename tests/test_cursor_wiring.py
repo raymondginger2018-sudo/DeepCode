@@ -20,7 +20,7 @@ for _sub in ("deepcode_security/mcp_servers", "deepcode-engine-mcp/mcp_servers")
     if _p not in sys.path:
         sys.path.append(_p)
 
-import router_mcp_server as rms  # noqa: E402
+from deepcode_security.mcp_servers import router_mcp_server as rms  # noqa: E402
 import tier_aliases  # noqa: E402
 from permission_checker import (  # noqa: E402
     PermissionChecker,

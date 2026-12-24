@@ -10,6 +10,13 @@ Ported from ``nanobot.agent.runner`` and adapted for DeepCode:
 
 from __future__ import annotations
 
+from core.agent_runtime.runner_constants import (
+    _MAX_EMPTY_RETRIES,
+    _MAX_LENGTH_RECOVERIES,
+    _MAX_PSEUDO_TOOL_NUDGES,
+    _PSEUDO_TOOL_CALL_NOTE,
+)
+
 import types
 import asyncio
 import inspect
@@ -102,8 +109,6 @@ from core.secret_placeholders import (
     SecretPlaceholderRegistry,
 )
 from core.agent_runtime.runner_tool_turn import RunnerToolTurnMixin
-import sys as _sys
-from . import runner_tool_turn as _tool_turn_mod
 
 
 class RunnerFinishTurnMixin:

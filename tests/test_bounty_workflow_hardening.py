@@ -31,9 +31,9 @@ _MCP_DIR = str(ROOT / "deepcode_security" / "mcp_servers")
 if _MCP_DIR not in sys.path:
     sys.path.insert(0, _MCP_DIR)
 
-import bounty_mcp as bm
-import bounty_plus as bp
-import bounty_takeover as bt
+from deepcode_security.mcp_servers import bounty_mcp as bm
+from deepcode_security.mcp_servers import bounty_plus as bp
+from deepcode_security.mcp_servers import bounty_takeover as bt
 
 
 def _j(raw: str) -> dict:

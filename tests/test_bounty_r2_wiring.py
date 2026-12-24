@@ -26,7 +26,7 @@ _MCP_DIR = str(ROOT / "deepcode_security" / "mcp_servers")
 if _MCP_DIR not in sys.path:
     sys.path.insert(0, _MCP_DIR)
 
-import bounty_mcp as bm
+from deepcode_security.mcp_servers import bounty_mcp as bm
 
 from deepcode_security.bounty_r2_wiring import quiescence_state, safe_artifact_lines
 

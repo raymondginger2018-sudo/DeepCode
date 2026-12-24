@@ -232,7 +232,7 @@ def _j(raw: str) -> dict:
 
 
 def test_bounty_mcp_r3_tools_registered_and_functional():
-    import bounty_mcp as bm
+    from deepcode_security.mcp_servers import bounty_mcp as bm
 
     tools = {t.name: t for t in bm.mcp._tool_manager.list_tools()}
     for expected in (

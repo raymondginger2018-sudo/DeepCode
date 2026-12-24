@@ -14,7 +14,7 @@ SCRIPT = ROOT / "scripts" / "codemender_tools.py"
 _WRAPPER_SCRIPT = r'''
 import json, os, sys
 sys.path.insert(0, r"__ROOT__/deepcode_security/mcp_servers")
-import bounty_mcp as b
+from deepcode_security.mcp_servers import bounty_mcp as b
 out = {}
 print(json.dumps({"ok": b.bounty_register_program("demo")}, ensure_ascii=False)[:200])
 print(b.bounty_register_target("demo", "example.com", authorized=True, authorization_ack=True))

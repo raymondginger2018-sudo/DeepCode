@@ -10,6 +10,12 @@ Ported from ``nanobot.agent.runner`` and adapted for DeepCode:
 
 from __future__ import annotations
 
+from core.agent_runtime.runner_constants import (
+    _DEFAULT_INTEGRATION_STEP_MESSAGE,
+    _DEGENERATE_TOOL_LOOP_RESULT,
+    _NAMELESS_CALL_NOTE,
+)
+
 import asyncio
 import inspect
 from typing import Any

@@ -31,7 +31,7 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "core" / "mcp_servers"))
 
-import oracle_audit as oa  # noqa: E402
+from deepcode_security.mcp_servers import oracle_audit as oa  # noqa: E402
 import verifier_mcp_server as vms  # noqa: E402
 
 

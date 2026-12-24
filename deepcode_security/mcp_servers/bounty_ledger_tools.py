@@ -2,6 +2,39 @@
 
 from __future__ import annotations
 
+from .bounty_mcp import (
+    Path,
+    _TRANSITIONS,
+    _TRIAGE_OUTCOMES,
+    _WATCH_KINDS,
+    _clean_domain,
+    _clean_repo,
+    _db,
+    _enh,
+    _err,
+    _lookup_target,
+    _normalize_policy,
+    _now,
+    _ok,
+    _program_watch_status,
+    _require_authorized,
+    _split_paths,
+    _watch_domains,
+    _watch_snapshot_meta,
+    hashlib,
+    json,
+    sqlite3,
+)
+
+from .bounty_report_tools import (
+    _finding_context,
+)
+
+from .bounty_plus import (
+    latest_dedupe,
+)
+
+
 import sys
 
 _PARENT_MODULE = None
@@ -26,11 +59,6 @@ _FUNCTIONS = (
     "bounty_ledger_list",
     "_tri_state",
     "bounty_preflight",
-    "_parse_utc",
-    "_watch_snapshot_meta",
-    "_program_watch_status",
-    "_program_watch_warning",
-    "_watch_domains",
     "bounty_program_watch",
     "bounty_record_finding",
     "bounty_update_finding",
@@ -40,11 +68,8 @@ _FUNCTIONS = (
 
 def register(mcp, ns):
     global _PARENT_MODULE
-    g = globals()
     _PARENT_MODULE = sys.modules.get(ns.get("__name__", ""))
-    for key, value in ns.items():
-        if key not in g:
-            g[key] = value
+    g = globals()
     for name in _FUNCTIONS:
         if not name.startswith("_"):
             mcp.tool()(g[name])
@@ -520,111 +545,14 @@ def bounty_preflight(
     return _ok(domain=row["domain"], preflight=record)
 
 
-def _parse_utc(ts: str) -> datetime | None:
-    try:
-        return datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
-    except (TypeError, ValueError):
-        return None
 
 
-def _watch_snapshot_meta(row: sqlite3.Row) -> dict:
-    return {
-        "id": row["id"],
-        "program": row["program"],
-        "kind": row["kind"],
-        "sha256": row["sha256"],
-        "content_len": len(row["content"] or ""),
-        "created_at": row["created_at"],
-    }
 
 
-def _program_watch_status(conn: sqlite3.Connection, program: str) -> dict:
-    program = (program or "").strip()
-    if not program:
-        return {
-            "program": "",
-            "kinds": [],
-            "stale": True,
-            "stale_days": _WATCH_STALE_DAYS,
-            "reason": "program empty",
-        }
-    rows = conn.execute(
-        "SELECT id, program, kind, content, sha256, created_at FROM program_watch_snapshots "
-        "WHERE program = ? ORDER BY id DESC",
-        (program,),
-    ).fetchall()
-    by_kind: dict[str, list] = {}
-    for r in rows:
-        by_kind.setdefault(r["kind"], []).append(r)
-    now_dt = datetime.now(UTC)
-    kinds: list[dict] = []
-    for kind, items in sorted(by_kind.items()):
-        latest = items[0]
-        created = _parse_utc(latest["created_at"])
-        age_days = (
-            round((now_dt - created).total_seconds() / 86400, 1) if created else None
-        )
-        stale = age_days is None or age_days > _WATCH_STALE_DAYS
-        kinds.append(
-            {
-                "kind": kind,
-                "latest": _watch_snapshot_meta(latest),
-                "snapshots": len(items),
-                "age_days": age_days,
-                "stale": stale,
-            }
-        )
-    policy_kinds = [k for k in kinds if k["kind"] == "policy"]
-    if not kinds:
-        stale, reason = True, "no watch snapshots for program"
-    elif not policy_kinds:
-        stale, reason = True, "no policy snapshot for program"
-    elif policy_kinds[0]["stale"]:
-        stale = True
-        reason = (
-            f"policy snapshot is {policy_kinds[0]['age_days']} days old "
-            f"(> {_WATCH_STALE_DAYS}d)"
-        )
-    else:
-        stale, reason = False, ""
-    return {
-        "program": program,
-        "kinds": kinds,
-        "stale": stale,
-        "stale_days": _WATCH_STALE_DAYS,
-        "reason": reason,
-    }
 
 
-def _program_watch_warning(program: str) -> dict | None:
-    program = (program or "").strip()
-    if not program:
-        return None
-    try:
-        with _db() as conn:
-            status = _program_watch_status(conn, program)
-    except Exception:  # noqa: BLE001 — watch check must never block recon
-        return None
-    if not status.get("stale"):
-        return None
-    return {
-        "stale": True,
-        "reason": status.get("reason", ""),
-        "hint": "re-read the program policy/scope and save a fresh snapshot via "
-        "bounty_program_watch(action='save', program=..., kind='policy', content=...)",
-    }
 
 
-def _watch_domains(lines: list[str]) -> list[str]:
-    out: list[str] = []
-    for line in lines:
-        for tok in _DOMAIN_TOKEN_RE.findall(line.lower()):
-            tld = tok.rsplit(".", 1)[-1]
-            if tld in _FILE_TLD_NOISE:
-                continue
-            if tok not in out:
-                out.append(tok)
-    return out
 
 
 def bounty_program_watch(

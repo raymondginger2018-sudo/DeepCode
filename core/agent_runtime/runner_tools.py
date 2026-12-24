@@ -21,7 +21,7 @@ from core.agent_runtime.runtime import repeated_external_lookup_error
 from core.secret_placeholders import is_enabled as secret_placeholders_enabled
 
 if TYPE_CHECKING:
-    from core.agent_runtime.runner import AgentRunSpec
+    from core.agent_runtime.runner_spec import AgentRunSpec
 
 
 class RunnerToolsMixin:

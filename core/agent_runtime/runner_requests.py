@@ -25,7 +25,7 @@ from core.providers.timeouts import (
 )
 
 if TYPE_CHECKING:
-    from core.agent_runtime.runner import AgentRunSpec
+    from core.agent_runtime.runner_spec import AgentRunSpec
 
 # Codex's rule: a spent budget still gets one answer to wrap up, so the user
 # learns where the work stands. No tools: nothing new is started.

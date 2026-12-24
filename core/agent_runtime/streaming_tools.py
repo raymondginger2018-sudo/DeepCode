@@ -21,7 +21,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
-    from core.agent_runtime.runner import AgentRunSpec
+    from core.agent_runtime.runner_spec import AgentRunSpec
 
 __all__ = ["EarlyToolPrefetch"]
 

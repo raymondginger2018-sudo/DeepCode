@@ -26,9 +26,9 @@ ROOT = Path(__file__).resolve().parents[1]
 _MCP_DIR = str(ROOT / "deepcode_security" / "mcp_servers")
 if _MCP_DIR not in sys.path:
     sys.path.insert(0, _MCP_DIR)
-import bounty_mcp as bm
-import bounty_plus as bp
-import bounty_takeover as bt
+from deepcode_security.mcp_servers import bounty_mcp as bm
+from deepcode_security.mcp_servers import bounty_plus as bp
+from deepcode_security.mcp_servers import bounty_takeover as bt
 def _j(raw: str) -> dict:
     return json.loads(raw)
 @pytest.fixture()
@@ -463,7 +463,7 @@ def test_sqlite_pragmas(mcp):
 def test_tool_group_toggle_env():
     script = (
         'import sys, json; sys.path.insert(0, r"__MCP__"); '
-        "import bounty_mcp as b; print(json.dumps(list(b.ENABLED_TOOL_GROUPS)))"
+        "from deepcode_security.mcp_servers import bounty_mcp as b; print(json.dumps(list(b.ENABLED_TOOL_GROUPS)))"
     ).replace("__MCP__", _MCP_DIR)
     env = {
         **os.environ,

@@ -408,7 +408,7 @@ def test_r5_mcp_tools_and_cli(tmp_path):
     mcp_dir = str(Path(__file__).resolve().parent.parent / "deepcode_security" / "mcp_servers")
     if mcp_dir not in sys.path:
         sys.path.insert(0, mcp_dir)
-    import bounty_mcp as bm
+    from deepcode_security.mcp_servers import bounty_mcp as bm
 
     tools = {t.name: t for t in bm.mcp._tool_manager.list_tools()}
     for name in (

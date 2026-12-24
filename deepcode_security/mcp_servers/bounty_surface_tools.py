@@ -2,6 +2,47 @@
 
 from __future__ import annotations
 
+from .bounty_mcp import (
+    Path,
+    _GYM,
+    _SCRIPTS,
+    _db,
+    _enh,
+    _err,
+    _now,
+    _ok,
+    _require_authorized,
+    artifact_coverage,
+    artifact_safety_report,
+    artifact_snapshot,
+    cnt_summary,
+    importlib,
+    json,
+    load_surface_hashes,
+    save_surface_hashes,
+    socket,
+    subprocess,
+    threading,
+    time,
+)
+
+from .bounty_takeover import (
+    _TAKEOVER_RUNNING,
+)
+
+from .bounty_recon_tools import (
+    _art_dir,
+    _scope_text_for,
+)
+
+from .bounty_plus import (
+    score_findings,
+    build_surface,
+    filter_lines,
+    render_surface_md,
+)
+
+
 import sys
 
 _PARENT_MODULE = None
@@ -25,11 +66,8 @@ _FUNCTIONS = (
 
 def register(mcp, ns):
     global _PARENT_MODULE
-    g = globals()
     _PARENT_MODULE = sys.modules.get(ns.get("__name__", ""))
-    for key, value in ns.items():
-        if key not in g:
-            g[key] = value
+    g = globals()
     for name in _FUNCTIONS:
         if not name.startswith("_"):
             mcp.tool()(g[name])

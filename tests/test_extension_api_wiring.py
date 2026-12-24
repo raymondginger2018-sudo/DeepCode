@@ -516,7 +516,7 @@ def bounty(tmp_path, monkeypatch):
     mcp_dir = str(ROOT / "deepcode_security" / "mcp_servers")
     if mcp_dir not in sys.path:
         sys.path.insert(0, mcp_dir)
-    import bounty_mcp as bm
+    from deepcode_security.mcp_servers import bounty_mcp as bm
 
     monkeypatch.setattr(bm, "ROOT", tmp_path / "bounty")
     monkeypatch.setattr(bm, "DB_PATH", tmp_path / "bounty" / "ledger.db")

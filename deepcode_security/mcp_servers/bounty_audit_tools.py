@@ -2,6 +2,43 @@
 
 from __future__ import annotations
 
+from .bounty_mcp import (
+    TRIAL_MAX,
+    _SCRIPTS,
+    _db,
+    _enh,
+    _err,
+    _lookup_target,
+    _now,
+    _ok,
+    _require_authorized,
+    augment_report_gate,
+    cnt_summary,
+    json,
+    re,
+    sqlite3,
+    subprocess,
+)
+
+from .bounty_recon_tools import (
+    _art_dir,
+    _scope_text_for,
+)
+
+from .bounty_report_tools import (
+    _finding_context,
+)
+
+from .bounty_plus import (
+    build_surface,
+)
+
+from .bounty_gates import (
+    scope_audit_core,
+    target_score_core,
+)
+
+
 import sys
 
 
@@ -37,11 +74,8 @@ _FUNCTIONS = (
 def register(mcp, ns):
     """Register every tool on ``mcp`` after injecting parent helpers."""
     global _PARENT_MODULE
-    g = globals()
     _PARENT_MODULE = sys.modules.get(ns.get("__name__", ""))
-    for key, value in ns.items():
-        if key not in g:
-            g[key] = value
+    g = globals()
     for name in _FUNCTIONS:
         if not name.startswith("_"):
             mcp.tool()(g[name])

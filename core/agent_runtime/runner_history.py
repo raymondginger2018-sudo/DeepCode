@@ -29,7 +29,7 @@ from core.secret_placeholders import is_enabled as secret_placeholders_enabled
 from core.providers.base import ToolCallRequest
 
 if TYPE_CHECKING:
-    from core.agent_runtime.runner import AgentRunSpec
+    from core.agent_runtime.runner_spec import AgentRunSpec
 
 _BACKFILL_CONTENT = "[Tool result unavailable — call was interrupted or lost]"
 

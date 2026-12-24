@@ -2,6 +2,41 @@
 
 from __future__ import annotations
 
+from .bounty_mcp import (
+    HYPOTHESIS_CATEGORIES,
+    Path,
+    RETRY_VERDICT,
+    _db,
+    _enh,
+    _err,
+    _lookup_target,
+    _now,
+    _ok,
+    _require_authorized,
+    _slug,
+    classify_verify_evidence,
+    effective_verdict,
+    internal_duplicate_check,
+    json,
+    note_with_class,
+    parse_witness_payload,
+    sqlite3,
+    witness_record,
+)
+
+from .bounty_plus import (
+    finding_gate,
+    render_retro_md,
+    RETRO_OUTCOMES,
+    VERIFY_LENSES,
+    corpus_search,
+    known_issues_search,
+    latest_verifications,
+    normalize_signature,
+    refresh_finding_status,
+)
+
+
 import sys
 
 
@@ -29,11 +64,8 @@ _FUNCTIONS = (
 def register(mcp, ns):
     """Register every tool on ``mcp`` after injecting parent helpers."""
     global _PARENT_MODULE
-    g = globals()
     _PARENT_MODULE = sys.modules.get(ns.get("__name__", ""))
-    for key, value in ns.items():
-        if key not in g:
-            g[key] = value
+    g = globals()
     for name in _FUNCTIONS:
         if not name.startswith("_"):
             mcp.tool()(g[name])
