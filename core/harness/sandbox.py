@@ -162,7 +162,7 @@ def _shadow_denied_paths(workspace: str) -> tuple[str, ...]:
     """
 
     try:
-        from core.harness.sandbox_shadow import load_denied_paths
+        from core.harness.sandbox_shadow_deny import load_denied_paths
 
         return load_denied_paths(workspace)
     except Exception:  # noqa: BLE001 - a broken deny store must not break policy builds

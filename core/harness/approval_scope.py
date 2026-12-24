@@ -36,7 +36,7 @@ import shlex
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from core.harness.permissions import (
+from core.harness.permissions_common import (
     SCOPE_KEY_PREFIXES,
     is_file_edit_tool,
     is_shell_tool,

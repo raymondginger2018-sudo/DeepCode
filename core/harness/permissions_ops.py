@@ -63,7 +63,7 @@ from core.domain.execution_security import (
     ExecutionPermissionRuleSnapshot,
     normalize_permission_rules,
 )
-from core.harness.claude_settings import ClaudePermissionSettings
+from core.harness.claude_permission_contract import ClaudePermissionSettings
 from core.harness.command_guard import screen_command
 from core.harness.risk_evaluator import RiskEvaluator
 from core.harness.tool_kind import FILE_EDIT_TOOL_NAMES as _KIND_FILE_EDIT_TOOL_NAMES
