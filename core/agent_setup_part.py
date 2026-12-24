@@ -17,7 +17,7 @@ about.
 from __future__ import annotations
 
 try:
-    from .agent_setup import (
+    from .agent_setup_common import (
         _DELEGATION_PROMPT,
         _build_harness_audit_logger,
         _build_harness_write_scope,
