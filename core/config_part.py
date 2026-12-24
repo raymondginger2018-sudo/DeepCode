@@ -29,7 +29,7 @@ Public API:
 from __future__ import annotations
 
 try:
-    from .config import (
+    from .config_common import (
         ConfigError,
         DeepCodeConfig,
         ProviderConfig,
