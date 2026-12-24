@@ -93,7 +93,7 @@ from core.budget_grace import (
 )
 from core.context_guidance import TRIAGE_RESERVE_SECONDS, plan_budget
 from core.failure_router import route_failure
-from deepcode_security.prompt_corpus import is_xml_tool_turn
+from core.agent_runtime.tool_turn import is_xml_tool_turn
 from core.providers.base import (
     LLMProvider,
     LLMResponse,

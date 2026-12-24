@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-MAX_TOOL_CALL_RESULT_LENGTH = 40 * 1024
+from core.tool_limits import MAX_TOOL_CALL_RESULT_LENGTH  # noqa: E402,F401
 MAX_SEED_PROMPT_CHARS = 20_000
 
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")

@@ -18,6 +18,8 @@ import re
 from collections.abc import Iterable
 from difflib import SequenceMatcher
 
+from core.fuzzy_match import FUZZY_DEFAULT, fuzzy_rank
+
 _WORD = re.compile(r"[a-z0-9]+")
 
 
@@ -49,14 +51,17 @@ def suggest_tools(
     caller should just report "not found" without noise (lesson 17: don't
     widen the surface with guesses).
     """
-    scored = [
-        (candidate, _name_similarity(missed_name, candidate))
-        for candidate in available
-        if candidate != missed_name
-    ]
+    pool = [c for c in available if c != missed_name]
+    scored = [(candidate, _name_similarity(missed_name, candidate)) for candidate in pool]
     scored = [(name, score) for name, score in scored if score >= min_similarity]
     scored.sort(key=lambda pair: pair[1], reverse=True)
-    return [name for name, _score in scored[:top_k]]
+    names = [name for name, _score in scored[:top_k]]
+    # R4: the rapidfuzz-style fuzz.ratio ranker (difflib, >=80) is a stricter
+    # second opinion for near-miss spellings the token/sequence blend misses.
+    for name, _ratio in fuzzy_rank(missed_name, pool, threshold=FUZZY_DEFAULT):
+        if name not in names:
+            names.append(name)
+    return names[:top_k]
 
 
 def build_miss_message(

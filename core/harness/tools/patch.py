@@ -46,7 +46,10 @@ Paths are fenced to the workspace exactly like ``write``/``edit``.
 
 from __future__ import annotations
 
+import asyncio
+import re
 from dataclasses import dataclass, field
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -55,12 +58,17 @@ from core.harness.tools.diagnostics import format_diagnostics, run_diagnostics
 from core.harness.tools.files import _resolve, _within
 from core.harness.tools.replace import ReplaceError, replace
 
+_TOOL_TIMEOUT_S = 120.0
+
 _BEGIN = "*** Begin Patch"
 _END = "*** End Patch"
 _ADD = "*** Add File: "
 _UPDATE = "*** Update File: "
 _DELETE = "*** Delete File: "
 _MOVE = "*** Move to: "
+_EOF = "*** End of File"
+
+_LINE_ENDING_RE = re.compile(r"\r\n|\r|\n")
 
 
 class PatchError(ValueError):
@@ -73,6 +81,7 @@ class Hunk:
 
     before: str
     after: str
+    at_eof: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,6 +120,15 @@ def _hunk_from_lines(lines: list[tuple[str, str]]) -> Hunk | None:
     return Hunk(before="\n".join(before), after="\n".join(after))
 
 
+def _flush_hunk(lines: list[tuple[str, str]], hunks: list[Hunk]) -> None:
+    """Append the pending hunk body, if it changed anything."""
+    if not lines:
+        return
+    hunk = _hunk_from_lines(lines)
+    if hunk is not None:
+        hunks.append(hunk)
+
+
 def _classify(line: str) -> tuple[str, str]:
     """Split a body line into ``(op, text)``.
 
@@ -127,6 +145,120 @@ def _classify(line: str) -> tuple[str, str]:
     return " ", line
 
 
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _split_lines(text: str) -> list[tuple[str, str]]:
+    """Return ``(content, ending)`` pairs so each line keeps its own ending."""
+    lines: list[tuple[str, str]] = []
+    start = 0
+    for match in _LINE_ENDING_RE.finditer(text):
+        lines.append((text[start : match.start()], match.group()))
+        start = match.end()
+    if start < len(text) or not lines:
+        lines.append((text[start:], ""))
+    return lines
+
+
+def _preferred_ending(text: str) -> str:
+    """The file's dominant line ending, used only for newly inserted lines."""
+    counts: dict[str, int] = {}
+    for match in _LINE_ENDING_RE.finditer(text):
+        counts[match.group()] = counts.get(match.group(), 0) + 1
+    if not counts:
+        return "\n"
+    return max(counts, key=lambda ending: counts[ending])
+
+
+def _render_preserving_endings(original: str, updated: str) -> str:
+    """Re-render ``updated`` so untouched lines keep their exact ending.
+
+    ``updated`` is LF-normalized. Lines that the change did not touch are
+    emitted from ``original`` verbatim, including a missing final newline;
+    inserted or rewritten lines borrow the ending of the line they replace,
+    falling back to the file's dominant ending. A line that was previously
+    last without an ending gets one inserted if new lines follow it.
+    """
+    old_lines = _split_lines(original)
+    preferred = _preferred_ending(original)
+    new_has_trailing = updated.endswith(("\n", "\r"))
+    if updated == "":
+        new_contents: list[str] = []
+    else:
+        new_contents = updated.split("\n")
+        if new_has_trailing:
+            new_contents = new_contents[:-1]
+    old_contents = [content for content, _ in old_lines]
+
+    matcher = SequenceMatcher(None, old_contents, new_contents, autojunk=False)
+    out: list[tuple[str, str]] = []
+    last_index = len(new_contents) - 1
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                content, ending = old_lines[i1 + offset]
+                j = j1 + offset
+                if j == last_index and not new_has_trailing:
+                    ending = ""
+                elif not ending:
+                    # A former last line with no newline now has lines after
+                    # it; separate them instead of merging two lines.
+                    ending = preferred
+                out.append((content, ending))
+            continue
+        for j in range(j1, j2):
+            index = i1 + (j - j1)
+            if i1 <= index < i2 and old_lines[index][1]:
+                ending = old_lines[index][1]
+            elif j == last_index and not new_has_trailing:
+                ending = ""
+            else:
+                ending = preferred
+            out.append((new_contents[j], ending))
+
+    if out:
+        content, ending = out[-1]
+        if new_has_trailing:
+            out[-1] = (content, ending or preferred)
+        else:
+            out[-1] = (content, "")
+    return "".join(content + ending for content, ending in out)
+
+
+def _apply_hunks(content: str, hunks: list[Hunk]) -> str:
+    """Apply hunks on LF-normalized text, keeping per-line endings intact."""
+    normalized = _normalize_newlines(content)
+    for hunk in hunks:
+        if hunk.at_eof:
+            before = hunk.before
+            if before == "":
+                if normalized and not normalized.endswith("\n"):
+                    normalized += "\n"
+                normalized = normalized + hunk.after
+                continue
+            if normalized.endswith(before + "\n"):
+                start = len(normalized) - len(before) - 1
+                if start == 0 or normalized[start - 1] == "\n":
+                    normalized = normalized[:start] + hunk.after + "\n"
+                    continue
+            if normalized.endswith(before):
+                start = len(normalized) - len(before)
+                if start == 0 or normalized[start - 1] == "\n":
+                    normalized = normalized[:start] + hunk.after
+                    continue
+            raise PatchError(
+                "'*** End of File' hunk does not match the end of the file."
+            )
+        try:
+            normalized = replace(normalized, hunk.before, hunk.after)
+        except ReplaceError as exc:
+            raise PatchError(str(exc)) from exc
+        except ValueError as exc:
+            raise PatchError(str(exc)) from exc
+    return _render_preserving_endings(content, normalized)
+
+
 def parse_patch(text: str) -> list[FileOp]:
     """Parse a patch envelope into a list of :class:`FileOp`.
 
@@ -135,6 +267,27 @@ def parse_patch(text: str) -> list[FileOp]:
     """
     raw = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = raw.split("\n")
+
+    # R5 (deepcode_security.patch_platform): accept the line-range XML patch block
+    # (``<original_code>`` + ``<code_lines_to_replace>path:a-b</...>`` +
+    # ``<patched_code>``) as an alternative to the apply_patch envelope.
+    if not any(ln.strip() == _BEGIN for ln in lines) and "<patched_code>" in raw:
+        from deepcode_security.patch_platform import parse_line_range_patch
+
+        parsed = parse_line_range_patch(raw)
+        if parsed.get("ok"):
+            p = parsed["patch"]
+            if not p.get("original"):
+                raise PatchError(
+                    "line-range patch needs <original_code> context for anchoring"
+                )
+            return [
+                FileOp(
+                    kind="update",
+                    path=p["file"],
+                    hunks=[Hunk(before=p["original"], after=p["patched"])],
+                )
+            ]
 
     # Tolerate leading/trailing chatter around the sentinels.
     try:
@@ -173,27 +326,41 @@ def parse_patch(text: str) -> list[FileOp]:
                 i += 1
             hunk_lines: list[tuple[str, str]] = []
             hunks: list[Hunk] = []
+            eof_seen = False
 
-            def _flush() -> None:
-                if hunk_lines:
-                    h = _hunk_from_lines(hunk_lines)
-                    if h is not None:
-                        hunks.append(h)
-
-            while i < n and not body[i].startswith("*** "):
+            while i < n and (
+                not body[i].startswith("*** ") or body[i].strip() == _EOF
+            ):
                 cur = body[i]
+                if cur.strip() == _EOF:
+                    if eof_seen:
+                        raise PatchError(
+                            f"update for {path!r} repeats '{_EOF}'."
+                        )
+                    _flush_hunk(hunk_lines, hunks)
+                    hunk_lines = []
+                    eof_seen = True
+                    i += 1
+                    continue
                 if cur.startswith("@@"):
-                    _flush()
+                    if eof_seen:
+                        raise PatchError(
+                            f"'{_EOF}' must end the last hunk of {path!r}."
+                        )
+                    _flush_hunk(hunk_lines, hunks)
                     hunk_lines = []
                     i += 1
                     continue
                 hunk_lines.append(_classify(cur))
                 i += 1
-            _flush()
+            _flush_hunk(hunk_lines, hunks)
             if not hunks:
                 raise PatchError(
                     f"update for {path!r} has no change hunks (only context?)."
                 )
+            if eof_seen:
+                last = hunks[-1]
+                hunks[-1] = Hunk(before=last.before, after=last.after, at_eof=True)
             ops.append(FileOp(kind="update", path=path, move_to=move_to, hunks=hunks))
             continue
 
@@ -282,14 +449,65 @@ class ApplyPatchTool(Tool):
             f"spans files or must land all-or-nothing.{scope}"
         )
 
+    @property
+    def timeout_s(self) -> float:
+        return _TOOL_TIMEOUT_S
+
     async def execute(self, **kwargs: Any) -> Any:
         patch_text = kwargs.get("patch", "")
         if not isinstance(patch_text, str) or not patch_text.strip():
             return "Error: patch is empty."
+        # R2 autofix_policy: honour the model's explicit escape hatches before
+        # parsing (``<NOT VULNERABLE>`` / ``<NO FIX POSSIBLE>``).
+        from core.autofix_policy import extract_fix
+
+        escape = extract_fix(patch_text).escape
+        if escape:
+            return f"No patch applied: the model declared {escape}."
+        # Phases 1–2 are parse + fuzzy match + disk IO: off the shared event
+        # loop, like the other file tools.
+        error, planned, displays, touched = await asyncio.to_thread(
+            self._plan_and_commit, patch_text
+        )
+        if error is not None:
+            return error
+
+        # -- Phase 3: diagnostics on every file we wrote. --
+        reports: list[str] = []
+        for target, content in planned.items():
+            if content is None:
+                continue
+            report = format_diagnostics(
+                await self._diagnostics(str(target)), source_path=str(target)
+            )
+            if report:
+                reports.append(f"{displays[target]}:\n{report}")
+        summary = f"Applied patch: {len(touched)} change(s) — " + ", ".join(touched)
+        if reports:
+            return summary + "\n\n" + "\n\n".join(reports)
+        return summary
+
+    def _plan_and_commit(
+        self, patch_text: str
+    ) -> tuple[
+        str | None,
+        dict[Path, str | None],
+        dict[Path, str],
+        list[str],
+    ]:
         try:
             ops = parse_patch(patch_text)
         except PatchError as exc:
-            return f"Error: {exc}"
+            return f"Error: {exc}", {}, {}, []
+
+        # R6 (deepcode_security.roboduck_agents): the PoV-fixing agent must not edit the
+        # fuzz harness itself — that is the fuzzer's contract, not the bug.
+        from deepcode_security.roboduck_agents import sanity_check_patch_path
+
+        for op in ops:
+            verdict = sanity_check_patch_path(op.path)
+            if not verdict["ok"]:
+                return f"Error: {verdict['reason']}", {}, {}, []
 
         # -- Phase 1: apply every op, in order, to an in-memory view of the --
         # -- files it touches (None = deleted); abort on the first problem. --
@@ -307,14 +525,22 @@ class ApplyPatchTool(Tool):
                 self._workspace, target, self._extra_roots
             ):
                 return (
-                    f"Error: refusing to touch a path outside the workspace: {op.path}."
+                    f"Error: refusing to touch a path outside the workspace: {op.path}.",
+                    {},
+                    {},
+                    [],
                 )
 
             if op.kind == "add":
                 if exists(target):
                     return (
-                        f"Error: cannot add {op.path}: it already exists. Use an "
-                        "Update File hunk to change it."
+                        (
+                            f"Error: cannot add {op.path}: it already exists. Use an "
+                            "Update File hunk to change it."
+                        ),
+                        {},
+                        {},
+                        [],
                     )
                 planned[target] = op.add_content or ""
                 displays[target] = op.path
@@ -322,7 +548,12 @@ class ApplyPatchTool(Tool):
 
             if op.kind == "delete":
                 if not exists(target):
-                    return f"Error: cannot delete {op.path}: file not found."
+                    return (
+                        f"Error: cannot delete {op.path}: file not found.",
+                        {},
+                        {},
+                        [],
+                    )
                 planned[target] = None
                 displays[target] = op.path
                 continue
@@ -330,30 +561,44 @@ class ApplyPatchTool(Tool):
             # update (optionally a move)
             if not exists(target):
                 return (
-                    f"Error: cannot update {op.path}: file not found. Use "
-                    "Add File to create it."
+                    (
+                        f"Error: cannot update {op.path}: file not found. Use "
+                        "Add File to create it."
+                    ),
+                    {},
+                    {},
+                    [],
                 )
             content = planned.get(target)
             if content is None:
                 try:
-                    content = target.read_text(encoding="utf-8")
+                    content = target.read_bytes().decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    return (
+                        f"Error: could not read {op.path} as UTF-8: {exc}",
+                        {},
+                        {},
+                        [],
+                    )
                 except OSError as exc:
-                    return f"Error: could not read {op.path}: {exc}"
-            for hunk in op.hunks:
-                try:
-                    content = replace(content, hunk.before, hunk.after)
-                except ReplaceError as exc:
-                    return f"Error: in {op.path}: {exc}"
-                except ValueError as exc:
-                    return f"Error: in {op.path}: {exc}"
+                    return f"Error: could not read {op.path}: {exc}", {}, {}, []
+            try:
+                content = _apply_hunks(content, op.hunks)
+            except PatchError as exc:
+                return f"Error: in {op.path}: {exc}", {}, {}, []
             if op.move_to:
                 dest = _resolve(self._workspace, op.move_to)
                 if not self._allow_outside_workspace and not _within(
                     self._workspace, dest, self._extra_roots
                 ):
                     return (
-                        f"Error: refusing to move {op.path} outside the "
-                        f"workspace: {op.move_to}."
+                        (
+                            f"Error: refusing to move {op.path} outside the "
+                            f"workspace: {op.move_to}."
+                        ),
+                        {},
+                        {},
+                        [],
                     )
                 # Set before the destination, so a move onto itself keeps it.
                 planned[target] = None
@@ -382,27 +627,29 @@ class ApplyPatchTool(Tool):
                     touched.append(f"{displays[target]} (deleted)")
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_text(content, encoding="utf-8")
+                    # Bytes, not text mode: text mode rewrites every line
+                    # ending to the platform default on the way out, undoing
+                    # the per-line preservation done above.
+                    target.write_bytes(content.encode("utf-8"))
                     touched.append(displays[target])
         except OSError as exc:
             failed = _restore(done)
             if failed:
                 names = ", ".join(displays[path] for path in failed)
                 return (
-                    f"Error: patch failed while writing: {exc}. These files "
-                    f"could not be restored: {names}"
+                    (
+                        f"Error: patch failed while writing: {exc}. These files "
+                        f"could not be restored: {names}"
+                    ),
+                    {},
+                    {},
+                    [],
                 )
-            return f"Error: patch not applied, nothing was changed: {exc}"
+            return (
+                f"Error: patch not applied, nothing was changed: {exc}",
+                {},
+                {},
+                [],
+            )
 
-        # -- Phase 3: diagnostics on every file we wrote. --
-        reports: list[str] = []
-        for target, content in planned.items():
-            if content is None:
-                continue
-            report = format_diagnostics(await self._diagnostics(str(target)))
-            if report:
-                reports.append(f"{displays[target]}:\n{report}")
-        summary = f"Applied patch: {len(touched)} change(s) — " + ", ".join(touched)
-        if reports:
-            return summary + "\n\n" + "\n\n".join(reports)
-        return summary
+        return None, planned, displays, touched

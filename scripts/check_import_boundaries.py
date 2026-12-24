@@ -190,6 +190,24 @@ def find_violations() -> list[str]:
                         f"{rel}: imports sqlite3 (app_server must not issue SQL directly)"
                     )
 
+    for path in _source_files(("core",)):
+        rel = path.relative_to(ROOT).as_posix()
+        source = path.read_text(encoding="utf-8", errors="ignore")
+        if "Compatibility shim; implementation lives in" in source[:300]:
+            continue
+        tree = ast.parse(source, filename=str(path))
+        for node in tree.body:
+            modules: list[str] = []
+            if isinstance(node, ast.Import):
+                modules = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                modules = [node.module]
+            for module in modules:
+                if _matches(module, "deepcode_security"):
+                    violations.append(
+                        f"{rel}: top-level import of {module} (core must load the security package lazily or not at all)"
+                    )
+
     for path in _source_files(RUNNER_CONSTRUCTION_SCAN):
         rel = path.relative_to(ROOT).as_posix()
         if rel in RUNNER_CONSTRUCTION_ALLOWED:

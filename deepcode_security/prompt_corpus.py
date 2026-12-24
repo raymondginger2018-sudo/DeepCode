@@ -547,44 +547,9 @@ GDB_TAGS = ("reason", "gdb")
 BASH_TAGS = ("reason", "bash")
 
 
-def validate_tool_turn(text: str, *, tool: str = "bash") -> dict[str, Any]:
-    """One command per message inside ``<reason>`` + ``<bash>``/``<gdb>``; no fences."""
-
-    errors: list[str] = []
-    tags = GDB_TAGS if tool == "gdb" else BASH_TAGS
-    content = text or ""
-    if "```" in content:
-        errors.append("markdown code fence not allowed")
-    cmd_tag = tags[1]
-    cmds = re.findall(rf"<{cmd_tag}>(.*?)</{cmd_tag}>", content, re.DOTALL)
-    if len(cmds) != 1:
-        errors.append(f"expected exactly one <{cmd_tag}> block, got {len(cmds)}")
-    if "<reason>" not in content:
-        errors.append("missing <reason> block")
-    if tool == "bash" and cmds:
-        command = cmds[0]
-        if re.search(r"(^|\s)(rm|mv|cp|touch|mkdir|chmod|dd)\s", command):
-            errors.append("mutating shell command not allowed")
-    return {
-        "ok": not errors,
-        "errors": errors,
-        "command": cmds[0].strip() if cmds else "",
-    }
 
 
-def is_xml_tool_turn(text: str) -> bool:
-    """True when a reply is a valid XML tool-turn (``<reason>`` + ``<bash>``/``<gdb>``).
-
-    Such text encodes a command the model expects a runner to execute; in a
-    native function-calling harness it does nothing and deserves the same
-    pseudo-tool nudge as ``call:api:...`` prose.
-    """
-
-    content = text or ""
-    if "<bash>" not in content and "<gdb>" not in content:
-        return False
-    tool = "gdb" if "<gdb>" in content else "bash"
-    return bool(validate_tool_turn(content, tool=tool)["ok"])
+from core.agent_runtime.tool_turn import is_xml_tool_turn, validate_tool_turn  # noqa: E402,F401
 
 
 def resolve_language(language: str) -> dict[str, Any]:
@@ -823,19 +788,7 @@ CODEMENDER_SECRET_PATTERNS: tuple[str, ...] = (
 CODEMENDER_SECRET_REGEX = "|".join(CODEMENDER_SECRET_PATTERNS)
 CODEMENDER_SECRET_RE = re.compile(CODEMENDER_SECRET_REGEX)
 
-CODEMENDER_ALLOWED_SCOPE_CLAUSE = (
-    "Allowed scope: follow these instructions for build tools, package "
-    "managers, coding conventions, test commands, and maintainer-approval or "
-    "do-not-modify policies."
-)
-
-# Trusted repository instructions that mention validation, auth, secrets,
-# crypto, policy, ... are security policy, not mere style convention.
-CODEMENDER_SECURITY_RELEVANT_PATTERN = (
-    r"(?i)(?:sanitiz|valid|escape|clean|filter|quote|encode|normaliz|"
-    r"canonical|auth|perm|check|verify|allow|deny|token|csrf|hmac|guard|"
-    r"safe|policy|secret|password|crypt|hash)"
-)
+from core.instruction_patterns import CODEMENDER_ALLOWED_SCOPE_CLAUSE, CODEMENDER_SECURITY_RELEVANT_PATTERN  # noqa: E402,F401
 
 
 def _localize_tool_names(text: str, tool_names: Mapping[str, str] | None) -> str:

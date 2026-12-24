@@ -17,7 +17,6 @@ Borrowed from ``aixcc-buttercup/seed-gen`` and ``aixcc-buttercup/program-model``
 
 from __future__ import annotations
 
-import difflib
 import hashlib
 import json
 import math
@@ -52,7 +51,7 @@ MAX_CONTEXT_ITERATIONS = 4
 MAX_CONTEXT_ITERATIONS_FULL = 8
 MAX_CONTEXT_ITERATIONS_DELTA = 6
 TARGET_FUNCTION_FUZZY_THRESHOLD = 50
-FUZZY_DEFAULT = 80
+from core.fuzzy_match import FUZZY_DEFAULT, fuzzy_ratio, fuzzy_rank  # noqa: E402,F401
 MAX_TYPE_DEFS = 5
 MAX_CALLERS_DEFAULT = 20
 MAX_CALLS_IN_BATCH = 10
@@ -74,10 +73,6 @@ SEEDGEN_TOOLS = (
 )
 
 
-def fuzzy_ratio(a: str, b: str) -> float:
-    """stdlib equivalent of rapidfuzz fuzz.ratio (0..100)."""
-
-    return difflib.SequenceMatcher(None, a or "", b or "").ratio() * 100.0
 
 
 # -- coverage-inverse softmax selector --------------------------------------
@@ -288,23 +283,6 @@ QUERY_FLAGS: dict[str, str] = {
 }
 
 
-def fuzzy_rank(
-    query: str,
-    names: Sequence[str],
-    *,
-    threshold: float = FUZZY_DEFAULT,
-    file_path_set: bool = False,
-) -> list[tuple[str, float]]:
-    """Fuzzy matches above threshold, descending; disabled when a file is set."""
-
-    if file_path_set:
-        return [(n, 100.0) for n in names if n == query]
-    scored = [(n, fuzzy_ratio(query, n)) for n in names]
-    return sorted(
-        ((n, round(s, 2)) for n, s in scored if s >= threshold),
-        key=lambda item: item[1],
-        reverse=True,
-    )
 
 
 def callsite_filter(callee: Mapping[str, Any], caller: Mapping[str, Any]) -> bool:
