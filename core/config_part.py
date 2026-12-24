@@ -28,6 +28,16 @@ Public API:
 
 from __future__ import annotations
 
+
+def _config_attr(name: str):
+    """Resolve a config helper through ``core.config`` so monkeypatches apply."""
+    import sys
+
+    mod = sys.modules.get("core.config")
+    if mod is not None and hasattr(mod, name):
+        return getattr(mod, name)
+    return globals()[name]
+
 try:
     from .config_common import (
         ConfigError,
@@ -119,11 +129,11 @@ def effective_config_layers(
     of the effective value. Consumed by the diagnostics snapshot, so the
     Desktop diagnostics page and its exported report carry it.
     """
-    base = _load_raw(home_config_path())
+    base = _load_raw(_config_attr("home_config_path")())
     project: dict[str, Any] = {}
     if workspace is not None:
         project = _project_runtime_layer(
-            _load_raw(project_config_path(workspace)), base=base
+            _load_raw(_config_attr("project_config_path")(workspace)), base=base
         )
     merged = _deep_merge(base, project)
 
@@ -182,7 +192,7 @@ def load_config_for_workspace(workspace: str | Path) -> DeepCodeConfig:
     Sessions from unrelated directories without global ``os.chdir()`` calls.
     """
 
-    sources = [home_config_path(), project_config_path(workspace)]
+    sources = [_config_attr("home_config_path")(), _config_attr("project_config_path")(workspace)]
     base = _load_raw(sources[0])
     project = _project_runtime_layer(_load_raw(sources[1]), base=base)
     from core.config_overlay import apply_env_overlay
