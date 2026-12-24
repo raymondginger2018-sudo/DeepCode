@@ -1,8 +1,8 @@
-from .router_mcp_server import cascade  # noqa: E402
+from .router_mcp_server_common import cascade  # noqa: E402
 from .router_mcp_tools import _force_route  # noqa: E402
 
 try:
-    from .router_mcp_server import (
+    from .router_mcp_server_common import (
         API_KEY,
         CHAN_THEORY_PATTERNS,
         CODE_PATTERNS,
@@ -706,7 +706,7 @@ def format_llm_output(result: dict, route_info: dict) -> str:
 
 
 try:
-    from .router_mcp_server import mcp
+    from .router_mcp_server_common import mcp
 except ImportError:
     from router_mcp_server import mcp
 
