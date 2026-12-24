@@ -372,11 +372,18 @@ def get_default_registry(auto_register: bool = True) -> InteractionRegistry:
         if auto_register:
             # Lazy import to avoid circular imports
             try:
-                from .plan_review import PlanReviewHandler
-                from .requirement_analysis import RequirementAnalysisHandler
+                import importlib
 
-                _default_registry.register(RequirementAnalysisHandler())
-                _default_registry.register(PlanReviewHandler())
+                plan_review = importlib.import_module(
+                    "workflows.interactions.plan_review"
+                )
+                requirement_analysis = importlib.import_module(
+                    "workflows.interactions.requirement_analysis"
+                )
+                _default_registry.register(
+                    requirement_analysis.RequirementAnalysisHandler()
+                )
+                _default_registry.register(plan_review.PlanReviewHandler())
             except ImportError as e:
                 logging.getLogger("workflow.interactions").warning(
                     f"Could not auto-register default handlers: {e}"

@@ -21,7 +21,7 @@ from core.plugins.domain import (
     PluginResourceReference,
     PluginValidationError,
 )
-from core.plugins.formats.claude_plugin import (
+from core.plugins.formats.claude_resources import (
     CLAUDE_MANIFEST_RESOURCE,
     DEFAULT_MCP_RESOURCE,
     read_claude_manifest,
@@ -361,7 +361,7 @@ def _reserved_env(name: str) -> bool:
 
 
 def _contained_resource(root: Path, value: str) -> str:
-    from core.plugins.formats.claude_plugin import _contained_resource as normalize
+    from core.plugins.formats.claude_resources import _contained_resource as normalize
 
     return normalize(root, value)
 

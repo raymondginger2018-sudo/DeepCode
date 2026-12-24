@@ -11,6 +11,14 @@ It never imports plugin code, executes hooks, or starts MCP servers.
 
 from __future__ import annotations
 
+from core.plugins.formats.claude_resources import (
+    CLAUDE_MANIFEST_RESOURCE,
+    DEFAULT_MCP_RESOURCE,
+    _contained_resource,
+    _unique_object,
+    read_claude_manifest,
+)
+
 import json
 import re
 from pathlib import Path
@@ -29,12 +37,10 @@ from core.plugins.domain import (
 from core.plugins.formats.agent_plugins_v1 import validate_plugin_name
 
 CLAUDE_PLUGIN_SCHEMA = "claude-code-plugin/1"
-CLAUDE_MANIFEST_RESOURCE = PluginResourceReference(".claude-plugin/plugin.json")
 DEFAULT_COMMANDS_RESOURCE = PluginResourceReference("commands")
 DEFAULT_AGENTS_RESOURCE = PluginResourceReference("agents")
 DEFAULT_SKILLS_RESOURCE = PluginResourceReference("skills")
 DEFAULT_HOOKS_RESOURCE = PluginResourceReference("hooks/hooks.json")
-DEFAULT_MCP_RESOURCE = PluginResourceReference(".mcp.json")
 MAX_COMPONENT_FILE_BYTES = 256 * 1024
 MAX_COMPONENT_ITEMS = 1000
 
@@ -55,7 +61,6 @@ _KNOWN_FIELDS = frozenset(
         "mcpServers",
     }
 )
-_UNSAFE_PATH_PART = re.compile(r"^(?:\.{1,2}|)$")
 
 
 class ClaudePluginAdapter:
@@ -128,31 +133,6 @@ class ClaudePluginAdapter:
         return tuple(components)
 
 
-def read_claude_manifest(root: Path) -> dict[str, Any]:
-    """Read the Claude manifest with duplicate-key detection."""
-
-    path = root / CLAUDE_MANIFEST_RESOURCE.value
-    try:
-        resolved = path.resolve(strict=True)
-        resolved.relative_to(root)
-        payload = resolved.read_bytes()
-    except (OSError, ValueError) as exc:
-        raise PluginValidationError(
-            f".claude-plugin/plugin.json is unavailable or outside the plugin root: {exc}"
-        ) from exc
-    try:
-        raw = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique_object)
-    except UnicodeDecodeError as exc:
-        raise PluginValidationError(
-            "Claude plugin manifest must be UTF-8 text"
-        ) from exc
-    except json.JSONDecodeError as exc:
-        raise PluginValidationError(f"Invalid Claude plugin manifest: {exc}") from exc
-    if not isinstance(raw, dict):
-        raise PluginValidationError(
-            "Claude plugin manifest must contain a JSON object"
-        )
-    return raw
 
 
 def _markdown_component(
@@ -419,21 +399,6 @@ def _safe_default(
     return [(path, default.value)], None
 
 
-def _contained_resource(root: Path, value: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError("path must be a non-empty string")
-    cleaned = value.strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    parts = [part for part in cleaned.split("/") if part]
-    if not parts or any(_UNSAFE_PATH_PART.match(part) for part in parts):
-        raise ValueError("path must be relative to the plugin root")
-    candidate = root.joinpath(*parts)
-    try:
-        candidate.resolve(strict=False).relative_to(root.resolve(strict=True))
-    except (OSError, ValueError) as exc:
-        raise ValueError("path escapes the plugin root") from exc
-    return "/".join(parts)
 
 
 def _count_markdown(path: Path, root: Path) -> int:
@@ -577,13 +542,6 @@ def _keywords(raw: dict[str, Any]) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    value: dict[str, Any] = {}
-    for key, item in pairs:
-        if key in value:
-            raise PluginValidationError(f"Duplicate key in plugin manifest: {key}")
-        value[key] = item
-    return value
 
 
 __all__ = [
