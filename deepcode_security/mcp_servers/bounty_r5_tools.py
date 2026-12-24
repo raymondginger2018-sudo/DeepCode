@@ -5,7 +5,7 @@ the bottom of that file). All five R5 modules are exposed as JSON-in /
 JSON-out tools:
 
 * ``deepcode_security.fuzzing_infra``      -> ``bounty_fuzzing_infra``
-* ``core.patch_platform``     -> ``bounty_patch_platform``
+* ``deepcode_security.patch_platform``     -> ``bounty_patch_platform``
 * ``core.code_intel_modules`` -> ``bounty_code_intel``
 * ``deepcode_security.fuzz_agent_loop``    -> ``bounty_fuzz_agent_loop``
 * ``deepcode_security.artiphishell_tools`` -> ``bounty_artiphishell``
@@ -56,7 +56,7 @@ from deepcode_security.fuzzing_infra import (
     resolve_settings,
     weighted_harness_choice,
 )
-from core.patch_platform import (
+from deepcode_security.patch_platform import (
     PatchPool,
     check_patch_ladder,
     choose_best_action,

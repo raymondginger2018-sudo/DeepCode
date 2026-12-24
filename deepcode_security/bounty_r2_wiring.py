@@ -38,7 +38,7 @@ from core.cost_model import (
 from deepcode_security.llm_egress import sanitize_egress, scan_egress, scrub_secrets
 from deepcode_security.llm_key_policy import LLMKeyPolicy
 from deepcode_security.prompt_guards import ANTI_PATCH_HACK_CLAUSE, ATTRIBUTION_RULES
-from core.review_protocol import deterministic_dedupe
+from deepcode_security.review_protocol import deterministic_dedupe
 from core.safe_read import MAX_FILE_BYTES
 from core.sandbox_evidence import (
     ENV_FAILURE,

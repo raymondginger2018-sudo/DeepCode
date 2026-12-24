@@ -503,8 +503,8 @@ CREATE TABLE IF NOT EXISTS encoders (
 """
 
 SUBMITTABLE_STATUSES = ("accepted", "passed")
-SUBMISSION_FAILED = "failed"  # mirrors core.patch_platform.SUBMISSION_FAILED
-SUBMISSION_ERRORED = "errored"  # mirrors core.patch_platform.SUBMISSION_ERRORED
+SUBMISSION_FAILED = "failed"  # mirrors deepcode_security.patch_platform.SUBMISSION_FAILED
+SUBMISSION_ERRORED = "errored"  # mirrors deepcode_security.patch_platform.SUBMISSION_ERRORED
 
 
 def maybe_update_bundle(

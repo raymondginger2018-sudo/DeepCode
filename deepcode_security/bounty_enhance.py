@@ -38,7 +38,7 @@ from deepcode_security.coverage_ledger import (
 )
 from deepcode_security.evidence_tiers import TIER_INTENT, VERDICT_FIELDS
 from deepcode_security.findings_schema import has_visible_content, normalize_severity
-from core.independent_verifier import (
+from deepcode_security.independent_verifier import (
     DEFAULT_ROLE_BUDGETS,
     TIER_0_STRUCTURAL,
     TIER_1_MICRO,
@@ -1311,7 +1311,7 @@ def verifier_input(
 ) -> dict[str, Any]:
     """Build the independent-verifier input (finder prose stripped)."""
 
-    from core.independent_verifier import prepare_verifier_input
+    from deepcode_security.independent_verifier import prepare_verifier_input
 
     ensure_tables(conn)
     data = _finding_dict(conn, finding_id)
@@ -1368,7 +1368,7 @@ def apply_verifier_verdict(
     """Normalise a verifier reply and apply it to the ledger finding."""
 
     from deepcode_security.bounty_evidence import record_occurrence
-    from core.independent_verifier import parse_verifier_verdict, verdict_to_status
+    from deepcode_security.independent_verifier import parse_verifier_verdict, verdict_to_status
 
     ensure_tables(conn)
     data = _finding_dict(conn, finding_id)
@@ -1418,7 +1418,7 @@ def tiered_verify(
 ) -> dict[str, Any]:
     """Record tiered reproduction (Tier 0-3); only Tier 3 can verify."""
 
-    from core.independent_verifier import tiered_reproduction
+    from deepcode_security.independent_verifier import tiered_reproduction
 
     ensure_tables(conn)
     data = _finding_dict(conn, finding_id)
@@ -1492,7 +1492,7 @@ def patch_gate_finding(
 ) -> dict[str, Any]:
     """Evaluate the three-gate patch verification and persist its status."""
 
-    from core.independent_verifier import patch_gate, patch_status
+    from deepcode_security.independent_verifier import patch_gate, patch_status
 
     ensure_tables(conn)
     data = _finding_dict(conn, finding_id)
