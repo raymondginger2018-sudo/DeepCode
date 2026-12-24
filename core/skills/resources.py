@@ -13,7 +13,7 @@ from core.skills.models import (
     SkillResourceId,
     SkillScope,
 )
-from core.skills.provider import SkillSearchMatch
+from core.skills.types import SkillSearchMatch
 
 MAX_SKILL_RESOURCE_BYTES = 1024 * 1024
 MAX_SKILL_SEARCH_FILES = 256

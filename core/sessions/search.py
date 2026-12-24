@@ -9,11 +9,22 @@ when the index is unavailable or cannot answer the query.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from core.sessions.models import Session
-    from core.sessions.store import SessionStore
+
+
+class SessionStore(Protocol):
+    """Minimal store surface needed by the search helpers."""
+
+    _disk_session_ids: Any
+    _index: Any
+    _lock: Any
+
+    def _ensure_reconciled(self) -> None: ...
+
+    def get_session(self, session_id: str) -> "Session | None": ...
 
 MAX_SEARCH_BODY_CHARS = 64_000
 MAX_SEARCH_MESSAGE_CHARS = 8_000

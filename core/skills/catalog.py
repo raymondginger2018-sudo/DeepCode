@@ -27,7 +27,7 @@ from core.skills.models import (
     SkillStatus,
     SkillValidationError,
 )
-from core.skills.provider import (
+from core.skills.types import (
     SkillListQuery,
     SkillReadRequest,
     SkillReadResult,

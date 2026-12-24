@@ -10,7 +10,7 @@ from core.domain.turn import Turn
 from core.domain.message_provenance import ClientSurface, TurnInputSource
 
 if TYPE_CHECKING:
-    from core.application.turn_service import TurnSnapshot
+    from core.application.turn_queries import TurnSnapshot
     from core.events import Event
 
 
