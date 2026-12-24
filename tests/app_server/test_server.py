@@ -1048,10 +1048,8 @@ def test_connection_and_model_protocol_is_shared_secret_safe_state(
     assert canonical.metadata["context_window"] is None
 
 import sys as _sys
-try:
-    from . import test_server_part2 as _part_mod
-except ImportError:
-    import test_server_part2 as _part_mod
-for _k, _v in list(globals().items()):
-    if _k not in _part_mod.__dict__:
-        _part_mod.__dict__[_k] = _v
+for _mname, _mod in list(_sys.modules.items()):
+    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
+        for _k, _v in list(globals().items()):
+            if _k not in _mod.__dict__:
+                _mod.__dict__[_k] = _v

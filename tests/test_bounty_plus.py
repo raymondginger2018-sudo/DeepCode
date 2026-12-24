@@ -10,7 +10,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from core.mcp_servers import bounty_plus as bp
+from deepcode_security.mcp_servers import bounty_plus as bp
 
 ROOT = Path(__file__).resolve().parents[1]
 

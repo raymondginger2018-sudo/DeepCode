@@ -1057,10 +1057,8 @@ if __name__ == "__main__":
     import_module("tools.pdf_downloader_server").run()
 
 import sys as _sys
-try:
-    from . import pdf_downloader_part as _part_mod
-except ImportError:
-    import pdf_downloader_part as _part_mod
-for _k, _v in list(globals().items()):
-    if _k not in _part_mod.__dict__:
-        _part_mod.__dict__[_k] = _v
+for _mname, _mod in list(_sys.modules.items()):
+    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
+        for _k, _v in list(globals().items()):
+            if _k not in _mod.__dict__:
+                _mod.__dict__[_k] = _v

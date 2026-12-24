@@ -2,13 +2,5 @@
 # Lower it or remove the entry when splitting a file. Deliberately
 # raising it requires this command and a reviewable diff.
 #   python scripts/check_file_sizes.py --write-allowlist
-tests/test_tui.py  # 3131
 deepcode_security/mcp_servers/bounty_mcp.py  # 3060 [moved from core/mcp_servers; pre-existing debt]
 core/agent_runtime/runner.py  # 1891
-.deepcode/skills/deepcode-workflow/workflow_server.py  # 1876 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]
-deepcode_security/mcp_servers/router_mcp_server.py  # 1876 [moved from core/mcp_servers; pre-existing debt]
-deepcode_security/bounty_enhance.py  # 1788 [moved from core/mcp_servers; pre-existing debt]
-core/persistence/migrations.py  # 1663
-.deepcode/skills/token-saver/token_saver_server.py  # 1489 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]
-deepcode_security/mcp_servers/bounty_plus.py  # 1287 [moved from core/mcp_servers; pre-existing debt]
-core/mcp_servers/token_saver_mcp_server.py  # 1251 [2026-10-18: HEAD 版 1005 行合规，ruff-format 强制重排长行后 1248（无新增逻辑），先记录后拆]

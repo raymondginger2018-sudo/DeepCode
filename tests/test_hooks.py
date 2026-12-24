@@ -1120,10 +1120,8 @@ def test_priority_overrides_declaration_order_for_blocks(tmp_path):
 # -- Claude settings sources, Notification, ask, and model-backed hooks -----
 
 import sys as _sys
-try:
-    from . import test_hooks_part2 as _part_mod
-except ImportError:
-    import test_hooks_part2 as _part_mod
-for _k, _v in list(globals().items()):
-    if _k not in _part_mod.__dict__:
-        _part_mod.__dict__[_k] = _v
+for _mname, _mod in list(_sys.modules.items()):
+    if _mname == __name__ or _mname.startswith(__name__ + "_part"):
+        for _k, _v in list(globals().items()):
+            if _k not in _mod.__dict__:
+                _mod.__dict__[_k] = _v
