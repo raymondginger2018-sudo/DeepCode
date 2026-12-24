@@ -260,6 +260,27 @@ def test_a_restart_that_keeps_the_old_version_says_why(running_service, monkeypa
         _connect_starting(running_service)
 
 
+def test_restarting_an_older_service_preserves_its_port(tmp_path, monkeypatch):
+    import cli.service_cli as service_cli
+
+    called = {}
+
+    def restart(files, **kwargs):
+        called.update(kwargs)
+
+    monkeypatch.setattr(service_cli, "restart_service", restart)
+    files = ServiceFiles(tmp_path / "state.sqlite3")
+    record = ServiceRecord(
+        "a" * 32, str(files.database), 1, 4123, version="0.0.1"
+    )
+    status = {"activeTurns": 0, "queuedTurns": 0, "terminals": 0}
+    asyncio.run(
+        NativeRpcClient(files)._restart_older_service(record, status, allowed=True)
+    )
+    assert called["previous_port"] == 4123
+    assert called["port"] is None
+
+
 @pytest.mark.parametrize("work", ["activeTurns", "queuedTurns", "terminals"])
 def test_an_older_service_with_work_in_progress_is_not_restarted(
     tmp_path, monkeypatch, work

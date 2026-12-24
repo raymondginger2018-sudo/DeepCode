@@ -13,6 +13,8 @@ from core.loop import side_query as side
 def memory_workspace(tmp_path, monkeypatch):
     """A workspace with a pointer index and one topic note."""
     monkeypatch.delenv("DEEPCODE_MEMORY_SIDE_QUERY", raising=False)
+    monkeypatch.delenv("DEEPCODE_MEMORY_LEXICAL", raising=False)
+    monkeypatch.delenv("DEEPCODE_MEMORY_AUTOCAPTURE", raising=False)
     root = tmp_path / ".deepcode" / "memory"
     root.mkdir(parents=True)
     (root / "MEMORY.md").write_text(
@@ -34,16 +36,27 @@ def test_the_side_query_is_on_unless_switched_off(monkeypatch):
         assert side.side_query_enabled() is False
 
 
-def test_a_workspace_without_a_memory_folder_gets_no_hooks(tmp_path, monkeypatch):
+def test_a_workspace_without_memory_recalls_nothing_but_can_capture(
+    tmp_path, monkeypatch
+):
     monkeypatch.delenv("DEEPCODE_MEMORY_SIDE_QUERY", raising=False)
 
+    # Nothing to recall, but an explicit "remember ..." may create the folder.
     assert side.memory_selector_for(str(tmp_path)) is None
-    assert side.memory_extractor_for(str(tmp_path)) is None
+    assert side.memory_extractor_for(str(tmp_path)) is not None
 
 
-def test_switching_off_removes_both_hooks(memory_workspace, monkeypatch):
+def test_switching_off_the_side_model_keeps_the_deterministic_loop(
+    memory_workspace, monkeypatch
+):
     monkeypatch.setenv("DEEPCODE_MEMORY_SIDE_QUERY", "0")
 
+    # Lexical recall and explicit capture do not call a model, so they stay.
+    assert side.memory_selector_for(str(memory_workspace)) is not None
+    assert side.memory_extractor_for(str(memory_workspace)) is not None
+
+    monkeypatch.setenv("DEEPCODE_MEMORY_LEXICAL", "0")
+    monkeypatch.setenv("DEEPCODE_MEMORY_AUTOCAPTURE", "0")
     assert side.memory_selector_for(str(memory_workspace)) is None
     assert side.memory_extractor_for(str(memory_workspace)) is None
 
@@ -87,6 +100,59 @@ async def test_a_failing_side_query_degrades_to_no_injection(memory_workspace):
     assert selector is not None
 
     assert await selector("anything") is None
+
+
+@pytest.mark.asyncio
+async def test_a_disabled_note_is_neither_selected_nor_injected(memory_workspace):
+    from core.harness.memory_lifecycle import render_frontmatter
+    from core.loop.memory_selector import scan_memory_headers
+
+    root = memory_workspace / ".deepcode" / "memory"
+    (root / "disabled.md").write_text(
+        render_frontmatter({"disabled": True}, "secret disabled fact"),
+        encoding="utf-8",
+    )
+    assert "disabled.md" not in {
+        header.name for header in scan_memory_headers(root)
+    }
+
+    async def fake(system: str, user: str):
+        return json.dumps({"selected_memories": ["disabled.md", "windows-paths.md"]})
+
+    selector = side.memory_selector_for(str(memory_workspace), side_query=fake)
+    assert selector is not None
+    rendered = await selector("path assertion")
+
+    assert rendered is not None
+    assert "windows-paths" in rendered.lower()
+    assert "secret disabled fact" not in rendered
+    assert "disabled.md" not in rendered
+
+
+@pytest.mark.asyncio
+async def test_injected_note_bodies_strip_frontmatter(memory_workspace):
+    from core.harness.memory_lifecycle import render_frontmatter
+
+    root = memory_workspace / ".deepcode" / "memory"
+    (root / "notes.md").write_text(
+        render_frontmatter(
+            {"ttl_days": 30, "importance": 4}, "visible body text"
+        ),
+        encoding="utf-8",
+    )
+
+    async def fake(system: str, user: str):
+        return json.dumps({"selected_memories": ["notes.md"]})
+
+    selector = side.memory_selector_for(str(memory_workspace), side_query=fake)
+    assert selector is not None
+    rendered = await selector("tell me")
+
+    assert rendered is not None
+    assert "visible body text" in rendered
+    assert "ttl_days" not in rendered
+    assert "importance" not in rendered
+    assert "---" not in rendered
 
 
 @pytest.mark.asyncio

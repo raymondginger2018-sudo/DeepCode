@@ -1,0 +1,37 @@
+{
+  "//": "DEEPCODE docker sandbox seccomp profile (2026-12-21). Default allow; deny syscalls used for container escape, cross-process memory access and kernel module loading. Mirrors the hardening idea in openai/codex-security docker/codex-security-seccomp.json (Apache-2.0).",
+  "defaultAction": "SCMP_ACT_ALLOW",
+  "architectures": ["SCMP_ARCH_X86_64", "SCMP_ARCH_AARCH64"],
+  "syscalls": [
+    {
+      "names": [
+        "ptrace",
+        "process_vm_readv",
+        "process_vm_writev",
+        "kcmp",
+        "userfaultfd",
+        "perf_event_open",
+        "bpf",
+        "mount",
+        "umount2",
+        "pivot_root",
+        "chroot",
+        "unshare",
+        "setns",
+        "kexec_load",
+        "kexec_file_load",
+        "init_module",
+        "finit_module",
+        "delete_module",
+        "reboot",
+        "swapon",
+        "swapoff",
+        "acct",
+        "open_by_handle_at",
+        "name_to_handle_at",
+        "personality"
+      ],
+      "action": "SCMP_ACT_ERRNO"
+    }
+  ]
+}

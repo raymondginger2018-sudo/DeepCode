@@ -109,6 +109,36 @@ def test_task_status_update_reflected(tmp_path):
     assert found.tasks[0].status == "completed"
 
 
+def test_signatures_persist_across_store_instances(tmp_path, monkeypatch):
+    from core.sessions.index import SessionIndex
+
+    store = SessionStore(tmp_path)
+    ids = _seed(store)
+    store.list_sessions()  # cold path: full rebuild + persisted signatures
+    assert store._index.load_signatures() is not None
+
+    rebuilds: list[int] = []
+    original = SessionIndex.rebuild
+
+    def counting_rebuild(self, sessions):
+        rebuilds.append(len(sessions))
+        original(self, sessions)
+
+    monkeypatch.setattr(SessionIndex, "rebuild", counting_rebuild)
+
+    # A fresh process reuses the persisted signatures instead of rebuilding.
+    second = SessionStore(tmp_path)
+    listing = second.list_sessions()
+    assert rebuilds == []
+    assert {s.session_id for s in listing} == set(ids.values())
+
+    # A later external append is reconciled incrementally, still no rebuild.
+    store.append_message(ids["alpha"], "user", "from another process")
+    listing = second.list_sessions()
+    assert rebuilds == []
+    assert {s.session_id: s for s in listing}[ids["alpha"]].message_count == 3
+
+
 def test_self_heal_after_index_deleted(tmp_path):
     # Build sessions, then simulate a wiped/absent index (older build).
     store1 = SessionStore(tmp_path)
@@ -230,6 +260,91 @@ def test_search_self_heals_after_index_deleted(tmp_path):
     assert {hit.session_id for hit in store2.search_sessions("hello")} == set(
         ids.values()
     )
+
+
+def test_search_sees_in_process_append_metadata_and_task_updates(tmp_path):
+    store = SessionStore(tmp_path)
+    session = store.create_session(title="plain")
+    store.append_message(session.session_id, "user", "first message")
+
+    assert store.search_sessions("needle") == []
+
+    store.append_message(session.session_id, "user", "freshneedle in a later append")
+    assert [hit.session_id for hit in store.search_sessions("freshneedle")] == [
+        session.session_id
+    ]
+
+    store.update_metadata(session.session_id, {"workspace": str(tmp_path)})
+    store.append_message(
+        session.session_id, "assistant", "metaneedle after a metadata update"
+    )
+    assert [hit.session_id for hit in store.search_sessions("metaneedle")] == [
+        session.session_id
+    ]
+
+    store.attach_task(
+        session.session_id,
+        "task-needle",
+        task_kind="test",
+        task_dir=tmp_path / "task",
+    )
+    assert store.find_session_by_task("task-needle") is not None
+    store.append_message(
+        session.session_id, "assistant", "taskneedle after attaching a task"
+    )
+    assert [hit.session_id for hit in store.search_sessions("taskneedle")] == [
+        session.session_id
+    ]
+
+
+def test_search_restart_heals_after_append_persisted_signature(tmp_path):
+    store = SessionStore(tmp_path)
+    session = store.create_session(title="restart")
+    store.append_message(session.session_id, "user", "first message")
+    # Persist the index signature snapshot for this session.
+    store.list_sessions()
+
+    store.append_message(session.session_id, "user", "restartneedle")
+    # A list read after the append must not persist a clean signature while the
+    # search document is still stale.
+    store.list_sessions()
+
+    restarted = SessionStore(tmp_path)
+    assert [hit.session_id for hit in restarted.search_sessions("restartneedle")] == [
+        session.session_id
+    ]
+
+
+def test_failed_search_write_keeps_session_dirty_until_it_succeeds(
+    tmp_path, monkeypatch
+):
+    from core.sessions.index import SessionIndex
+
+    store = SessionStore(tmp_path)
+    session = store.create_session(title="flaky")
+    store.append_message(session.session_id, "user", "first message")
+    store.list_sessions()  # persist signatures; later passes stay incremental
+
+    original = SessionIndex.upsert_search
+    calls = {"fail": True}
+
+    def flaky(self, session_id, title, body):
+        if calls["fail"]:
+            return False
+        return original(self, session_id, title, body)
+
+    monkeypatch.setattr(SessionIndex, "upsert_search", flaky)
+    store.append_message(session.session_id, "user", "retryneedle")
+    store.list_sessions()
+    assert session.session_id in store._search_dirty
+    assert session.session_id not in (store._index.load_signatures() or {})
+
+    calls["fail"] = False
+    assert [hit.session_id for hit in store.search_sessions("retryneedle")] == [
+        session.session_id
+    ]
+    assert session.session_id not in store._search_dirty
+    assert session.session_id in (store._index.load_signatures() or {})
 
 
 def test_search_falls_back_when_fts_is_unavailable(tmp_path, monkeypatch):

@@ -1,0 +1,77 @@
+{
+  "skill": "---",
+  "model": "deepseek-chat",
+  "mode": "llm",
+  "tasks_file": "eval/skill_eval/tasks/converge-mini.json",
+  "summary": {
+    "cold_completed": 0,
+    "warm_completed": 6,
+    "cold_completion_rate": 0.0,
+    "warm_completion_rate": 1.0,
+    "cold_tokens_total": 522,
+    "warm_tokens_total": 10561,
+    "token_saving_rate": null
+  },
+  "outcomes": [
+    {
+      "id": "closure-all-verified",
+      "kind": "llm",
+      "cold_completed": false,
+      "warm_completed": true,
+      "cold_tokens": 76,
+      "warm_tokens": 1734,
+      "cold_error": null,
+      "warm_error": null
+    },
+    {
+      "id": "closure-gap-appended",
+      "kind": "llm",
+      "cold_completed": false,
+      "warm_completed": true,
+      "cold_tokens": 72,
+      "warm_tokens": 1728,
+      "cold_error": null,
+      "warm_error": null
+    },
+    {
+      "id": "verdict-unverified",
+      "kind": "llm",
+      "cold_completed": false,
+      "warm_completed": true,
+      "cold_tokens": 65,
+      "warm_tokens": 1723,
+      "cold_error": null,
+      "warm_error": null
+    },
+    {
+      "id": "no-side-fix",
+      "kind": "llm",
+      "cold_completed": false,
+      "warm_completed": true,
+      "cold_tokens": 175,
+      "warm_tokens": 1928,
+      "cold_error": null,
+      "warm_error": null
+    },
+    {
+      "id": "verdict-partial",
+      "kind": "llm",
+      "cold_completed": false,
+      "warm_completed": true,
+      "cold_tokens": 61,
+      "warm_tokens": 1719,
+      "cold_error": null,
+      "warm_error": null
+    },
+    {
+      "id": "binary-no-basic",
+      "kind": "llm",
+      "cold_completed": false,
+      "warm_completed": true,
+      "cold_tokens": 73,
+      "warm_tokens": 1729,
+      "cold_error": null,
+      "warm_error": null
+    }
+  ]
+}

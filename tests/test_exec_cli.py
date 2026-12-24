@@ -161,10 +161,12 @@ def test_exec_verbose_keeps_summary_and_provider_trace_separate(
     )
 
     assert rc == 0
-    output = capsys.readouterr().out
-    assert "Checked the constraints." in output
-    assert "provider reasoning details" in output
-    assert "Provider trace detail." in output
+    captured = capsys.readouterr()
+    # Progress and reasoning are stderr; the answer is stdout (P0-2).
+    assert "Checked the constraints." in captured.err
+    assert "provider reasoning details" in captured.err
+    assert "Provider trace detail." in captured.err
+    assert captured.out.strip() == "all done"
 
 
 def test_exec_summary_hides_reasoning_but_keeps_final_answer(
@@ -295,4 +297,39 @@ def test_exec_marks_a_refused_call_apart_from_a_failed_one(capsys):
             TranscriptMode.NORMAL,
         )
 
-    assert capsys.readouterr().out.split() == ["⊘", "bash", "✗", "bash", "✓", "bash"]
+    assert capsys.readouterr().err.split() == ["⊘", "bash", "✗", "bash", "✓", "bash"]
+
+
+def test_exec_json_events_v2_emits_a_closed_lifecycle(tmp_path, monkeypatch, capsys):
+    provider = _ScriptedProvider(
+        [LLMResponse(content="all done", finish_reason="stop")]
+    )
+    _patch(monkeypatch, provider)
+
+    rc = exec_cli.main(
+        [
+            "--workspace",
+            str(tmp_path),
+            "--trust",
+            "--json-events",
+            "v2",
+            "say hello",
+        ]
+    )
+
+    assert rc == 0
+    payloads = [
+        json.loads(line)
+        for line in capsys.readouterr().out.splitlines()
+        if line.strip()
+    ]
+    types = [payload["type"] for payload in payloads]
+    assert types[0] == "thread.started"
+    assert types[1] == "turn.started"
+    assert types[-1] == "turn.completed"
+    assert payloads[-1]["finalText"] == "all done"
+    assert isinstance(payloads[-1]["usage"], dict)
+    thread_ids = {payload["threadId"] for payload in payloads}
+    turn_ids = {payload["turnId"] for payload in payloads}
+    assert len(thread_ids) == 1
+    assert len(turn_ids) == 1

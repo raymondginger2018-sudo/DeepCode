@@ -54,3 +54,8 @@ def test_requests_that_wait_on_a_model_or_process_get_their_own_budget():
     assert timeouts.request_timeout("thread/context/compact") == 600.0
     # An MCP server may be configured to take up to 300s to start.
     assert timeouts.request_timeout("mcp/probe") > 300.0
+    # One-shot MCP calls start a server too, so they share that budget.
+    for method in ("mcp/describe", "mcp/prompt/get", "mcp/resource/read"):
+        assert timeouts.request_timeout(method) == timeouts.request_timeout(
+            "mcp/probe"
+        )

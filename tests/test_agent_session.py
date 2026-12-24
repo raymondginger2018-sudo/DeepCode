@@ -512,7 +512,9 @@ async def test_nonzero_bash_exit_emits_failed_tool_completion(tmp_path):
     tool_message = next(
         message for message in session.history if message.get("role") == "tool"
     )
-    assert tool_message["content"].startswith("[exit 9]")
+    assert tool_message["content"].startswith("<<<BEGIN_TOOL_RESULT>>> [bash]")
+    assert "[exit 9]" in tool_message["content"]
+    assert tool_message["content"].endswith("<<<END_TOOL_RESULT>>>")
 
 
 @pytest.mark.asyncio
@@ -612,6 +614,128 @@ async def test_successful_update_plan_emits_structured_plan_state():
     ]
     assert _types(events).index("tool_started") < _types(events).index("plan_updated")
     assert _types(events).index("plan_updated") < _types(events).index("tool_completed")
+
+
+@pytest.mark.asyncio
+async def test_plan_alias_projects_and_clears_structured_plan_state():
+    from types import SimpleNamespace
+
+    from core.events.session import _EventEmittingHook
+
+    emitted = []
+    hook = _EventEmittingHook(emitted.append)
+    call = ToolCallRequest(
+        id="plan-1",
+        name="plan",
+        arguments={
+            "plan": [
+                {"step": "Inspect", "status": "done"},
+                {"step": "Patch", "status": "in-progress"},
+            ]
+        },
+    )
+    context = SimpleNamespace(
+        tool_calls=[call],
+        tool_results=["Plan updated (1/2 done)"],
+        tool_events=[{}],
+    )
+    await hook.after_iteration(context)
+    plan = next(
+        message for message in emitted if isinstance(message, PlanUpdated)
+    )
+    assert [item.status for item in plan.plan] == [
+        PlanStepStatus.COMPLETED,
+        PlanStepStatus.IN_PROGRESS,
+    ]
+
+    emitted.clear()
+    clear_call = ToolCallRequest(
+        id="plan-2", name="update_plan", arguments={"plan": []}
+    )
+    clear_context = SimpleNamespace(
+        tool_calls=[clear_call],
+        tool_results=["Plan cleared"],
+        tool_events=[{}],
+    )
+    await hook.after_iteration(clear_context)
+    cleared = next(
+        message for message in emitted if isinstance(message, PlanUpdated)
+    )
+    assert cleared.plan == ()
+
+
+def test_load_history_restores_the_latest_plan_and_clears_on_empty():
+    import json
+
+    tools = _tools_with_plan()
+    plan_tool = tools.get("update_plan")
+    session = AgentSession(ScriptedProvider([]), tools, model="fake-model")
+    session.load_history(
+        [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "p1",
+                        "type": "function",
+                        "function": {
+                            "name": "update_plan",
+                            "arguments": json.dumps(
+                                {"plan": [{"step": "old", "status": "in_progress"}]}
+                            ),
+                        },
+                    }
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "p2",
+                        "type": "function",
+                        "function": {
+                            "name": "plan",
+                            "arguments": json.dumps(
+                                {
+                                    "plan": [
+                                        {"step": "new", "status": "completed"},
+                                        {"step": "next", "status": "in_progress"},
+                                    ]
+                                }
+                            ),
+                        },
+                    }
+                ],
+            },
+        ]
+    )
+    assert plan_tool.plan == [
+        {"step": "new", "status": "completed"},
+        {"step": "next", "status": "in_progress"},
+    ]
+    session.load_history([])
+    assert plan_tool.plan == []
+
+
+@pytest.mark.asyncio
+async def test_session_wires_the_boundary_compaction_clock(monkeypatch):
+    from core.agent_runtime.compaction_policy import CompactionClock
+
+    provider = ScriptedProvider([LLMResponse(content="hello", finish_reason="stop")])
+    session = _session(provider)
+    assert isinstance(session._compaction_clock, CompactionClock)
+    captured = {}
+    original_run = session._runner.run
+
+    async def capture(spec):
+        captured["spec"] = spec
+        return await original_run(spec)
+
+    monkeypatch.setattr(session._runner, "run", capture)
+    await session.submit(UserInput(text="hi"))
+    assert captured["spec"].compaction_clock is session._compaction_clock
 
 
 @pytest.mark.asyncio

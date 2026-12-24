@@ -1,0 +1,13 @@
+{
+  "name": "low_noise",
+  "description": "High-confidence only: passive checks, preserves failures, asks before risky tools.",
+  "version": "1.0.0",
+  "approval_mode": "approve",
+  "max_iterations": 30,
+  "parallelism": 2,
+  "request_timeout_s": 60,
+  "retention": "failures_only",
+  "analysis": {"passive": true, "active": false, "deep": false, "max_requests_per_endpoint": 4},
+  "telemetry": true,
+  "tags": ["precision", "quiet"]
+}

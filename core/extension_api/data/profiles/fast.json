@@ -1,0 +1,13 @@
+{
+  "name": "fast",
+  "description": "Low-latency triage: few iterations, wide parallelism, passive analysis only.",
+  "version": "1.0.0",
+  "approval_mode": "auto",
+  "max_iterations": 15,
+  "parallelism": 8,
+  "request_timeout_s": 30,
+  "retention": "failures_only",
+  "analysis": {"passive": true, "active": false, "deep": false, "max_requests_per_endpoint": 2},
+  "telemetry": true,
+  "tags": ["speed", "triage"]
+}

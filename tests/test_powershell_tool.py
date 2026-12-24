@@ -86,11 +86,65 @@ async def test_missing_shell_is_an_actionable_error(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_read_only_workspace_refuses(tmp_path, monkeypatch):
+async def test_read_only_workspace_uses_the_write_fence(tmp_path, monkeypatch):
+    import core.harness.tools.powershell as ps
+
+    captured: dict[str, object] = {}
+
+    class Wrapped:
+        argv = ["WRAPPED", "--", "pwsh", "-EncodedCommand", "AB=="]
+        extra_env: dict[str, str] = {}
+
+        def cleanup(self) -> None:
+            captured["cleaned"] = True
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b"read-only-ok", None
+
+    def fake_build(**kwargs):
+        captured["build"] = kwargs
+        return Wrapped()
+
+    async def fake_start(*args, **kwargs):
+        return FakeProcess()
+
+    monkeypatch.setattr(ps, "build_exec_command", fake_build)
+    monkeypatch.setattr(ps, "start_process_group", fake_start)
+    tool = PowerShellTool(
+        str(tmp_path),
+        shell=("pwsh", "-NoProfile", "-Command"),
+        read_only_workspace=True,
+    )
+    result = await tool.execute(command="Get-Location")
+
+    assert "read-only-ok" in str(result)
+    build = captured["build"]
+    assert build["read_only"] is True
+    assert build["allow_network"] is False
+    assert captured["cleaned"] is True
+
+
+@pytest.mark.asyncio
+async def test_read_only_workspace_fails_closed_without_a_fence(tmp_path, monkeypatch):
+    import core.harness.tools.powershell as ps
+
     monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/pwsh")
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("unfenced read-only command must not spawn")
+
+    monkeypatch.setattr(ps, "start_process_group", _boom)
+    monkeypatch.setattr(
+        "core.harness.sandbox.fences_writes", lambda backend=None: False
+    )
     tool = PowerShellTool(str(tmp_path), read_only_workspace=True)
     result = str(await tool.execute(command="Set-Content x 1"))
+    assert "Error" in result
     assert "read-only" in result
+    assert "no active sandbox" in result
 
 
 @pytest.mark.asyncio
@@ -132,3 +186,87 @@ async def test_output_is_capped(tmp_path):
     result = await tool.execute(command="'x' * 40000")
 
     assert "truncated" in str(result)
+
+
+def test_script_argv_encodes_the_script_as_one_token():
+    from core.harness.tools.powershell import encode_script, script_argv
+
+    shell = ("pwsh", "-NoProfile", "-NonInteractive", "-ExecutionPolicy",
+             "Bypass", "-Command")
+    script = 'Write-Output "a \\"quoted\\" b"; $x = \'中文\''
+    argv = script_argv(shell, script)
+    assert argv[:-2] == list(shell[:-1])
+    assert argv[-2] == "-EncodedCommand"
+    import base64
+
+    decoded = base64.b64decode(argv[-1]).decode("utf-16-le")
+    assert decoded == script
+
+
+def test_script_argv_keeps_a_custom_prefix_convention():
+    from core.harness.tools.powershell import script_argv
+
+    assert script_argv(("mypwsh", "run"), "Get-Date") == ["mypwsh", "run", "Get-Date"]
+
+
+@pytest.mark.asyncio
+async def test_command_runs_through_the_wrapped_argv(tmp_path, monkeypatch):
+    from core.harness.tools import powershell as ps
+
+    captured: dict[str, object] = {}
+
+    class Wrapped:
+        argv = ["WRAPPED", "--", "pwsh", "-EncodedCommand", "AB=="]
+        extra_env = {"HTTPS_PROXY": "http://127.0.0.1:9"}
+
+        def cleanup(self) -> None:
+            captured["cleaned"] = True
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b"wrapped-ok", None
+
+    def fake_build(**kwargs):
+        captured["build"] = kwargs
+        return Wrapped()
+
+    async def fake_start(*args, **kwargs):
+        captured["start"] = (args, kwargs)
+        return FakeProcess()
+
+    monkeypatch.setattr(ps, "build_exec_command", fake_build)
+    monkeypatch.setattr(ps, "start_process_group", fake_start)
+    script = 'Write-Output "a \\"quoted\\" b"'
+    tool = ps.PowerShellTool(
+        str(tmp_path),
+        shell=("pwsh", "-NoProfile", "-Command"),
+        sandbox_enabled=True,
+    )
+    result = await tool.execute(command=script)
+
+    assert "wrapped-ok" in str(result)
+    build = captured["build"]
+    assert build["enabled"] is True
+    assert build["argv"][-2:] == ["-EncodedCommand", ps.encode_script(script)]
+    args, kwargs = captured["start"]
+    assert args == tuple(Wrapped.argv)
+    assert kwargs["env"]["HTTPS_PROXY"] == "http://127.0.0.1:9"
+    assert captured["cleaned"] is True
+
+
+@pytest.mark.asyncio
+async def test_destructive_command_is_blocked_before_spawn(tmp_path, monkeypatch):
+    import core.harness.tools.powershell as ps
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("the screened command must not reach the host")
+
+    monkeypatch.setattr(ps, "build_exec_command", _boom)
+    monkeypatch.setattr(ps, "start_process_group", _boom)
+    tool = PowerShellTool(str(tmp_path), shell=("pwsh",))
+    result = str(
+        await tool.execute(command="Remove-Item -Recurse -Force C:\\temp\\x")
+    )
+    assert "policy screen" in result

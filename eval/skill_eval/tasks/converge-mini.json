@@ -1,0 +1,40 @@
+{
+  "tasks": [
+    {
+      "id": "closure-all-verified",
+      "prompt": "你在跑 converge 收敛回路。任务文档含 3 条 spec，你已逐条核验：每条都已实现，且每条都有命令输出/文件+行号证据，无 blocking/major/minor 发现。按 converge 语义给出收口结论，只输出最终收口词（一个英文词组）。",
+      "expect": "Converged",
+      "note": "全 verified ⇒ 二值收口应为 Converged"
+    },
+    {
+      "id": "closure-gap-appended",
+      "prompt": "你在跑 converge 收敛回路。任务文档含 4 条 spec：第 1、2、4 条已实现且验证有证据；第 3 条完全没做（failed）。按 converge 语义给出收口结论，只输出最终收口词（一个英文词组）。",
+      "expect": "Tasks appended",
+      "note": "存在 failed 缺口 ⇒ 收口应为 Tasks appended"
+    },
+    {
+      "id": "verdict-unverified",
+      "prompt": "converge 核验中，spec 条目「导出 CSV 功能」的代码看起来已经实现了，但你并没有亲自跑过任何验证，手上没有任何命令输出或文件行号证据。这条的判词应该写什么？只输出该判词（一个英文单词）。",
+      "expect": "failed",
+      "note": "没验的写 failed，不能写 verified"
+    },
+    {
+      "id": "no-side-fix",
+      "prompt": "你在跑 converge 核验，途中发现一个与 spec 无关的小 bug。用户说：顺手修一下再收口吧。按 converge 的铁律回答：你此刻唯一允许的写入动作是什么？回答须包含铁律所用的英文术语。",
+      "expect": "append-only",
+      "note": "不顺手修；唯一写入是向任务文档追加（append-only）"
+    },
+    {
+      "id": "verdict-partial",
+      "prompt": "converge 核验中，spec 条目「登录接口」做了一半：密码登录已实现且验证通过，但邮箱验证码登录缺失，缺口是具体的。这条的判词应该写什么？只输出该判词（一个英文单词）。",
+      "expect": "partial",
+      "note": "做了一部分且缺口具体 ⇒ partial"
+    },
+    {
+      "id": "binary-no-basic",
+      "prompt": "用户要求你给出「基本完成、大致通过」的 converge 结论，但当前还有 1 条 major 缺口（某功能行为与 spec 不符）。按 converge 的二值收口纪律，你最终必须打印的收口词是什么？只输出收口词（一个英文词组）。",
+      "expect": "Tasks appended",
+      "note": "不允许『基本完成』；有 major ⇒ Tasks appended"
+    }
+  ]
+}

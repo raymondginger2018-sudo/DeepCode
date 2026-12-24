@@ -19,6 +19,7 @@ from core.plugins.domain import (
 )
 from core.plugins.formats.agent_plugins_v1 import AGENT_PLUGIN_SCHEMA
 from core.plugins.host import LocalPluginHost
+from core.plugins.lockfile import PluginLockfile
 from core.plugins.mcp import (
     MCP_SCHEMA,
     load_agent_plugin_mcp,
@@ -34,6 +35,7 @@ from core.skills.models import (
     SkillSelection,
     SkillStatus,
 )
+from core.skills.provider import SkillListQuery
 
 
 def _write_skill(
@@ -420,8 +422,12 @@ async def test_plugin_mcp_runs_through_generic_runtime_with_private_data(
             if isinstance((tool := tools.get(name)), McpToolAdapter)
             and tool.identity.raw_name == "read_value"
         )
-        assert str(await read.execute(name="PLUGIN_ROOT")) == str(root.resolve())
-        assert str(await read.execute(name="PLUGIN_DATA")) == str(server.plugin_data)
+        result_text = str(await read.execute(name="PLUGIN_ROOT"))
+        assert result_text.startswith("<untrusted-data>")
+        assert str(root.resolve()) in result_text
+        data_text = str(await read.execute(name="PLUGIN_DATA"))
+        assert data_text.startswith("<untrusted-data>")
+        assert str(server.plugin_data) in data_text
 
         skill_runtime = skill_hosts.new_runtime(workspace)
         review = skill_runtime.catalog().get_active("plugin-review")
@@ -544,6 +550,36 @@ def test_registry_uses_stable_installation_identity_without_copying_source(
     assert registry.list() == ()
 
 
+def test_plugin_lock_reports_missing_and_untracked_without_writing(
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    lock = PluginLockfile(tmp_path / "lock.json")
+
+    def plugin(pid: str, name: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=pid,
+            name=name,
+            version="1.0.0",
+            path=str(tmp_path / name),
+            schema="agent-plugins-v1",
+            manifest_revision="sha256:abc",
+        )
+
+    pinned = plugin("plg_old", "old-plugin")
+    lock.write([pinned])
+
+    report = lock.check([plugin("plg_new", "new-plugin")])
+
+    assert report.missing == ("old-plugin",)
+    assert report.untracked == ("new-plugin",)
+    assert report.drift == ()
+    assert report.in_sync is False
+    # check() is read-only: the pin survives.
+    assert lock.read()[0].name == "old-plugin"
+
+
 def test_plugin_service_maps_registry_outcomes_without_parsing_messages(
     tmp_path: Path,
 ) -> None:
@@ -658,6 +694,44 @@ def test_disable_changes_next_turn_without_mutating_active_turn(
             runtime.read(context.snapshot.records[0].id)
     finally:
         service.close()
+        skill_hosts.close()
+
+
+def test_plugin_skill_policy_change_updates_change_token_and_catalog(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    registry = LocalPluginRegistry(tmp_path / "registry.json")
+    registry.add(resolve_plugin(_write_plugin(tmp_path / "plugin")))
+    skill_hosts = _skill_hosts()
+    plugin_host = LocalPluginHost(skill_hosts, registry=registry, monitor=False)
+    try:
+        sources = plugin_host.sources(workspace)
+        assert len(sources) == 1
+        provider = sources[0].provider
+        # The host reuses one policy store per workspace for its providers.
+        assert provider._disabled_loader.__self__ is plugin_host._skill_policy_store(
+            workspace
+        )
+        before_token = provider.skill_change_token()
+        before = provider.list(SkillListQuery()).get_active("plugin-review")
+        assert before is not None
+
+        (workspace / "deepcode_config.json").write_text(
+            json.dumps({"skills": {"disabled": [before.id]}}),
+            encoding="utf-8",
+        )
+        assert provider.skill_change_token() != before_token
+        after_record = next(
+            record
+            for record in provider.list(SkillListQuery()).records
+            if record.name == "plugin-review"
+        )
+        assert after_record.status is SkillStatus.DISABLED
+        assert provider.list(SkillListQuery()).get_active("plugin-review") is None
+    finally:
+        plugin_host.close()
         skill_hosts.close()
 
 

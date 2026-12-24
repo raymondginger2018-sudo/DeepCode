@@ -26,11 +26,11 @@ CHECK_TABLE = {
         "dependency-audit": "Dependency audit",
         "dependency-review": "dependency review",
     },
-    "web-ci.yml": {"browser": "Browser"},
     "desktop-ci.yml": {
         "quality": "Desktop quality",
         "bundle": "Four platform bundles",
     },
+    "container-ci.yml": {"build": "Container image"},
 }
 
 
@@ -89,3 +89,10 @@ def test_check_table_phrases_still_appear_in_the_docs():
             assert any(phrase.lower() in col.lower() for col in first_columns), (
                 f"{job_id}: no check-table row in its first column mentions {phrase!r}"
             )
+
+
+def test_gitlab_ci_covers_lint_tests_and_image_build():
+    ci = yaml.safe_load((_root() / ".gitlab-ci.yml").read_text(encoding="utf-8"))
+    assert ci["stages"] == ["lint", "test", "build"]
+    assert {"lint", "test", "build-image"} <= set(ci)
+    assert any("docker/Dockerfile" in line for line in ci["build-image"]["script"])

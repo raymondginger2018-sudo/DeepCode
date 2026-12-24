@@ -59,3 +59,31 @@ def test_supervisor_configuration_rejects_environment_injection(tmp_path):
     path.write_text(json.dumps(value))
     with pytest.raises(ValueError, match="Invalid managed"):
         read_configuration(path)
+
+
+def test_verify_definition_accepts_task_scheduler_normalization(tmp_path, monkeypatch):
+    from app_server.service_state import ServiceFiles
+    from app_server.windows_task import WindowsUserTask
+
+    task = WindowsUserTask(ServiceFiles(tmp_path / "state.sqlite3"))
+    value = {
+        "command": [str(tmp_path / "python.exe"), "--serve"],
+        "directory": str(tmp_path),
+    }
+    sid = "S-1-5-21-123"
+    monkeypatch.setattr(WindowsUserTask, "_sid", lambda self: sid)
+    monkeypatch.setattr(
+        WindowsUserTask,
+        "_resolve_sid",
+        lambda self, identity: sid if identity == "DOMAIN\\user" else identity,
+    )
+    ns = {"t": TASK_NS}
+    root = ET.fromstring(task_definition(value, sid, task.label, task.path))
+    trigger = root.find("t:Triggers/t:LogonTrigger", ns)
+    trigger.find("t:UserId", ns).text = "DOMAIN\\user"
+    principal = root.find("t:Principals/t:Principal", ns)
+    principal.remove(principal.find("t:RunLevel", ns))
+
+    task._verify_definition(
+        {"registered": True, "xml": ET.tostring(root, encoding="unicode")}, value
+    )

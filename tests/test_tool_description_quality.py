@@ -19,9 +19,11 @@ if str(ROOT) not in sys.path:
 
 from core.agent_runtime.tools.base import (
     _DESCRIPTION_MAX_CHARS,
+    Tool,
     description_quality_issues,
     sanitize_description,
 )
+from core.agent_runtime.tools.registry import ToolRegistry
 from core.mcp.schema import optional_properties_without_description
 from core.mcp.tools import McpToolAdapter
 
@@ -84,6 +86,48 @@ def test_sanitize_strips_invisible_instructions():
     assert out.startswith("safe text")
 
 
+# ---- registration-time enforcement ------------------------------------------
+
+
+class _EmptyDescriptionTool(Tool):
+    @property
+    def name(self) -> str:
+        return "tiny"
+
+    @property
+    def description(self) -> str:
+        return ""
+
+    @property
+    def parameters(self) -> dict:
+        return {"type": "object", "properties": {}}
+
+    async def execute(self, **kwargs):
+        return "ok"
+
+
+def test_registry_sanitizes_builtin_description_at_registration():
+    registry = ToolRegistry()
+    registry.register(_EmptyDescriptionTool())
+    definition = registry.get_definitions()[0]
+    assert definition["function"]["description"] == (
+        "tiny tool (no description provided)"
+    )
+
+
+def test_default_builtin_descriptions_pass_quality(tmp_path):
+    from core.harness.tools import default_coding_tools
+
+    registry = default_coding_tools(tmp_path, skills=())
+    for name in registry.tool_names:
+        tool = registry.get(name)
+        assert description_quality_issues(tool.description) == [], name
+    for definition in registry.get_definitions():
+        text = definition["function"]["description"]
+        assert text.strip()
+        assert len(text) <= _DESCRIPTION_MAX_CHARS + 32
+
+
 # ---- MCP remote descriptions -------------------------------------------------
 
 
@@ -119,6 +163,13 @@ def test_mcp_description_empty_gets_fallback():
     assert adapter.description == (
         "mcp__srv__remote_tool tool (no description provided)"
     )
+
+
+def test_mcp_tool_schemas_are_deferred():
+    # MCP tools are announced by name and disclosed through tool_search, so
+    # their schemas stay out of every fixed request until needed.
+    adapter = _make_adapter("Look something up.")
+    assert adapter.deferred is True
 
 
 def test_mcp_description_truncated_to_budget():

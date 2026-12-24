@@ -86,6 +86,17 @@ def test_matcher_regex_and_anchors():
     assert matches_matcher("mcp__.*__write.*", "mcp__fs__write_file")
 
 
+def test_matcher_titlecase_aliases_reach_lowercase_tools():
+    for matcher, tool_name in (
+        ("Bash", "bash"),
+        ("PowerShell", "powershell"),
+        ("TaskStop", "task_stop"),
+        ("BashKill", "bash_kill"),
+    ):
+        engine = _engine([_handler("PreToolUse", "echo", matcher=matcher)])
+        assert len(engine._select("PreToolUse", tool_name)) == 1, matcher
+
+
 def test_invalid_regex_matches_nothing_and_is_flagged():
     assert validate_matcher("[") is not None
     assert not matches_matcher("[", "Bash")
@@ -165,6 +176,31 @@ def test_discovery_skips_unsupported_and_warns(tmp_path):
     assert any("invalid matcher" in w for w in result.warnings)
     assert any("prompt" in w for w in result.warnings)
     assert any("empty" in w for w in result.warnings)
+
+
+def test_discovery_skips_unhashable_handler_type_without_raising(tmp_path):
+    (tmp_path / ".deepcode").mkdir()
+    (tmp_path / ".deepcode" / "hooks.json").write_text(
+        json.dumps(
+            {
+                "hooks": {
+                    "PreToolUse": [
+                        {
+                            "hooks": [
+                                {"type": ["command"], "command": "echo bad"},
+                                {"type": "command", "command": "echo good"},
+                            ]
+                        }
+                    ]
+                }
+            }
+        )
+    )
+    result = discover_hooks(
+        str(tmp_path), home=str(tmp_path / "no_home"), project_trusted=True
+    )
+    assert [handler.command for handler in result.handlers] == ["echo good"]
+    assert any("unsupported hook type" in warning for warning in result.warnings)
 
 
 def test_discovery_accepts_async_handlers(tmp_path):
@@ -341,6 +377,22 @@ def test_matcher_selects_only_relevant_handlers():
     # Bash tool: only the second (non-blocking) handler matches.
     res = asyncio.run(eng.run_pre_tool_use("Bash", {}))
     assert res.block is False
+
+
+def test_claude_titlecase_matchers_match_deepcode_lowercase_tools():
+    eng = _engine(
+        [
+            _handler("PreToolUse", "echo ok", matcher="Bash", order=0),
+            _handler("PreToolUse", "echo ok", matcher="Write|Edit|MultiEdit", order=1),
+            _handler("PreToolUse", "echo ok", matcher="Bash", order=2),
+        ]
+    )
+    # Two distinct "Bash" handlers + no Write|Edit handler for bash.
+    assert len(eng._select("PreToolUse", "bash")) == 2
+    assert len(eng._select("PreToolUse", "write")) == 1
+    assert len(eng._select("PreToolUse", "edit")) == 1
+    assert len(eng._select("PreToolUse", "apply_patch")) == 1
+    assert len(eng._select("PreToolUse", "grep")) == 0
 
 
 def test_post_tool_use_additional_context_accumulates_in_order():
@@ -1474,3 +1526,24 @@ def test_prompt_hook_without_runner_fails_closed_without_blocking(tmp_path):
     out = asyncio.run(engine.run_pre_tool_use("Bash", {"command": "ls"}))
 
     assert out.block is False and out.ask is False
+
+
+def test_builtin_role_guard_blocks_restricted_subagent_without_external_hook():
+    # No external hook handlers configured; HooksEngine still enforces the
+    # conservative role guard for restricted sub-agent roles.
+    eng = HooksEngine([], tempfile.gettempdir(), session_id="sess-role")
+    eng.set_agent_context("agent-1", "subagent", "bounty-finder")
+    assert eng.has_event("PreToolUse") is True
+    denied = asyncio.run(eng.run_pre_tool_use("bash", {"command": "kill 1234"}))
+    assert denied.block is True
+    assert "[role_guard:kill_process]" in (denied.block_reason or "")
+    allowed = asyncio.run(
+        eng.run_pre_tool_use(
+            "bash", {"command": "curl -sS https://example.com/robots.txt"}
+        )
+    )
+    assert allowed.block is False
+    # Ordinary coding sub-agents are not governed by role_guard.
+    plain = HooksEngine([], tempfile.gettempdir(), session_id="sess-plain")
+    plain.set_agent_context("agent-2", "subagent", "coder")
+    assert plain.has_event("PreToolUse") is False

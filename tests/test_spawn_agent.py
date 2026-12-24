@@ -18,6 +18,19 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+
+def _git_init_repo(path: Path) -> None:
+    """Make ``path`` a git repository so isolate=True is allowed."""
+    import subprocess
+
+    subprocess.run(
+        ["git", "init", "-q"],
+        cwd=path,
+        check=True,
+        capture_output=True,
+        stdin=subprocess.DEVNULL,
+    )
+
 from core.agent_runtime.injections import SubagentMessage
 from core.harness.agents.control import (
     AgentControl,
@@ -182,13 +195,16 @@ def test_wait_short_circuits_when_nothing_running(tmp_path):
 def test_isolated_subagent_merges_back(tmp_path):
     ws = tmp_path / "proj"
     ws.mkdir()
+    _git_init_repo(ws)
 
     async def scenario():
         ctrl = _WritingControl(str(ws))
         aid = ctrl.spawn("build feature", isolate=True)
         sub = ctrl.get(aid)
         await sub.settled.wait()  # first turn done; child parks idle
-        return sub.status, sub.result
+        snapshot = (sub.status, sub.result)
+        await ctrl.close()
+        return snapshot
 
     status, result = asyncio.run(scenario())
     assert status == "idle"
@@ -476,6 +492,9 @@ def test_subagent_inherits_parent_permission_and_approval(tmp_path, monkeypatch)
     assert result == "done"
     assert captured["permission_mode_override"] is PermissionMode.DEFAULT
     assert captured["approval_callback"] is approval
+    # The session is reused for follow-up turns; it closes on teardown.
+    assert "closed" not in captured and sub.session is not None
+    asyncio.run(control._close_child_session(sub))
     assert captured["closed"] is True
 
 
@@ -518,6 +537,8 @@ def test_subagent_inherits_atomic_execution_security_profile(tmp_path, monkeypat
     assert captured["execution_security_profile"] is profile
     assert captured["permission_mode_override"] is None
     assert captured["approval_callback"] is approval
+    assert "closed" not in captured and sub.session is not None
+    asyncio.run(control._close_child_session(sub))
     assert captured["closed"] is True
 
 
@@ -593,6 +614,7 @@ def test_wiring_and_depth_cap():
         "list_agents",
         "interrupt_agent",
         "send_message",
+        "close_agent",
     }
     # no control -> no delegation tools (a spawned sub-agent's case)
     assert not (delegation & set(default_coding_tools("/tmp").tool_names))
@@ -669,6 +691,7 @@ def test_isolated_subagent_writes_land_in_the_parent_checkpoint(tmp_path, monkey
     monkeypatch.setenv("DEEPCODE_HOME", str(tmp_path / "home"))
     ws = tmp_path / "proj"
     ws.mkdir()
+    _git_init_repo(ws)
     (ws / "existing.py").write_text("old\n", encoding="utf-8")
 
     class _Writes(AgentControl):
@@ -697,3 +720,195 @@ def test_isolated_subagent_writes_land_in_the_parent_checkpoint(tmp_path, monkey
     assert checkpoints.restore("thr_iso", "turn_iso") == 2
     assert (ws / "existing.py").read_text(encoding="utf-8") == "old\n"
     assert not (ws / "created.py").exists()
+
+
+class _RecordingControl:
+    def __init__(self):
+        self.kwargs = None
+
+    def spawn(self, task, **kwargs):
+        self.kwargs = kwargs
+        return "agent-1"
+
+
+class _NamedTool:
+    deferred = False
+
+    def __init__(self, name):
+        self.name = name
+        self.description = name
+
+    def to_schema(self):
+        return {"type": "function", "function": {"name": self.name, "description": self.description, "parameters": {"type": "object", "properties": {}}}}
+
+
+def test_spawn_agent_known_tools_provider_sees_late_registrations(tmp_path):
+    from core.harness.tools import default_coding_tools
+
+    control = _RecordingControl()
+    registry = default_coding_tools(str(tmp_path), agent_control=control)
+    spawn = registry.get("spawn_agent")
+    assert spawn is not None
+    assert spawn._known_tool_names()
+    # Simulate tools registered after default_coding_tools returned.
+    registry.register(_NamedTool("config_read"))
+    registry.register(_NamedTool("mcp_demo_echo"))
+    result = asyncio.run(
+        spawn.execute(
+            task="inspect",
+            name="n",
+            tools=["config_read", "mcp_demo_echo"],
+        )
+    )
+    assert "Spawned agent-1" in result
+    assert control.kwargs["tools"] == ["config_read", "mcp_demo_echo"]
+
+
+def test_definition_disallowed_tools_is_a_deny_filter_not_stale_whitelist(tmp_path):
+    from core.harness.tools import default_coding_tools
+
+    root = tmp_path / ".deepcode" / "agents"
+    root.mkdir(parents=True)
+    (root / "reviewer.md").write_text(
+        "---\nname: reviewer\ndisallowed_tools: [bash]\nisolation: shared\n---\nReview.\n",
+        encoding="utf-8",
+    )
+    control = _RecordingControl()
+    control.project_trusted = True  # project definitions load only when trusted
+    registry = default_coding_tools(str(tmp_path), agent_control=control)
+    spawn = registry.get("spawn_agent")
+    assert spawn is not None
+    registry.register(_NamedTool("mcp_demo_echo"))
+    result = asyncio.run(
+        spawn.execute(task="review", name="r", agent_type="reviewer")
+    )
+    assert "Spawned agent-1" in result
+    assert control.kwargs["tools"] is None
+    assert "bash" in control.kwargs["disallowed_tools"]
+
+
+def test_spawn_clamps_permission_mode_and_records_disallowed(tmp_path):
+    from core.harness.permissions import PermissionMode
+
+    async def scenario():
+        ctrl = _HeldControl(
+            str(tmp_path), permission_mode=PermissionMode.AUTO
+        )
+        agent_id = ctrl.spawn(
+            "t",
+            name="clamped",
+            isolate=False,
+            permission_mode="bypass",
+            disallowed_tools=["bash"],
+        )
+        sub = ctrl.get(agent_id)
+        assert sub is not None
+        assert sub.permission_mode == "auto"
+        assert sub.disallowed_tools == ("bash",)
+        ctrl.release.set()
+        await sub.settled.wait()
+        await ctrl.close()
+
+    asyncio.run(scenario())
+
+
+def test_isolated_merge_conflict_keeps_summary_and_salvages_work(tmp_path):
+    """A conflicting merge must not lose the worker's files or its summary:
+    the result reports the conflict AND a durable copy of what it wrote."""
+    import subprocess
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    _git_init_repo(ws)
+    (ws / "shared.py").write_text("value = 0\n")
+
+    class _ConflictControl(AgentControl):
+        def __init__(self, workspace, gate, **kw):
+            super().__init__(workspace, **kw)
+            self.gate = gate
+
+        async def _run_subagent(self, sub, workspace):
+            (Path(workspace) / "shared.py").write_text("value = 2\n")
+            await self.gate.wait()
+            return "worker's own summary"
+
+    async def scenario():
+        gate = asyncio.Event()
+        ctrl = _ConflictControl(str(ws), gate)
+        aid = ctrl.spawn("edit shared", isolate=True)
+        sub = ctrl.get(aid)
+        wt_path = Path(ctrl.worktree_path(aid))
+        wt_file = wt_path / "shared.py"
+        for _ in range(200):
+            if wt_file.exists() and wt_file.read_text() == "value = 2\n":
+                break
+            await asyncio.sleep(0.05)
+        else:
+            raise AssertionError("worker never wrote its file")
+        # The base moves while the worker is still running → conflict at merge.
+        (ws / "shared.py").write_text("value = 3\n")
+        await asyncio.to_thread(
+            subprocess.run,
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t",
+             "commit", "-qam", "base moved"],
+            cwd=ws, check=True, capture_output=True, stdin=subprocess.DEVNULL,
+        )
+        gate.set()
+        await sub.settled.wait()
+        snapshot = (sub.status, sub.result)
+        await ctrl.cancel_running()
+        return aid, wt_path, snapshot
+
+    aid, wt_path, (status, result) = asyncio.run(scenario())
+    assert status == "idle"
+    assert "NOT merged" in result and "shared.py" in result
+    assert "worker's own summary" in result
+    assert "worker changes saved to" in result
+    assert (ws / "shared.py").read_text() == "value = 3\n"  # base value kept
+    salvage = ws / ".deepcode" / "agents" / "salvage" / aid
+    assert (salvage / "shared.py").read_text() == "value = 2\n"
+    assert not wt_path.exists()
+
+
+def test_external_isolated_merge_conflict_salvages_work(tmp_path, monkeypatch):
+    """The one-shot external backend (codex/claude-code) isolated path keeps
+    the worker's files and summary on a conflicting merge too."""
+    import subprocess
+
+    from core.harness.agents import external_backend
+
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    _git_init_repo(ws)
+    (ws / "shared.py").write_text("value = 0\n")
+
+    async def fake_run(backend, task, workspace):
+        (Path(workspace) / "shared.py").write_text("value = 2\n")
+        (ws / "shared.py").write_text("value = 3\n")
+        await asyncio.to_thread(
+            subprocess.run,
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t",
+             "commit", "-qam", "base moved"],
+            cwd=ws, check=True, capture_output=True, stdin=subprocess.DEVNULL,
+        )
+        return "external summary"
+
+    monkeypatch.setattr(external_backend, "run_external_subagent", fake_run)
+
+    async def scenario():
+        ctrl = AgentControl(str(ws))
+        aid = ctrl.spawn("t", backend="codex", isolate=True)
+        sub = ctrl.get(aid)
+        await sub.settled.wait()
+        snapshot = (sub.status, sub.result)
+        wt_path = Path(ctrl.worktree_path(aid))
+        await ctrl.close()
+        return aid, wt_path, snapshot
+
+    aid, wt_path, (status, result) = asyncio.run(scenario())
+    assert status == "done"
+    assert "NOT merged" in result and "external summary" in result
+    assert "worker changes saved to" in result
+    salvage = ws / ".deepcode" / "agents" / "salvage" / aid
+    assert (salvage / "shared.py").read_text() == "value = 2\n"
+    assert not wt_path.exists()

@@ -122,7 +122,8 @@ _DEFAULT_TOOL_PARAMETERS = {
         "content": ("string", False),
     },
     "task_output": {
-        "task_id": ("string", True),
+        "task_id": ("string", False),
+        "shell_id": ("string", False),
         "block": ("boolean", False),
         "timeout": ("integer", False),
     },
@@ -141,6 +142,10 @@ _DEFAULT_TOOL_PARAMETERS = {
     },
 }
 
+# Deprecated aliases: still registered and callable by exact name, but kept
+# out of model-facing schemas in favor of bash_output/bash_kill.
+_HIDDEN_COMPAT_TOOL_NAMES = {"task_output", "task_stop"}
+
 
 def test_default_coding_tools_include_the_minimal_web_fetch_contract(
     tmp_path: Path,
@@ -158,11 +163,18 @@ def test_default_coding_tools_include_the_minimal_web_fetch_contract(
     }
 
     expected_names = set(_DEFAULT_TOOL_PARAMETERS)
+    visible_names = expected_names - _HIDDEN_COMPAT_TOOL_NAMES
     assert set(registry.tool_names) == expected_names
-    assert set(definitions) == expected_names
+    assert set(registry.visible_tool_names) == visible_names
+    assert set(definitions) == visible_names
 
     for tool_name, expected_properties in _DEFAULT_TOOL_PARAMETERS.items():
-        definition = definitions[tool_name]
+        if tool_name in _HIDDEN_COMPAT_TOOL_NAMES:
+            tool = registry.get(tool_name)
+            assert tool is not None and tool.hidden is True
+            definition = tool.to_schema()
+        else:
+            definition = definitions[tool_name]
         assert definition["type"] == "function"
         function = definition["function"]
         assert function["name"] == tool_name
@@ -184,7 +196,7 @@ def test_default_coding_tools_include_the_minimal_web_fetch_contract(
 
     assert set(
         definitions["memory"]["function"]["parameters"]["properties"]["action"]["enum"]
-    ) == {"list", "read", "write", "append", "delete"}
+    ) == {"list", "read", "write", "append", "delete", "disable", "purge"}
 
     plan_items = definitions["update_plan"]["function"]["parameters"]["properties"][
         "plan"

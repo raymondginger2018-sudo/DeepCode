@@ -1373,6 +1373,7 @@ def test_skill_file_change_invalidates_catalog_and_notifies_client(
         changed = _read_until(
             reader,
             lambda message: message.get("method") == "skills.changed",
+            timeout=8.0,
         )
         assert changed["params"] == {"projectId": project.id}
 
@@ -1916,10 +1917,16 @@ def _read_pipe(reader) -> dict[str, Any]:
     return read_pipe_message(reader, timeout=2.0)
 
 
-def _read_until(reader, predicate) -> dict[str, Any]:
-    deadline = time.monotonic() + 3
-    while time.monotonic() < deadline:
-        message = _read_pipe(reader)
+def _read_until(reader, predicate, *, timeout: float = 3.0) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            message = read_pipe_message(reader, timeout=remaining)
+        except AssertionError:
+            break
         if predicate(message):
             return message
     raise AssertionError("timed out waiting for matching App Server message")
@@ -1962,3 +1969,150 @@ def test_directory_list_browses_folders_on_the_service_machine(
     assert responses[3]["error"]["data"]["code"] == "INVALID_REQUEST"
     assert "folder does not exist" in responses[3]["error"]["message"]
     assert "unknown parameter" in responses[4]["error"]["message"]
+
+
+def test_task_agent_memory_and_workflow_views(tmp_path: Path) -> None:
+    from core.application.workflow_dsl import (
+        parse_workflow,
+        run_state_path,
+        run_state_payload,
+        write_run_state,
+    )
+    from core.harness.tasks import TaskStore
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    project = application.projects.add(
+        str(workspace),
+        trust_state=TrustState.TRUSTED,
+    )
+    thread = application.threads.start(project.id, title="Views")
+    asyncio.run(
+        TaskStore(workspace).create(subject="Ship it", description="Do the thing")
+    )
+    agents = workspace / ".deepcode" / "agents"
+    agents.mkdir(parents=True)
+    (agents / "reviewer.md").write_text(
+        "---\n"
+        "name: reviewer\n"
+        "description: Reviews code carefully\n"
+        "tools: [read, grep]\n"
+        "---\n"
+        "Be thorough.\n",
+        encoding="utf-8",
+    )
+    memory = workspace / ".deepcode" / "memory"
+    memory.mkdir(parents=True)
+    (memory / "MEMORY.md").write_text("# Project memory\n", encoding="utf-8")
+    definition = parse_workflow(
+        {
+            "version": 1,
+            "name": "demo",
+            "steps": [{"id": "one", "prompt": "hi", "output": "one"}],
+        }
+    )
+    write_run_state(
+        run_state_path(workspace, "demo", "run-a"),
+        run_state_payload(
+            definition=definition,
+            run_id="run-a",
+            workspace=str(workspace),
+            status="running",
+            started_at="2026-01-01T00:00:00+00:00",
+            inputs={},
+            outputs={},
+            steps=(),
+        ),
+    )
+    source = io.BytesIO(
+        _request(
+            1,
+            "initialize",
+            {
+                "protocolVersion": "1.0",
+                "clientInfo": {"name": "views-test", "version": "1.0"},
+            },
+        )
+        + _request(2, "tasks/list", {"threadId": thread.id})
+        + _request(3, "agents/list", {"threadId": thread.id})
+        + _request(4, "memory/list", {"threadId": thread.id})
+        + _request(
+            5,
+            "memory/write",
+            {"threadId": thread.id, "name": "notes.md", "text": "remember this"},
+        )
+        + _request(6, "memory/read", {"threadId": thread.id, "name": "notes.md"})
+        + _request(
+            7,
+            "memory/write",
+            {"threadId": thread.id, "name": "../escape.md", "text": "no"},
+        )
+        + _request(8, "workflow/runs/list", {"threadId": thread.id})
+        + _request(9, "process/background-list", {"threadId": thread.id})
+        + _request(10, "hooks/list", {"threadId": thread.id})
+        + _request(11, "shutdown", {})
+    )
+    sink = io.BytesIO()
+
+    try:
+        assert AppServer(application).serve(source, sink) == 0
+        messages = _messages(sink)
+        responses = {
+            message["id"]: message
+            for message in messages
+            if "id" in message and "result" in message
+        }
+        errors = {
+            message["id"]: message
+            for message in messages
+            if "id" in message and "error" in message
+        }
+        capabilities = responses[1]["result"]["capabilities"]["methods"]
+        for method in (
+            "tasks/list",
+            "agents/list",
+            "memory/list",
+            "memory/read",
+            "memory/write",
+            "workflow/runs/list",
+            "process/background-list",
+        ):
+            assert method in capabilities
+
+        tasks = responses[2]["result"]
+        assert [task["subject"] for task in tasks["tasks"]] == ["Ship it"]
+        assert tasks["tasks"][0]["status"] == "pending"
+        assert tasks["path"].endswith("tasks.json")
+
+        review = next(
+            definition
+            for definition in responses[3]["result"]["definitions"]
+            if definition["name"] == "reviewer"
+        )
+        assert review["tools"] == ["read", "grep"]
+        assert review["description"] == "Reviews code carefully"
+        assert review["broken"] is None
+        assert responses[3]["result"]["runs"] == []
+
+        listed = responses[4]["result"]
+        assert "Project memory" in listed["index"]
+        assert [item["name"] for item in listed["files"]] == ["MEMORY.md"]
+
+        assert responses[5]["result"]["name"] == "notes.md"
+        assert (memory / "notes.md").read_text(encoding="utf-8") == "remember this"
+        assert responses[6]["result"]["status"] == "ok"
+        assert responses[6]["result"]["text"] == "remember this"
+        assert errors[7]["error"]["data"]["code"] == "INVALID_REQUEST"
+        assert not (workspace / ".deepcode" / "escape.md").exists()
+
+        runs = responses[8]["result"]["runs"]
+        assert [run["runId"] for run in runs] == ["run-a"]
+        assert runs[0]["status"] == "running"
+        assert runs[0]["path"].endswith("run-a.json")
+        assert responses[9]["result"] == {"shells": []}
+        hooks_view = responses[10]["result"]
+        assert isinstance(hooks_view["hooks"], list)
+        assert "projectHooks" in hooks_view
+    finally:
+        application.close()

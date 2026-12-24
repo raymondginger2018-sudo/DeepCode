@@ -1,5 +1,6 @@
 import os
 import shutil
+import sqlite3
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -32,6 +33,43 @@ def test_project_and_thread_survive_application_restart(tmp_path: Path) -> None:
     assert second.threads.list(project.id) == [thread]
 
 
+def test_reconcile_does_not_churn_on_a_legacy_threads_table(tmp_path: Path) -> None:
+    """A missing context_window column is not a change on every pass.
+
+    The column arrived in schema v17; a database migrated by an older build
+    cannot store it. Comparing the Session-derived value against the absent
+    column rewrote every Thread on every reconcile and emitted a
+    thread.reconciled event each time.
+    """
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    database_path = tmp_path / "state.sqlite3"
+    first = DeepCodeApplication.open(database_path)
+    project = first.projects.add(str(workspace), trust_state=TrustState.TRUSTED)
+    first.threads.start(project.id, title="Legacy", context_window=1_048_576)
+    first.close()
+
+    connection = sqlite3.connect(database_path)
+    connection.execute("ALTER TABLE threads DROP COLUMN context_window")
+    connection.commit()
+    connection.close()
+
+    application = DeepCodeApplication.open(database_path)
+    application.threads.reconcile(force=True)
+
+    def reconciled() -> int:
+        with application.database.read() as reader:
+            return reader.execute(
+                "SELECT COUNT(*) FROM event_log WHERE type = 'thread.reconciled'"
+            ).fetchone()[0]
+
+    before = reconciled()
+    application.threads.reconcile(force=True)
+    assert reconciled() == before
+    application.close()
+
+
 def test_thread_start_persists_additional_directories(tmp_path: Path) -> None:
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -50,6 +88,44 @@ def test_thread_start_persists_additional_directories(tmp_path: Path) -> None:
     assert session is not None
     # Absolute and relative spellings of the same directory collapse to one.
     assert session.metadata["additional_directories"] == [str(shared.resolve())]
+
+
+def test_add_additional_directories_widens_a_live_session(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    shared = tmp_path / "shared"
+    workspace.mkdir()
+    shared.mkdir()
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    project = application.projects.add(str(workspace), trust_state=TrustState.TRUSTED)
+    thread = application.threads.start(project.id, title="Add dir later")
+
+    resolved = application.threads.add_additional_directories(
+        thread.id, ("../shared",)
+    )
+
+    assert resolved == (str(shared.resolve()),)
+    session = application.session_store.get_session(thread.id)
+    assert session is not None
+    assert session.metadata["additional_directories"] == [str(shared.resolve())]
+
+    # Adding the same directory again (in another spelling) is idempotent.
+    again = application.threads.add_additional_directories(
+        thread.id, (str(shared),)
+    )
+    assert again == resolved
+
+
+def test_add_additional_directories_rejects_a_missing_path(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    project = application.projects.add(str(workspace), trust_state=TrustState.TRUSTED)
+    thread = application.threads.start(project.id, title="Missing dir")
+
+    with pytest.raises(InvalidArgumentError):
+        application.threads.add_additional_directories(
+            thread.id, ("does-not-exist",)
+        )
 
 
 def test_adding_same_canonical_project_is_idempotent(tmp_path: Path) -> None:
@@ -300,3 +376,25 @@ def test_list_directories_marks_a_long_listing_truncated(
     listing = application.projects.list_directories(str(tmp_path))
     assert listing.folders == ("a", "b")
     assert listing.truncated is True
+
+
+def test_thread_start_persists_max_iterations(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    try:
+        project = application.projects.add(
+            str(workspace), trust_state=TrustState.TRUSTED
+        )
+        thread = application.threads.start(
+            project.id, title="Capped", max_iterations=12
+        )
+        session = application.session_store.get_session(thread.id)
+        assert session is not None
+        assert session.metadata["max_iterations"] == 12
+        with pytest.raises(InvalidArgumentError):
+            application.threads.start(project.id, title="Bad", max_iterations=0)
+        with pytest.raises(InvalidArgumentError):
+            application.threads.start(project.id, title="Bad", max_iterations=True)
+    finally:
+        application.close()

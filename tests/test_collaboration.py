@@ -63,6 +63,19 @@ def test_base_prompt_carries_the_working_rules():
         assert heading in SYSTEM_PROMPT
     # The working style moves with the mode, so it is not in the base prompt.
     assert "## Working style" not in SYSTEM_PROMPT
+    # Parallel read-only batching and fused shell sequences are spelled out.
+    assert "multiple tool_calls in the SAME assistant message" in SYSTEM_PROMPT
+    assert "run_steps" in SYSTEM_PROMPT
+    # Planning is mandatory-first for multi-step work, and run_steps replaces
+    # several known bash calls in one message.
+    assert "FIRST tool call must be update_plan" in SYSTEM_PROMPT
+    assert "ONE run_steps call" in SYSTEM_PROMPT
+    # Plan bookkeeping rides along with the next independent tool batch and
+    # several finished steps can be closed in one update_plan call.
+    assert "in the same assistant message as the next independent tool calls" in SYSTEM_PROMPT
+    assert "mark them completed together in one update_plan call" in SYSTEM_PROMPT
+    # Large logs are searched first, not read whole into the context.
+    assert "For a log file, use grep for the error pattern" in SYSTEM_PROMPT
 
 
 def _built_system_prompt(tmp_path, monkeypatch, security):

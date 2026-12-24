@@ -864,3 +864,101 @@ def test_non_shell_tool_command_arg_is_not_scanned(tmp_path):
     assert engine.shell_symlink_alias("mcp_custom", arguments) is None
     # ...while the same argument on a shell tool is reported.
     assert engine.shell_symlink_alias("bash", arguments) is not None
+
+
+# ---- opt-in strict write-fence gate ----------------------------------------
+
+
+def _strict_engine(mode=PermissionMode.FULL_AUTO, **kwargs):
+    kwargs.setdefault("cwd", "/home/u/proj")
+    return PermissionEngine(mode=mode, **kwargs)
+
+
+def test_strict_write_fence_asks_for_shells_on_an_unfenced_backend(monkeypatch):
+    monkeypatch.setenv("DEEPCODE_SANDBOX_WRITE_FENCE", "strict")
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "job")
+    engine = _strict_engine(rules=[PermissionRule("*", "*", ALLOW)])
+    for tool, arguments in (
+        ("bash", {"command": "echo hi"}),
+        ("exec", {"command": "echo hi"}),
+        ("powershell", {"command": "Get-ChildItem"}),
+    ):
+        decision, reason = engine.evaluate(tool, arguments)
+        assert decision is ASK, f"{tool}: {reason}"
+        assert "strict write-fence" in reason
+
+
+def test_strict_write_fence_does_not_touch_other_tools(monkeypatch, tmp_path):
+    monkeypatch.setenv("DEEPCODE_SANDBOX_WRITE_FENCE", "strict")
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "job")
+    engine = _strict_engine(cwd=str(tmp_path))
+    assert _decide(engine, "write_file", file_path=str(tmp_path / "a.txt")) is ALLOW
+    assert _decide(engine, "read_file", file_path=str(tmp_path / "a.txt")) is ALLOW
+
+
+def test_strict_write_fence_steps_aside_for_a_fenced_backend(monkeypatch):
+    monkeypatch.setenv("DEEPCODE_SANDBOX_WRITE_FENCE", "strict")
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "bwrap")
+    assert _decide(_strict_engine(), "bash", command="echo hi") is ALLOW
+
+
+def test_strict_write_fence_is_opt_in(monkeypatch):
+    monkeypatch.delenv("DEEPCODE_SANDBOX_WRITE_FENCE", raising=False)
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "job")
+    assert _decide(_strict_engine(), "bash", command="echo hi") is ALLOW
+
+
+def test_strict_write_fence_keeps_plan_and_bypass_contracts(monkeypatch):
+    monkeypatch.setenv("DEEPCODE_SANDBOX_WRITE_FENCE", "strict")
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "job")
+    # plan mode keeps its DENY upper bound for mutating tools.
+    assert _decide(_strict_engine(PermissionMode.PLAN), "bash", command="echo hi") is DENY
+    # bypass means "never ask"; it stays that way.
+    assert (
+        _decide(_strict_engine(PermissionMode.BYPASS), "bash", command="echo hi")
+        is ALLOW
+    )
+
+
+def test_strict_write_fence_fails_closed_when_approvals_are_off(monkeypatch):
+    monkeypatch.setenv("DEEPCODE_SANDBOX_WRITE_FENCE", "strict")
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "job")
+    engine = _strict_engine(approval_policy=ApprovalPolicy.NEVER)
+    decision, reason = engine.evaluate("bash", {"command": "echo hi"})
+    assert decision is DENY
+    assert "approval policy is never" in reason
+
+
+def test_auto_mode_destructive_powershell_requires_confirmation():
+    engine = PermissionEngine(mode=PermissionMode.AUTO, cwd="/home/u/proj")
+    decision, reason = engine.evaluate(
+        "powershell",
+        {"command": "Remove-Item -Recurse -Force C:\\temp\\thing"},
+    )
+    assert decision is ASK
+    assert "destructive" in reason
+
+
+def test_strict_write_fence_never_overrides_deny_rule(monkeypatch):
+    monkeypatch.setenv("DEEPCODE_SANDBOX_WRITE_FENCE", "strict")
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "job")
+    engine = _strict_engine(rules=[PermissionRule("*", "*", DENY)])
+    decision, _reason = engine.evaluate("bash", {"command": "echo hi"})
+    assert decision is DENY
+
+
+def test_strict_write_fence_never_overrides_claude_deny(monkeypatch):
+    from core.harness.claude_settings import (
+        ClaudePermissionSettings,
+        parse_claude_permission_rules,
+    )
+
+    monkeypatch.setenv("DEEPCODE_SANDBOX_WRITE_FENCE", "strict")
+    monkeypatch.setattr("core.harness.sandbox.sandbox_backend", lambda: "job")
+    claude = ClaudePermissionSettings(
+        deny=parse_claude_permission_rules(["Bash(rm:*)"]),
+        sources=("test",),
+    )
+    engine = _strict_engine(claude_rules=claude)
+    decision, _reason = engine.evaluate("bash", {"command": "rm -rf x"})
+    assert decision is DENY

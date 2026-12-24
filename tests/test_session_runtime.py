@@ -85,6 +85,45 @@ def test_idle_agent_runtime_is_rebuilt_when_configuration_token_changes(
     asyncio.run(exercise())
 
 
+def test_added_directories_rebuild_an_idle_runtime(tmp_path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    session = store.create_session(
+        title="add-dir",
+        metadata={"workspace": str(tmp_path)},
+    )
+    factory = _Factory()
+    registry = SessionRuntimeRegistry(store, factory)
+
+    async def exercise() -> None:
+        first = await registry.acquire(
+            session.session_id,
+            workspace=str(tmp_path),
+            model=None,
+            approval_callback=lambda *_args: False,
+        )
+        registry.release(session.session_id)
+
+        # ``/add-dir`` persists the root; the next Turn must not keep the old
+        # runtime that was built without it.
+        store.update_metadata(
+            session.session_id,
+            {"additional_directories": [str(shared)]},
+        )
+        rebuilt = await registry.acquire(
+            session.session_id,
+            workspace=str(tmp_path),
+            model=None,
+            approval_callback=lambda *_args: False,
+        )
+        assert rebuilt is not first
+        assert first.closed is True
+        await registry.close_all()
+
+    asyncio.run(exercise())
+
+
 def test_permission_snapshot_is_part_of_runtime_identity(tmp_path) -> None:
     class PermissionFactory(_Factory):
         def __init__(self) -> None:
@@ -348,6 +387,49 @@ def test_compaction_is_refused_while_a_turn_runs(tmp_path) -> None:
         with pytest.raises(ConflictError):
             await registry.compact_live_history(session.session_id)
         registry.release(session.session_id)
+        await registry.close_all()
+
+    asyncio.run(exercise())
+
+
+def test_session_max_iterations_reaches_factory(tmp_path) -> None:
+    class MaxIterFactory(_Factory):
+        def __init__(self) -> None:
+            super().__init__()
+            self.caps = []
+
+        def create(
+            self,
+            *,
+            workspace,
+            model,
+            approval_callback,
+            max_iterations_override=None,
+        ):
+            self.caps.append(max_iterations_override)
+            return super().create(
+                workspace=workspace,
+                model=model,
+                approval_callback=approval_callback,
+            )
+
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create_session(
+        title="max-iterations",
+        metadata={"workspace": str(tmp_path)},
+    )
+    store.update_metadata(session.session_id, {"max_iterations": 7})
+    factory = MaxIterFactory()
+    registry = SessionRuntimeRegistry(store, factory)
+
+    async def exercise() -> None:
+        await registry.acquire(
+            session.session_id,
+            workspace=str(tmp_path),
+            model=None,
+            approval_callback=lambda *_args: False,
+        )
+        assert factory.caps == [7]
         await registry.close_all()
 
     asyncio.run(exercise())

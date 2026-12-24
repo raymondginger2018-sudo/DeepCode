@@ -1,0 +1,13 @@
+{
+  "name": "deep",
+  "description": "Maximum coverage: more iterations and active checks, keep every response for evidence.",
+  "version": "1.0.0",
+  "approval_mode": "writes",
+  "max_iterations": 120,
+  "parallelism": 2,
+  "request_timeout_s": 120,
+  "retention": "keep_all",
+  "analysis": {"passive": true, "active": true, "deep": true, "max_requests_per_endpoint": 50},
+  "telemetry": true,
+  "tags": ["coverage", "slow"]
+}

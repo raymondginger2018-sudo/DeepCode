@@ -56,6 +56,26 @@ def test_finalized_deletion_removes_canonical_bytes_and_index(tmp_path: Path) ->
     assert list((store.root / ".trash").iterdir()) == []
 
 
+def test_staged_deletion_removes_persisted_index_signature(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    session = store.create_session(session_id="session-a", title="Search me")
+    store.append_message(session.session_id, "user", "unique deletion needle")
+    store.list_sessions()
+    signatures = store._index.load_signatures()
+    assert signatures is not None and session.session_id in signatures
+
+    with store.deletion_guard(session.session_id) as guarded:
+        ticket = guarded.stage()
+        signatures = store._index.load_signatures()
+        assert signatures is not None and session.session_id not in signatures
+        guarded.rollback(ticket)
+
+    restarted = SessionStore(tmp_path / "sessions")
+    assert [
+        hit.session_id for hit in restarted.search_sessions("deletion needle")
+    ] == [session.session_id]
+
+
 def test_pending_tombstone_prevents_explicit_id_recreation(tmp_path: Path) -> None:
     store = SessionStore(tmp_path / "sessions")
     session = store.create_session(session_id="session-a")

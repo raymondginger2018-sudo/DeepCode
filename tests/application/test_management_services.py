@@ -565,6 +565,7 @@ def test_settings_layering_and_scoped_updates_do_not_copy_project_overrides(
             "permissionMode": "plan",
             "permissions": rules,
             "sandbox": True,
+            "trustRepoInstructions": False,
         }
         user_raw = json.loads(
             (home / "deepcode_config.json").read_text(encoding="utf-8")

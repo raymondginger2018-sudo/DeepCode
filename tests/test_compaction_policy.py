@@ -43,6 +43,32 @@ def _todo(*steps: str) -> str:
     return "\n".join(f"- [ ] {step}" for step in steps)
 
 
+def _structured_turn(
+    steps: list[dict],
+    *,
+    call_id: str = "call-1",
+    name: str = "update_plan",
+) -> dict:
+    return {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "arguments": json.dumps({"plan": steps}),
+                },
+            }
+        ],
+    }
+
+
+def _step(step: str, status: str) -> dict:
+    return {"step": step, "status": status}
+
+
 # --------------------------------------------------------------------------
 # Economics
 # --------------------------------------------------------------------------
@@ -193,6 +219,69 @@ def test_other_tools_are_not_boundaries():
 
 def test_empty_plan_is_ignored():
     assert detect_boundary([_plan_turn("no checkboxes here")]) is None
+
+
+def test_real_structured_plan_completion_is_a_boundary():
+    """The live update_plan tool sends a list of {step, status} objects."""
+    messages = [
+        {"role": "user", "content": "go"},
+        _structured_turn([_step("a", "completed"), _step("b", "completed")]),
+    ]
+    signal = detect_boundary(messages)
+    assert signal is not None
+    assert signal.kind == "plan_completed"
+    assert "2/2" in signal.evidence
+
+
+def test_real_structured_plan_advance_is_a_boundary():
+    messages = [
+        _structured_turn(
+            [_step("a", "completed"), _step("b", "in_progress")],
+            call_id="call-1",
+        ),
+        {"role": "tool", "content": "ok"},
+        _structured_turn(
+            [_step("a", "completed"), _step("b", "completed"), _step("c", "pending")],
+            call_id="call-2",
+        ),
+    ]
+    signal = detect_boundary(messages)
+    assert signal is not None
+    assert signal.kind == "plan_step_completed"
+    assert "1 -> 2/3" in signal.evidence
+
+
+def test_structured_plan_rewritten_without_progress_is_not_a_boundary():
+    same = [_step("a", "completed"), _step("b", "pending")]
+    messages = [
+        _structured_turn(same, call_id="call-1"),
+        {"role": "tool", "content": "ok"},
+        _structured_turn(same, call_id="call-2"),
+    ]
+    assert detect_boundary(messages) is None
+
+
+def test_structured_empty_plan_ignored_and_status_aliases_normalized():
+    assert detect_boundary([_structured_turn([])]) is None
+    messages = [
+        {"role": "user", "content": "go"},
+        _structured_turn([_step("a", "Done"), _step("b", "Finished")]),
+    ]
+    signal = detect_boundary(messages)
+    assert signal is not None
+    assert "2/2" in signal.evidence
+
+
+def test_legacy_plan_alias_tool_name_is_a_boundary():
+    messages = [
+        {"role": "user", "content": "go"},
+        _structured_turn(
+            [_step("a", "completed"), _step("b", "completed")], name="plan"
+        ),
+    ]
+    signal = detect_boundary(messages)
+    assert signal is not None
+    assert signal.kind == "plan_completed"
 
 
 # --------------------------------------------------------------------------
@@ -428,6 +517,11 @@ def test_runner_seam_approves_at_a_fresh_boundary_when_it_repays():
         _plan_turn(_done("a", "b"), call_id="call-1"),
     ]
     assert runner._boundary_compaction_due(spec, messages, 80_000, BUDGET) is True
+    structured = [
+        {"role": "user", "content": "do the thing"},
+        _structured_turn([_step("a", "completed"), _step("b", "completed")]),
+    ]
+    assert runner._boundary_compaction_due(spec, structured, 80_000, BUDGET) is True
 
 
 def test_runner_seam_holds_without_a_boundary():

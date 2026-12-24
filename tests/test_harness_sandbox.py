@@ -922,3 +922,87 @@ def test_a_read_only_command_reads_but_cannot_write(tmp_path):
         assert (result.returncode != 0) == bool(code), (command, result.stderr)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["a.txt"]
     assert (tmp_path / "a.txt").read_text() == "hi"
+
+
+# ---- backend descriptions and the opt-in strict write fence ---------------
+
+
+@pytest.mark.parametrize("backend", ["seatbelt", "bwrap", "docker", "job", "none"])
+def test_describe_backend_covers_every_selectable_backend(backend):
+    assert sandbox.describe_backend(backend)
+
+
+def test_describe_backend_is_honest_about_the_windows_job():
+    text = sandbox.describe_backend("job")
+    assert "process-tree" in text
+    assert "NOT fenced" in text
+
+
+def test_strict_write_fence_is_explicitly_opt_in(monkeypatch):
+    monkeypatch.delenv(sandbox.STRICT_WRITE_FENCE_ENV, raising=False)
+    assert sandbox.strict_write_fence_enabled() is False
+    for value in ("1", "true", "on", "yes"):
+        monkeypatch.setenv(sandbox.STRICT_WRITE_FENCE_ENV, value)
+        assert sandbox.strict_write_fence_enabled() is False
+    monkeypatch.setenv(sandbox.STRICT_WRITE_FENCE_ENV, "strict")
+    assert sandbox.strict_write_fence_enabled() is True
+
+
+def test_bash_description_does_not_promise_a_write_fence_on_windows(
+    monkeypatch, tmp_path
+):
+    from core.harness.tools.shell import BashTool
+
+    monkeypatch.setattr("core.harness.tools.shell.fences_writes", lambda: False)
+    text = BashTool(str(tmp_path)).description
+    assert "does NOT fence filesystem writes" in text
+    assert "writes are fenced" not in text
+
+
+def test_bash_description_keeps_the_fence_promise_when_it_holds(
+    monkeypatch, tmp_path
+):
+    from core.harness.tools.shell import BashTool
+
+    monkeypatch.setattr("core.harness.tools.shell.fences_writes", lambda: True)
+    assert "writes are fenced" in BashTool(str(tmp_path)).description
+
+
+def test_powershell_description_is_honest_about_an_unfenced_backend(
+    tmp_path, monkeypatch
+):
+    from core.harness.tools.powershell import PowerShellTool
+
+    monkeypatch.setattr("core.harness.tools.powershell.fences_writes", lambda: False)
+    tool = PowerShellTool(
+        str(tmp_path),
+        shell=("powershell.exe", "-NoProfile", "-NonInteractive", "-Command"),
+    )
+    text = tool.description
+    assert "does NOT fence filesystem writes" in text
+    assert "write outside the workspace" in text
+    assert "not wrapped by the command sandbox" not in text
+
+
+def test_powershell_description_names_the_full_access_decision(tmp_path):
+    from core.harness.tools.powershell import PowerShellTool
+
+    tool = PowerShellTool(
+        str(tmp_path),
+        shell=("powershell.exe", "-NoProfile", "-NonInteractive", "-Command"),
+        sandbox_enabled=False,
+    )
+    assert "disabled by the current Full Access profile" in tool.description
+
+
+def test_powershell_description_promises_the_fence_where_it_holds(
+    tmp_path, monkeypatch
+):
+    from core.harness.tools.powershell import PowerShellTool
+
+    monkeypatch.setattr("core.harness.tools.powershell.fences_writes", lambda: True)
+    tool = PowerShellTool(
+        str(tmp_path),
+        shell=("powershell.exe", "-NoProfile", "-NonInteractive", "-Command"),
+    )
+    assert "writes are fenced" in tool.description

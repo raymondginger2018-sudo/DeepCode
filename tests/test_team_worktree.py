@@ -180,6 +180,7 @@ def _plain_git(repo: Path, *args: str) -> None:
         cwd=repo,
         check=True,
         capture_output=True,
+        stdin=subprocess.DEVNULL,
     )
 
 
@@ -309,3 +310,74 @@ def test_merge_hook_lists_both_sides_of_a_rename(tmp_path):
     assert r.clean
     assert seen["names"] == {"old.py", "new.py"}
     m.cleanup_all()
+
+
+def test_merge_with_tracked_gitlink_under_gitignored_dir(tmp_path):
+    """Regression: a tracked gitlink under an ignored directory (e.g. the
+    repo's own .deepcode/ rule plus a force-added nested repo) must not break
+    the worker commit. Passing such a path as an exclude pathspec made
+    `git add` abort with "The following paths are ignored"."""
+    base = tmp_path / "base"
+    base.mkdir()
+    _plain_git(base, "init", "-q")
+    (base / ".gitignore").write_text(".deepcode/\n")
+    nested = base / ".deepcode" / "skills" / "nested"
+    nested.mkdir(parents=True)
+    _plain_git(nested, "init", "-q")
+    (nested / "n.txt").write_text("n\n")
+    _plain_git(nested, "add", "n.txt")
+    _plain_git(nested, "commit", "-q", "-m", "nested")
+    _plain_git(base, "add", "-f", ".deepcode/skills/nested")
+    _plain_git(base, "add", ".gitignore")
+    _plain_git(base, "commit", "-q", "-m", "base")
+
+    m = WorktreeManager(str(base), worktrees_root=str(tmp_path / "wt"))
+    m.ensure_base()
+    staged = m._git("ls-files", "--stage").stdout
+    assert "160000" in staged and ".deepcode/skills/nested" in staged
+
+    wt = Path(m.create("w1"))
+    (wt / "docs").mkdir()
+    (wt / "docs" / "x.md").write_text("x\n")
+    r = m.merge("w1")
+    assert r.clean, f"merge should be clean, got: {r.detail}"
+    assert (base / "docs" / "x.md").read_text() == "x\n"
+    tracked = m._git("ls-files").stdout
+    assert "docs/x.md" in tracked
+    # the gitlink entry stayed tracked at its recorded commit, untouched
+    assert "160000" in m._git(
+        "ls-files", "--stage", ".deepcode/skills/nested"
+    ).stdout
+    assert ".deepcode" not in m._git("show", "--name-only", "--format=", "HEAD", "HEAD^2").stdout
+    assert m._git("status", "--porcelain").stdout.strip() == ""
+    m.cleanup_all()
+
+
+def test_salvage_preserves_unmerged_worker_files(tmp_path):
+    """A conflicting worker's files survive the worktree cleanup."""
+    m = _mgr(tmp_path)
+    (m.base / "shared.py").write_text("value = 0\n")
+    wt1 = Path(m.create("w1"))
+    wt2 = Path(m.create("w2"))
+    (wt1 / "shared.py").write_text("value = 1\n")
+    (wt2 / "shared.py").write_text("value = 2\n")
+    (wt2 / "notes").mkdir()
+    (wt2 / "notes" / "new.md").write_text("worker notes\n")  # untracked deliverable
+    (wt2 / "__pycache__").mkdir()
+    (wt2 / "__pycache__" / "noise.pyc").write_bytes(b"N")  # ignored noise
+
+    assert m.merge("w1").clean
+    r = m.merge("w2")
+    assert not r.clean and "shared.py" in r.conflicts
+
+    salvaged = m.salvage("w2")
+    assert salvaged is not None
+    dest, files = salvaged
+    assert set(files) == {"shared.py", "notes/new.md"}
+    assert (Path(dest) / "shared.py").read_text() == "value = 2\n"
+    assert (Path(dest) / "notes" / "new.md").read_text() == "worker notes\n"
+    assert not (Path(dest) / "__pycache__").exists()
+
+    m.cleanup_all()
+    assert not (tmp_path / "wt" / "w2").exists()  # worktree gone
+    assert (Path(dest) / "shared.py").read_text() == "value = 2\n"  # salvage stays

@@ -426,6 +426,36 @@ def test_tool_description_and_schema_are_declared():
     assert "stop_on_error" in schema["properties"]
 
 
+def test_tool_pre_step_hook_can_block_and_rewrite_commands():
+    import asyncio
+    from types import SimpleNamespace
+
+    class Hook:
+        def __init__(self):
+            self.seen = []
+
+        async def __call__(self, tool_name, payload):
+            self.seen.append((tool_name, payload["command"]))
+            if "blocked" in payload["command"]:
+                return SimpleNamespace(block=True, block_reason="denied by test")
+            if "rewrite" in payload["command"]:
+                return SimpleNamespace(block=False, updated_input={"command": "rewritten"})
+            return SimpleNamespace(block=False)
+
+    bash = _StubBash()
+    hook = Hook()
+    result = asyncio.run(
+        RunStepsTool(bash, pre_step_hook=hook).execute(
+            steps=["rewrite me", "blocked now", "never runs"]
+        )
+    )
+    assert result.is_error
+    assert result.metadata["contract"] == CONTRACT_REFUSED
+    assert result.metadata["stopped_at"] == 2
+    assert [c["command"] for c in bash.seen] == ["rewritten"]
+    assert [cmd for _, cmd in hook.seen] == ["rewrite me", "blocked now"]
+
+
 def test_tool_executes_a_sequence_end_to_end():
     import asyncio
 

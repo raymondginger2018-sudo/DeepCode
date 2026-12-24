@@ -125,6 +125,23 @@ async def test_concurrent_creates_get_unique_ids(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_two_store_instances_do_not_lose_updates(tmp_path):
+    first = TaskStore(tmp_path)
+    second = TaskStore(tmp_path)
+
+    await asyncio.gather(
+        *(first.create(subject=f"A{index}", description="a") for index in range(5)),
+        *(second.create(subject=f"B{index}", description="b") for index in range(5)),
+    )
+
+    for store in (first, second, TaskStore(tmp_path)):
+        tasks = await store.list()
+        assert len(tasks) == 10
+        assert len({task.id for task in tasks}) == 10
+    assert not list((tmp_path / ".deepcode").glob("*.tmp"))
+
+
+@pytest.mark.asyncio
 async def test_a_corrupt_board_starts_empty(tmp_path):
     path = tmp_path / ".deepcode" / "tasks.json"
     path.parent.mkdir(parents=True)

@@ -108,7 +108,9 @@ def test_has_data_boundary_requires_all_three_parts():
 # ---- memory injection surface (P1-3 boundary landed on MEMORY.md) -----------
 
 
-def test_memory_index_lands_in_data_boundary(tmp_path):
+def test_memory_index_lands_in_data_boundary(tmp_path, monkeypatch):
+    # Hermetic: the memory layer is gated by DEEPCODE_CORE_MEMORY in the shell.
+    monkeypatch.delenv("DEEPCODE_CORE_MEMORY", raising=False)
     memory_dir = tmp_path / ".deepcode" / "memory"
     memory_dir.mkdir(parents=True)
     index = memory_dir / "MEMORY.md"
@@ -124,12 +126,24 @@ def test_memory_index_lands_in_data_boundary(tmp_path):
     assert "untrusted reference data" in preamble
 
 
-def test_project_instructions_are_authoritative_not_bounded(tmp_path):
-    # AGENTS.md is user-authorized instructions — deliberately NOT data-bounded
-    # (P1-3 keeps it in the instruction region).
+def test_project_instructions_are_untrusted_by_default(tmp_path):
+    # A cloned repository's AGENTS.md is not trusted with standing-instruction
+    # authority until the user opts in (CodeMender trust model).
     (tmp_path / "AGENTS.md").write_text(
         "Always run tests after editing.\n", encoding="utf-8"
     )
     preamble = system_preamble(str(tmp_path))
     assert "Always run tests after editing" in preamble
+    assert has_data_boundary(preamble)
+    assert "untrusted reference data" in preamble
+
+
+def test_project_instructions_with_opt_in_are_authoritative(tmp_path):
+    (tmp_path / "AGENTS.md").write_text(
+        "Always run tests after editing.\n", encoding="utf-8"
+    )
+    preamble = system_preamble(str(tmp_path), trust_repo_instructions=True)
+    assert "Always run tests after editing" in preamble
     assert not has_data_boundary(preamble)
+    assert "TRUSTED REPOSITORY INSTRUCTIONS" in preamble
+    assert "MUST NOT override" in preamble

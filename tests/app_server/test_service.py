@@ -471,9 +471,97 @@ def test_same_port_restart_after_server_closes_a_live_connection(tmp_path, monke
             stop_service(files, timeout=5, cancel_running=True)
 
 
-def test_a_service_manager_starts_on_its_own_port_not_the_previous_one(
+def test_a_service_manager_preserves_the_previous_port(
     tmp_path, monkeypatch
 ):
+    import cli.service_cli as service_cli
+
+    started = []
+    waited = []
+
+    class Agent:
+        path = tmp_path / "agent.plist"
+
+        def start(self, *, port=None):
+            started.append(port)
+
+    Agent.path.write_text("")
+    monkeypatch.setattr(service_cli, "_service_manager", lambda _files: Agent())
+    # Windows launches on-demand starts detached (4-6s) and keeps the task
+    # for logon; force the manager path this test is about.
+    monkeypatch.setattr(service_cli, "_prefer_detached_launch", lambda: False)
+
+    def ready(client, timeout, *, port=None, **kwargs):
+        waited.append(port)
+        return {}
+
+    monkeypatch.setattr(service_cli, "_wait_ready", ready)
+
+    start_service(ServiceFiles(tmp_path / "state.sqlite3"), previous_port=4123)
+
+    # The installed task is started on the prior address instead of silently
+    # reverting to the default port.
+    assert started == [4123]
+    assert waited == [4123]
+
+
+def test_restart_preserves_previous_non_default_port_with_manager(
+    tmp_path, monkeypatch
+):
+    import cli.service_cli as service_cli
+
+    files = ServiceFiles(tmp_path / "state.sqlite3")
+    lease = files.acquire()
+    try:
+        files.publish(
+            ServiceRecord("a" * 32, str(files.database), os.getpid(), 4123),
+            "b" * 64,
+        )
+        seen = {}
+        monkeypatch.setattr(
+            service_cli,
+            "_stop_service",
+            lambda *_a, **_k: {"phase": "stopped"},
+        )
+
+        def fake_start(files, *, port, timeout, previous_port=None):
+            seen["ports"] = (port, previous_port)
+            return {"phase": "ready"}
+
+        monkeypatch.setattr(service_cli, "_start_service", fake_start)
+        assert service_cli.restart_service(
+            files, port=None, timeout=1, cancel_running=False
+        ) == {"phase": "ready"}
+        assert seen["ports"] == (None, 4123)
+    finally:
+        files.clear()
+        lease.close()
+
+
+def test_detached_start_failure_does_not_fall_back_to_manager(
+    tmp_path, monkeypatch
+):
+    import cli.service_cli as service_cli
+
+    class Agent:
+        path = tmp_path / "agent.plist"
+
+        def start(self, *, port=None):
+            raise AssertionError("manager fallback must not mask startup errors")
+
+    Agent.path.write_text("")
+    monkeypatch.setattr(service_cli, "_service_manager", lambda _files: Agent())
+    monkeypatch.setattr(service_cli, "_prefer_detached_launch", lambda: True)
+
+    def busy(*_args, **_kwargs):
+        raise ServiceUnavailable("Port 4123 is in use or reserved")
+
+    monkeypatch.setattr(service_cli, "_start_detached", busy)
+    with pytest.raises(ServiceUnavailable, match="Port 4123 is in use"):
+        start_service(ServiceFiles(tmp_path / "state.sqlite3"))
+
+
+def test_detached_spawn_error_falls_back_to_manager(tmp_path, monkeypatch):
     import cli.service_cli as service_cli
 
     started = []
@@ -486,12 +574,47 @@ def test_a_service_manager_starts_on_its_own_port_not_the_previous_one(
 
     Agent.path.write_text("")
     monkeypatch.setattr(service_cli, "_service_manager", lambda _files: Agent())
-    monkeypatch.setattr(service_cli, "_wait_ready", lambda *_a, **_k: {})
+    monkeypatch.setattr(service_cli, "_prefer_detached_launch", lambda: True)
 
-    start_service(ServiceFiles(tmp_path / "state.sqlite3"), previous_port=4123)
+    def denied(*_args, **_kwargs):
+        raise PermissionError("spawn blocked by policy")
 
-    # It was installed with a port; asking for another one is refused.
-    assert started == [None]
+    monkeypatch.setattr(service_cli, "_start_detached", denied)
+    monkeypatch.setattr(
+        service_cli,
+        "_wait_ready",
+        lambda *_a, **_k: {"phase": "ready", "port": 4123},
+    )
+    result = start_service(
+        ServiceFiles(tmp_path / "state.sqlite3"), previous_port=4123
+    )
+    assert result["phase"] == "ready"
+    assert started == [4123]
+
+
+def test_stopping_a_startup_child_kills_its_process_tree_on_windows(monkeypatch):
+    import cli.service_cli as service_cli
+
+    if os.name != "nt":
+        pytest.skip("Windows venv launchers need tree termination")
+    calls = []
+
+    class Process:
+        pid = 4321
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(
+        service_cli.subprocess,
+        "run",
+        lambda command, **kwargs: calls.append(command),
+    )
+    service_cli._stop_startup_child(Process())
+    assert calls == [["taskkill", "/T", "/F", "/PID", "4321"]]
 
 
 def test_probe_errors_identify_transport_failure_without_echoing_secrets(monkeypatch):

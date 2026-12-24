@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from core.skills.catalog import SkillCatalog, discover_skill_catalog
 from core.skills.host import SkillCatalogHost, SkillWorkspaceRegistry
 from core.skills.monitor import SkillCatalogMonitor
@@ -30,6 +32,25 @@ def _write_skill(root: Path, name: str, body: str = "Follow the workflow.") -> P
         encoding="utf-8",
     )
     return directory
+
+
+def test_monitor_env_interval_falls_back_for_invalid_values(monkeypatch) -> None:
+    for value in ("nan", "inf", "0", "-1", "not-a-number"):
+        monkeypatch.setenv("DEEPCODE_SKILL_MONITOR_INTERVAL_S", value)
+        monitor = SkillCatalogMonitor(lambda _path: None)
+        try:
+            assert monitor._interval_seconds == 2.0
+        finally:
+            monitor.close()
+
+
+def test_monitor_explicit_interval_rejects_nonpositive_or_nonfinite() -> None:
+    with pytest.raises(ValueError):
+        SkillCatalogMonitor(lambda _path: None, interval_seconds=0)
+    with pytest.raises(ValueError):
+        SkillCatalogMonitor(lambda _path: None, interval_seconds=float("nan"))
+    with pytest.raises(ValueError):
+        SkillCatalogMonitor(lambda _path: None, interval_seconds=float("inf"))
 
 
 def test_registry_reuses_host_but_turn_runtimes_remain_isolated(tmp_path: Path) -> None:

@@ -1,0 +1,84 @@
+{
+  "name": "deepcode-harness",
+  "displayName": "DeepCode",
+  "description": "DeepCode agent chat over ACP: Markdown answers, tool diffs, plans, sessions, modes and approval prompts inside VS Code.",
+  "version": "0.2.0",
+  "publisher": "deepcode",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "AI",
+    "Chat"
+  ],
+  "keywords": [
+    "agent",
+    "acp",
+    "deepcode",
+    "coding"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "deepcode.openChat",
+        "title": "DeepCode: Open Chat"
+      },
+      {
+        "command": "deepcode.newSession",
+        "title": "DeepCode: New Session"
+      },
+      {
+        "command": "deepcode.sessions",
+        "title": "DeepCode: Sessions"
+      },
+      {
+        "command": "deepcode.cancel",
+        "title": "DeepCode: Cancel Turn"
+      },
+      {
+        "command": "deepcode.restart",
+        "title": "DeepCode: Restart Agent"
+      }
+    ],
+    "configuration": {
+      "title": "DeepCode",
+      "properties": {
+        "deepcode.acpCommand": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "deepcode",
+            "acp"
+          ],
+          "description": "Command that serves ACP over stdio. A local checkout can use its interpreter, e.g. [\"C:\\\\deepcode\\\\.venv\\\\Scripts\\\\python.exe\", \"-m\", \"app_server.acp_agent\"] with deepcode.acpCwd set to the checkout root. Append \"--trust\" to trust the opened workspace for agent execution; without it a prompt returns a trust error."
+        },
+        "deepcode.acpCwd": {
+          "type": "string",
+          "default": "",
+          "description": "Working directory for the agent process. Empty uses the first workspace folder."
+        },
+        "deepcode.includeEditorContext": {
+          "type": "boolean",
+          "default": true,
+          "description": "Attach the active file, selected text and diagnostics to each prompt."
+        },
+        "deepcode.showProposedDiffs": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open a diff of the change a write/edit tool call would make before showing its approval prompt."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test tests/acp_client.test.js tests/editor_context.test.js tests/markdown.test.js",
+    "package": "npx --yes @vscode/vsce package --no-dependencies --allow-missing-repository"
+  }
+}

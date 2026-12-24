@@ -286,3 +286,48 @@ def test_spawn_tool_rejects_unknown_tool_names(tmp_path: Path) -> None:
     out = asyncio.run(tool.execute(name="x", task="t", tools=["read_file", "grep"]))
     assert "Error: unknown tool name(s) read_file" in out
     assert "Available: bash, grep, read" in out
+
+def test_disallowed_tools_is_a_deny_filter_without_a_whitelist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict = {}
+
+    class _Session:
+        def load_history(self, _messages):
+            pass
+
+        async def run_stream(self, _op):
+            class _Msg:
+                type = "task_complete"
+                final_text = "done"
+
+            class _Event:
+                msg = _Msg()
+
+            yield _Event()
+
+        async def aclose(self):
+            pass
+
+    def scripted_build(**kwargs):
+        captured.update(kwargs)
+        return _Session(), "m", object()
+
+    monkeypatch.setattr("core.agent_setup.build_agent_session", scripted_build)
+
+    async def scenario() -> None:
+        control = _control(tmp_path)
+        agent_id = control.spawn(
+            "review", name="r", isolate=False, disallowed_tools=["bash"]
+        )
+        sub = control.get(agent_id)
+        assert sub is not None
+        await sub.settled.wait()
+        await control.cancel_running()
+
+    asyncio.run(scenario())
+    assert captured["tool_filter"] is not None
+    assert captured["tool_filter"](("read", "bash", "mcp_demo_echo")) == (
+        "read",
+        "mcp_demo_echo",
+    )

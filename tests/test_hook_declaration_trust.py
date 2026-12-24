@@ -295,6 +295,64 @@ def test_a_project_trusted_before_hook_approval_adopts_its_hooks_once(
     assert projects.hook_approval(legacy.id) == ProjectHookApproval(digest)
 
 
+def test_hooks_rpc_uses_the_thread_workspace_for_listing_and_approval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app_server.connection import ConnectionState
+    from app_server.dispatcher import Dispatcher
+    from app_server.protocol.models import Request
+    from core.application import DeepCodeApplication
+
+    home = tmp_path / "home"
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    workspace = tmp_path / "ws"
+    subdir = workspace / "sub"
+    subdir.mkdir(parents=True)
+    _write(_project_hooks(subdir), _DECLARATION_V1)
+    sub_digest = declaration_digest(str(subdir))
+    application = DeepCodeApplication.open(tmp_path / "state.sqlite3")
+    dispatcher = Dispatcher(application, ConnectionState(application.broker))
+
+    def call(method: str, params: dict[str, Any]) -> Any:
+        return dispatcher.dispatch(Request(method, params))
+
+    try:
+        call(
+            "initialize",
+            {
+                "protocolVersion": "1.0",
+                "clientInfo": {"name": "hook-workspace-test", "version": "1"},
+            },
+        )
+        project_id = call("project/add", {"path": str(workspace)})["project"]["id"]
+        call("project/update", {"projectId": project_id, "trustState": "trusted"})
+        thread = application.threads.start(
+            project_id,
+            title="subdir",
+            workspace_path=str(subdir),
+        )
+
+        listing = call("hooks/list", {"threadId": thread.id})
+        assert [hook["source"] for hook in listing["hooks"]] == ["project"]
+        assert listing["projectHooks"]["digest"] == sub_digest
+        assert listing["projectHooks"]["status"] == "unapproved"
+
+        approved = call(
+            "hooks/approve",
+            {"threadId": thread.id, "digest": listing["projectHooks"]["digest"]},
+        )
+        assert approved["projectHooks"]["status"] == "approved"
+        # The Turn reads this stored digest and rediscovers hooks under the
+        # Thread's workspace, so the digest it compares is the same one.
+        assert application.projects.hook_approval(project_id) == ProjectHookApproval(
+            sub_digest
+        )
+    finally:
+        application.close()
+
+
 def test_approving_requires_the_digest_that_is_current(
     tmp_path: Path, projects: ProjectService
 ) -> None:

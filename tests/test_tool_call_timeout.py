@@ -184,7 +184,8 @@ def test_no_budget_means_no_deadline() -> None:
     result, tool_message = _run(tool)
 
     assert result.final_content == "done"
-    assert tool_message["content"] == "slept"
+    # Tool results are framed as untrusted data (core.harness.untrusted).
+    assert "slept" in tool_message["content"]
 
 
 def test_outer_cancellation_passes_through_unchanged() -> None:

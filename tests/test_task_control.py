@@ -15,6 +15,7 @@ class _Shell:
         self.id = shell_id
         self.output = output
         self.exit_code: int | None = None
+        self.read_offset = 0
 
     @property
     def running(self) -> bool:
@@ -30,6 +31,21 @@ class _Shells:
         if self.shell is not None and self.shell.id == shell_id:
             return self.shell
         return None
+
+    async def read_output(self, shell: _Shell, *, wait_seconds: float = 0.0):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max(0.0, wait_seconds)
+        while True:
+            pending = shell.output[shell.read_offset :]
+            if pending:
+                shell.read_offset += len(pending)
+                return pending, False
+            if not shell.running:
+                return "", False
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return "", False
+            await asyncio.sleep(min(0.01, remaining))
 
     async def kill(self, shell: _Shell) -> None:
         self.killed.append(shell.id)
@@ -51,7 +67,7 @@ async def test_output_returns_the_current_state_without_blocking():
 
 @pytest.mark.asyncio
 async def test_output_waits_for_completion():
-    shell = _Shell()
+    shell = _Shell(output="")
     tool = TaskOutputTool(_Shells(shell))
 
     async def finish():
@@ -88,6 +104,41 @@ async def test_output_rejects_an_unknown_task():
 
     assert result.is_error is True
     assert "No task found" in result
+
+
+@pytest.mark.asyncio
+async def test_output_reads_a_real_background_shell(tmp_path):
+    from core.harness.tools.background import get_background_shells
+    from core.harness.tools.shell import BashTool
+
+    bash = BashTool(str(tmp_path), sandbox_enabled=False)
+    started = await bash.execute(
+        command="printf 'real-output\\n'", run_in_background=True
+    )
+    shell_id = started.metadata["shell_id"]
+    try:
+        result = await TaskOutputTool(get_background_shells(str(tmp_path))).execute(
+            task_id=shell_id, block=True, timeout=5000
+        )
+        payload = json.loads(str(result))
+        assert "real-output" in payload["output"]
+    finally:
+        shells = get_background_shells(str(tmp_path))
+        shell = shells.get(shell_id)
+        if shell is not None:
+            await shells.kill(shell)
+
+
+@pytest.mark.asyncio
+async def test_output_accepts_the_deprecated_shell_id_alias():
+    shell = _Shell(output="aliased")
+    tool = TaskOutputTool(_Shells(shell))
+
+    result = await tool.execute(shell_id="bash-1", block=False)
+    payload = json.loads(str(result))
+
+    assert payload["task_id"] == "bash-1"
+    assert payload["output"] == "aliased"
 
 
 @pytest.mark.asyncio

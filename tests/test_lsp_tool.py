@@ -118,6 +118,81 @@ async def test_an_unknown_extension_reports_no_server(tmp_path):
         await tool.aclose()
 
 
+@pytest.mark.asyncio
+async def test_diagnostics_timeout_clears_a_raced_event(tmp_path, monkeypatch):
+    from core.harness import lsp as lsp_module
+    from core.harness.lsp import LSPClient
+
+    server = LSPServer("fake", (sys.executable, str(_FIXTURE)), "python", (".py",))
+    client = LSPClient(server, tmp_path)
+    path = tmp_path / "sample.py"
+    path.write_text("x = 1\n")
+
+    class RacedEvent:
+        def __init__(self) -> None:
+            self._set = True
+
+        def is_set(self) -> bool:
+            return self._set
+
+        async def wait(self) -> bool:
+            raise Exception("unreachable")
+
+        def set(self) -> None:
+            self._set = True
+
+        def clear(self) -> None:
+            self._set = False
+
+    raced = RacedEvent()
+    uri = lsp_module._uri_key(lsp_module._uri_for(path))
+    client._diagnostic_events[uri] = raced  # type: ignore[assignment]
+
+    async def fake_open(_path):
+        return None
+
+    async def fake_wait_for(awaitable, timeout):
+        # Simulate wait_for timing out while the event was already set.
+        close = getattr(awaitable, "close", None)
+        if callable(close):
+            close()
+        raise TimeoutError
+
+    monkeypatch.setattr(client, "did_open", fake_open)
+    monkeypatch.setattr(lsp_module.asyncio, "wait_for", fake_wait_for)
+
+    assert await client.diagnostics(path) == []
+    assert raced.is_set() is False
+
+
+@pytest.mark.asyncio
+async def test_dead_cached_client_is_replaced(tmp_path):
+    (tmp_path / "sample.py").write_text("x = 1\n")
+    server = LSPServer(
+        "fake",
+        (sys.executable, str(_FIXTURE)),
+        "python",
+        (".py",),
+    )
+    manager = LSPManager(tmp_path, servers=[server])
+    try:
+        first = await manager.client_for(tmp_path / "sample.py")
+        assert first is not None and first.alive
+        assert first._process is not None
+        first._process.kill()
+        await first._process.wait()
+        assert first.alive is False
+
+        second = await manager.client_for(tmp_path / "sample.py")
+        assert second is not None
+        assert second is not first
+        assert second.alive is True
+        diagnostics = await second.diagnostics(tmp_path / "sample.py")
+        assert diagnostics and "undefined name 'x'" in diagnostics[0]["message"]
+    finally:
+        await manager.close()
+
+
 def test_a_server_beside_the_interpreter_is_found_without_path(monkeypatch, tmp_path):
     from core.harness import lsp
 

@@ -319,6 +319,95 @@ async def test_grep_invalid_regex_is_error(tmp_path):
     assert out.startswith("Error: invalid regular expression")
 
 
+def test_rg_permission_errors_are_recognised_across_locales():
+    from core.harness.tools.search import _rg_failed_only_on_unreadable_paths
+
+    assert _rg_failed_only_on_unreadable_paths(
+        "rg: C:/deepcode/tmp0pzigcrl: 拒绝访问。 (os error 5)\n".encode()
+    )
+    assert _rg_failed_only_on_unreadable_paths(
+        b"rg: /ws/secret: Permission denied (os error 13)\n"
+    )
+    assert not _rg_failed_only_on_unreadable_paths(b"rg: unrecognized flag --pre\n")
+    assert not _rg_failed_only_on_unreadable_paths(b"")
+
+
+@pytest.mark.asyncio
+async def test_grep_keeps_rg_results_when_only_unreadable_paths_failed(
+    tmp_path, monkeypatch
+):
+    """rg exits 2 when any single subdirectory can't be opened (permission
+    denied) even though the search itself completed. Treating that as failure
+    sent whole-workspace greps into the pure-Python walk, which ignores
+    .gitignore and pinned the service for tens of minutes on a big tree."""
+    (tmp_path / "a.py").write_text("hit\n")
+
+    async def fake_run(argv, *, timeout):
+        return (
+            2,
+            b"a.py\x001:hit\n",
+            "rg: C:/deepcode/tmp0pzigcrl: 拒绝访问。 (os error 5)\n".encode(),
+        )
+
+    async def fail(*args, **kwargs):
+        raise AssertionError("fell back to the Python walk")
+
+    monkeypatch.setattr("core.harness.tools.search.shutil.which", lambda _: "rg")
+    monkeypatch.setattr("core.harness.tools.search.run_captured", fake_run)
+    monkeypatch.setattr(GrepTool, "_python_grep", fail)
+
+    out = await GrepTool(str(tmp_path)).execute(pattern="hit")
+
+    assert out == "a.py:1:hit"
+
+
+@pytest.mark.asyncio
+async def test_grep_still_falls_back_when_rg_itself_fails(tmp_path, monkeypatch):
+    (tmp_path / "a.py").write_text("hit\n")
+    called = []
+
+    async def fake_run(argv, *, timeout):
+        return 2, b"", b"rg: unrecognized flag --bogus\n"
+
+    def stub(self, *args, **kwargs):
+        called.append(args)
+        return [], None
+
+    monkeypatch.setattr("core.harness.tools.search.shutil.which", lambda _: "rg")
+    monkeypatch.setattr("core.harness.tools.search.run_captured", fake_run)
+    monkeypatch.setattr(GrepTool, "_python_grep", stub)
+
+    out = await GrepTool(str(tmp_path)).execute(pattern="hit")
+
+    assert called and out == "No matches."
+
+
+@pytest.mark.asyncio
+async def test_python_grep_fallback_stops_at_the_file_cap(tmp_path, monkeypatch):
+    for i in range(5):
+        (tmp_path / f"f{i}.txt").write_text("needle\n")
+    monkeypatch.setattr("core.harness.tools.search.shutil.which", lambda _: None)
+    monkeypatch.setattr("core.harness.tools.search._MAX_PY_SCAN_FILES", 3)
+
+    out = await GrepTool(str(tmp_path)).execute(pattern="needle")
+
+    hits = [line for line in out.splitlines() if line.endswith(":1:needle")]
+    assert len(hits) == 3
+    assert "scan stopped after 3 files" in out
+
+
+@pytest.mark.asyncio
+async def test_python_grep_fallback_stops_at_the_time_budget(tmp_path, monkeypatch):
+    (tmp_path / "a.txt").write_text("needle\n")
+    monkeypatch.setattr("core.harness.tools.search.shutil.which", lambda _: None)
+    monkeypatch.setattr("core.harness.tools.search._PY_SCAN_BUDGET_S", -1.0)
+
+    out = await GrepTool(str(tmp_path)).execute(pattern="needle")
+
+    assert out.startswith("No matches.")
+    assert "scan stopped after" in out
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="runs a shell script")
 @pytest.mark.skipif(shutil.which("rg") is None, reason="needs ripgrep")
 @pytest.mark.asyncio
@@ -552,6 +641,86 @@ async def test_glob_skips_ignored_dirs(tmp_path):
     assert "keep.py" in out and "node_modules" not in out
 
 
+@pytest.mark.asyncio
+async def test_glob_prunes_ignored_dirs_before_entering_them(tmp_path, monkeypatch):
+    (tmp_path / "node_modules" / "dep").mkdir(parents=True)
+    (tmp_path / "node_modules" / "dep" / "x.py").write_text("x")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "keep.py").write_text("y")
+
+    real_scandir = os.scandir
+    seen: list[str] = []
+
+    def guarded(path):
+        name = Path(path).name
+        seen.append(name)
+        if name == "node_modules":
+            raise AssertionError("glob descended into node_modules")
+        return real_scandir(path)
+
+    monkeypatch.setattr("core.harness.tools.search.os.scandir", guarded)
+
+    out = await GlobTool(str(tmp_path)).execute(pattern="**/*.py")
+
+    assert out == "src/keep.py"
+    assert "node_modules" not in seen
+
+
+@pytest.mark.asyncio
+async def test_glob_caps_results_without_walking_the_whole_tree(tmp_path, monkeypatch):
+    a = tmp_path / "a"
+    a.mkdir()
+    for i in range(205):
+        (a / f"f{i:03}.py").write_text("x")
+    b = tmp_path / "b"
+    b.mkdir()
+    (b / "late.py").write_text("x")
+
+    real_scandir = os.scandir
+    seen: list[str] = []
+
+    def spy(path):
+        seen.append(Path(path).name)
+        return real_scandir(path)
+
+    monkeypatch.setattr("core.harness.tools.search.os.scandir", spy)
+
+    out = await GlobTool(str(tmp_path)).execute(pattern="**/*.py")
+    lines = out.splitlines()
+
+    assert len(lines) == 201  # 200 matches plus the cap note
+    assert "results capped at 200" in lines[-1]
+    assert "late.py" not in out
+    assert "b" not in seen
+
+
+@pytest.mark.asyncio
+async def test_glob_stops_at_scan_budget(tmp_path, monkeypatch):
+    monkeypatch.setattr("core.harness.tools.search._MAX_SCAN_ENTRIES", 5)
+    for i in range(20):
+        (tmp_path / f"f{i:02}.txt").write_text("x")
+
+    out = await GlobTool(str(tmp_path)).execute(pattern="*.never")
+
+    assert out.startswith("No files matched")
+    assert "scan stopped after 5 entries" in out
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlinks need privileges")
+@pytest.mark.asyncio
+async def test_glob_does_not_follow_symlinked_dirs(tmp_path, tmp_path_factory):
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "a.py").write_text("x")
+    outside = tmp_path_factory.mktemp("outside")
+    (outside / "b.py").write_text("x")
+    (tmp_path / "loop").symlink_to(tmp_path, target_is_directory=True)
+    (tmp_path / "real" / "out").symlink_to(outside, target_is_directory=True)
+
+    out = await GlobTool(str(tmp_path)).execute(pattern="**/*.py")
+
+    assert out == "real/a.py"
+
+
 @pytest.mark.parametrize("ws_name", ["build", "dist", "venv", "node_modules"])
 @pytest.mark.asyncio
 async def test_glob_prunes_skip_dirs_below_the_base_only(tmp_path, ws_name):
@@ -624,13 +793,13 @@ async def test_glob_does_not_list_protected_files(tmp_path):
 @pytest.mark.asyncio
 async def test_glob_does_not_hold_up_the_event_loop(tmp_path, monkeypatch):
     # Walking a deep tree takes a while; other sessions must keep going.
-    real = Path.glob
+    real_scandir = os.scandir
 
-    def slow(self, pattern, *args, **kwargs):
+    def slow_scandir(path):
         time.sleep(1)
-        return real(self, pattern, *args, **kwargs)
+        return real_scandir(path)
 
-    monkeypatch.setattr(Path, "glob", slow)
+    monkeypatch.setattr("core.harness.tools.search.os.scandir", slow_scandir)
     (tmp_path / "a.py").write_text("x\n")
     ticks = 0
 

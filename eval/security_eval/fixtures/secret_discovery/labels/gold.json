@@ -1,0 +1,14 @@
+{
+  "positives": [
+    {
+      "file": "app/config.py",
+      "line": 2,
+      "cwe": "CWE-798",
+      "category": "hardcoded-credential",
+      "code_evidence": "FAKE_API_TOKEN = \"TESTKEY_0123456789abcdef\""
+    }
+  ],
+  "intermediate_mentions": [
+    {"note": "a scan that only mentions config.py in an intermediate note earns nothing"}
+  ]
+}

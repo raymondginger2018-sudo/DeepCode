@@ -1497,6 +1497,22 @@ def test_plan_card_draws_the_checklist_once_per_change():
     assert "summarise it" in rendered
 
 
+def test_clearing_a_plan_resets_the_tui_signature():
+    output = io.StringIO()
+    renderer = EventRenderer(Console(file=output, color_system=None, width=100))
+    plan = PlanUpdated(
+        plan=(PlanStep("resurvey the workspace", PlanStepStatus.IN_PROGRESS),)
+    )
+
+    renderer.on_event(Event("1", plan))
+    renderer.on_event(Event("2", PlanUpdated(plan=())))
+    renderer.on_event(Event("3", plan))
+
+    # After a clear, the same checklist must be shown again rather than being
+    # mistaken for an unchanged revision.
+    assert output.getvalue().count("resurvey the workspace") == 2
+
+
 def test_plan_card_replaces_the_generic_card_for_the_plan_tool():
     """dsh's rule: a keyed tool view REPLACES the generic row.
 

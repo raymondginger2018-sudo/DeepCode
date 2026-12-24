@@ -54,10 +54,10 @@ async def test_read_reaches_past_the_first_256kb(tmp_path):
     assert "3001: line03001 " in out
     assert "use offset=3002 to continue" in out
 
-    # The default window is 2000 lines; it must not stop short silently.
+    # The default window is 400 lines; it must not stop short silently.
     first = await r.execute(file_path="big.txt")
-    assert "2000: line02000 " in first
-    assert "use offset=2001 to continue" in first
+    assert "400: line00400 " in first
+    assert "use offset=401 to continue" in first
 
 
 @pytest.mark.asyncio
@@ -273,6 +273,7 @@ def test_default_coding_tools_registry(tmp_path):
         "read",
         "write",
         "edit",
+        "hashline_edit",
         "apply_patch",
         "notebook_edit",
         "bash",
@@ -295,7 +296,23 @@ def test_default_coding_tools_registry(tmp_path):
         "tool_search",
     }
     assert set(reg.tool_names) == expected
-    # schemas self-generate from the tool classes (single source of truth)
+    hidden_aliases = {"task_output", "task_stop"}
+    assert set(reg.visible_tool_names) == expected - hidden_aliases
+    # schemas self-generate from the tool classes (single source of truth);
+    # deprecated background-shell aliases stay callable but out of schemas.
     defs = reg.get_definitions()
     names = {d["function"]["name"] for d in defs}
-    assert names == expected
+    assert names == expected - hidden_aliases
+    for alias in hidden_aliases:
+        assert reg.get(alias) is not None
+        assert reg.get(alias).hidden is True
+
+
+@pytest.mark.asyncio
+async def test_hidden_background_aliases_remain_callable(tmp_path):
+    reg = default_coding_tools(str(tmp_path))
+    tool, params, error = reg.prepare_call("task_stop", {"shell_id": "bash-999"})
+    assert error is None
+    assert tool is not None and params == {"shell_id": "bash-999"}
+    result = await reg.execute("task_stop", {"shell_id": "bash-999"})
+    assert "No task found" in result

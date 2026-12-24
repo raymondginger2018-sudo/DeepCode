@@ -254,7 +254,10 @@ async def test_tool_call_roundtrip_feeds_result_back():
     assert result.tools_used == ["echo"]
     tool_messages = [m for m in result.messages if m.get("role") == "tool"]
     assert len(tool_messages) == 1
-    assert tool_messages[0]["content"] == "echo: hi"
+    content = tool_messages[0]["content"]
+    assert content.startswith("<<<BEGIN_TOOL_RESULT>>> [echo]")
+    assert "echo: hi" in content
+    assert content.endswith("<<<END_TOOL_RESULT>>>")
     assert provider.calls == 2
 
 
@@ -284,7 +287,12 @@ async def test_structured_tool_failure_remains_model_visible_and_marks_event_err
     tool_message = next(
         message for message in result.messages if message.get("role") == "tool"
     )
-    assert tool_message["content"].startswith("[exit 7]")
+    assert tool_message["content"].startswith(
+        "<<<BEGIN_TOOL_RESULT>>> [structured_failure]"
+    )
+    assert "[exit 7]" in tool_message["content"]
+    assert "verification failed" in tool_message["content"]
+    assert tool_message["content"].endswith("<<<END_TOOL_RESULT>>>")
     assert result.tool_events == [
         {
             "name": "structured_failure",
@@ -630,10 +638,13 @@ async def test_a_hidden_tool_is_reported_as_unavailable_not_as_skill_policy():
 
     content = next(m["content"] for m in result.messages if m.get("role") == "tool")
     assert "Skill policy" not in content
-    assert content.startswith(
+    assert content.startswith("<<<BEGIN_TOOL_RESULT>>> [structured_failure]")
+    assert (
         "Error: tool 'structured_failure' is not available in this turn; "
+        in content
     )
     assert "Available: echo\n" in content
+    assert content.endswith("<<<END_TOOL_RESULT>>>")
 
 
 @pytest.mark.asyncio
@@ -689,7 +700,10 @@ async def test_ask_with_approver_allows():
         _spec(provider, permission_checker=ask_always, approval_callback=approve)
     )
     tool_messages = [m for m in result.messages if m.get("role") == "tool"]
-    assert tool_messages[0]["content"] == "echo: hi"
+    content = tool_messages[0]["content"]
+    assert content.startswith("<<<BEGIN_TOOL_RESULT>>> [echo]")
+    assert "echo: hi" in content
+    assert content.endswith("<<<END_TOOL_RESULT>>>")
     assert approvals == ["echo"]
 
 
@@ -768,7 +782,7 @@ async def test_injection_callback_failure_is_observable():
 @pytest.mark.asyncio
 async def test_stale_plan_gets_a_progress_reminder_before_the_next_sample() -> None:
     """The user sees update_plan live; a model that batches all step updates
-    until the end gets one short nudge after five tool calls."""
+    until the end gets one short nudge after four tool calls."""
 
     from core.agent_runtime.helpers import CONTEXT_NOTE_KEY
     from core.harness.tools.plan import UpdatePlanTool
@@ -808,12 +822,350 @@ async def test_stale_plan_gets_a_progress_reminder_before_the_next_sample() -> N
     result = await AgentRunner(provider).run(_spec(provider, tools=tools))
 
     assert result.stop_reason == "completed"
-    assert provider.calls == 3
+    assert provider.calls == 4
+    notes = [
+        message
+        for message in provider.requests[-1]["messages"]
+        if message.get(CONTEXT_NOTE_KEY) == "plan_progress"
+    ]
+    checkpoints = [note for note in notes if "Plan checkpoint" in note["content"]]
+    assert len(checkpoints) == 1
+    assert "Read the file" in checkpoints[0]["content"]
+    assert "update_plan" in checkpoints[0]["content"]
+    # The unanswered final answer also earns the closing reminder.
+    assert sum("Plan not closed" in note["content"] for note in notes) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_update_plan_does_not_arm_the_progress_tracker() -> None:
+    """A rejected plan call is an ordinary tool call, not a plan update."""
+    from core.agent_runtime.helpers import CONTEXT_NOTE_KEY
+    from core.harness.tools.plan import UpdatePlanTool
+
+    invalid_plan = [
+        {"step": "a", "status": "in_progress"},
+        {"step": "b", "status": "in_progress"},
+    ]
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id="p1", name="update_plan", arguments={"plan": invalid_plan}
+                )
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id=f"e{index}", name="echo", arguments={"text": str(index)}
+                )
+                for index in range(4)
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(content="done", finish_reason="stop"),
+    ]
+    provider = ScriptedProvider(responses)
+    tools = ToolRegistry()
+    tools.register(UpdatePlanTool())
+    tools.register(EchoTool())
+
+    result = await AgentRunner(provider).run(_spec(provider, tools=tools))
+
+    assert result.stop_reason == "completed"
     notes = [
         message
         for message in provider.requests[-1]["messages"]
         if message.get(CONTEXT_NOTE_KEY) == "plan_progress"
     ]
     assert len(notes) == 1
-    assert "Read the file" in notes[0]["content"]
+    assert "No plan yet" in notes[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_failed_update_plan_still_counts_toward_the_stale_clock() -> None:
+    """A rejected plan update must not reset the calls-since-plan counter."""
+    from core.agent_runtime.helpers import CONTEXT_NOTE_KEY
+    from core.harness.tools.plan import UpdatePlanTool
+
+    plan = [
+        {"step": "Read the file", "status": "in_progress"},
+        {"step": "Patch the adapter", "status": "pending"},
+    ]
+    invalid_plan = [
+        {"step": "a", "status": "in_progress"},
+        {"step": "b", "status": "in_progress"},
+    ]
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(id="p1", name="update_plan", arguments={"plan": plan})
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id="p2", name="update_plan", arguments={"plan": invalid_plan}
+                ),
+                *(
+                    ToolCallRequest(
+                        id=f"e{index}", name="echo", arguments={"text": str(index)}
+                    )
+                    for index in range(3)
+                ),
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(content="done", finish_reason="stop"),
+    ]
+    provider = ScriptedProvider(responses)
+    tools = ToolRegistry()
+    tools.register(UpdatePlanTool())
+    tools.register(EchoTool())
+
+    result = await AgentRunner(provider).run(_spec(provider, tools=tools))
+
+    assert result.stop_reason == "completed"
+    notes = [
+        message
+        for message in provider.requests[-1]["messages"]
+        if message.get(CONTEXT_NOTE_KEY) == "plan_progress"
+    ]
+    checkpoints = [note for note in notes if "Plan checkpoint" in note["content"]]
+    assert len(checkpoints) == 1
+    # The plan stayed open at the final answer, so the closing reminder fires.
+    assert sum("Plan not closed" in note["content"] for note in notes) == 1
+
+
+@pytest.mark.asyncio
+async def test_long_run_without_any_plan_gets_one_unplanned_reminder() -> None:
+    """A model that never calls update_plan must not silently bypass the
+    planning nudge: after four tool calls it gets one reminder to plan."""
+
+    from core.agent_runtime.helpers import CONTEXT_NOTE_KEY
+    from core.harness.tools.plan import UpdatePlanTool
+
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id=f"e{index}", name="echo", arguments={"text": str(index)}
+                )
+                for index in range(8)
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(content="done", finish_reason="stop"),
+    ]
+    provider = ScriptedProvider(responses)
+    tools = ToolRegistry()
+    tools.register(UpdatePlanTool())
+    tools.register(EchoTool())
+
+    result = await AgentRunner(provider).run(_spec(provider, tools=tools))
+
+    assert result.stop_reason == "completed"
+    notes = [
+        message
+        for message in provider.requests[-1]["messages"]
+        if message.get(CONTEXT_NOTE_KEY) == "plan_progress"
+    ]
+    assert len(notes) == 1
     assert "update_plan" in notes[0]["content"]
+    assert "run_steps" in notes[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_multiple_bash_calls_in_one_message_get_a_run_steps_reminder() -> None:
+    """Several bash calls in one message earn one reminder to fuse them."""
+
+    from core.agent_runtime.helpers import CONTEXT_NOTE_KEY
+
+    class FakeShellTool(Tool):
+        def __init__(self, tool_name: str) -> None:
+            self._tool_name = tool_name
+
+        @property
+        def name(self) -> str:
+            return self._tool_name
+
+        @property
+        def description(self) -> str:
+            return f"Fake {self._tool_name} tool for the runner test."
+
+        @property
+        def parameters(self) -> dict[str, Any]:
+            return {"type": "object", "properties": {}}
+
+        async def execute(self, **kwargs: Any) -> Any:
+            return f"{self._tool_name}:ok"
+
+    tools = ToolRegistry()
+    tools.register(FakeShellTool("bash"))
+    tools.register(FakeShellTool("run_steps"))
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id="b1", name="bash", arguments={"command": "echo 1"}
+                ),
+                ToolCallRequest(
+                    id="b2", name="bash", arguments={"command": "echo 2"}
+                ),
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(content="done", finish_reason="stop"),
+    ]
+    provider = ScriptedProvider(responses)
+
+    result = await AgentRunner(provider).run(_spec(provider, tools=tools))
+
+    assert result.stop_reason == "completed"
+    notes = [
+        message
+        for message in provider.requests[-1]["messages"]
+        if message.get(CONTEXT_NOTE_KEY) == "run_steps"
+    ]
+    assert len(notes) == 1
+    assert "2 bash calls" in notes[0]["content"]
+    assert "run_steps" in notes[0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_final_answer_with_an_open_plan_gets_one_closing_reminder() -> None:
+    """A final reply that leaves this turn's plan open gets one reminder to
+    close it with update_plan instead of ending the turn at 2/3."""
+
+    from core.agent_runtime.helpers import CONTEXT_NOTE_KEY
+    from core.harness.tools.plan import UpdatePlanTool
+
+    open_plan = [
+        {"step": "Write the notes", "status": "completed"},
+        {"step": "Summarise in the reply", "status": "in_progress"},
+    ]
+    closed_plan = [
+        {"step": "Write the notes", "status": "completed"},
+        {"step": "Summarise in the reply", "status": "completed"},
+    ]
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id="p1", name="update_plan", arguments={"plan": open_plan}
+                )
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(content="summary", finish_reason="stop"),
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id="p2", name="update_plan", arguments={"plan": closed_plan}
+                )
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(content="summary", finish_reason="stop"),
+    ]
+    provider = ScriptedProvider(responses)
+    tools = ToolRegistry()
+    plan_tool = UpdatePlanTool()
+    tools.register(plan_tool)
+
+    result = await AgentRunner(provider).run(_spec(provider, tools=tools))
+
+    assert result.stop_reason == "completed"
+    assert provider.calls == 4
+    assert result.final_content == "summary"
+    notes = [
+        message
+        for message in provider.requests[-1]["messages"]
+        if message.get(CONTEXT_NOTE_KEY) == "plan_progress"
+    ]
+    assert len(notes) == 1
+    assert "Plan not closed" in notes[0]["content"]
+    assert "Summarise in the reply" in notes[0]["content"]
+    assert all(step["status"] == "completed" for step in plan_tool.plan)
+
+
+@pytest.mark.asyncio
+async def test_ignoring_the_closing_reminder_still_ends_the_turn() -> None:
+    """The closing reminder is bounded: a model that repeats its final
+    answer is not kept looping on the same open plan."""
+
+    from core.agent_runtime.helpers import CONTEXT_NOTE_KEY
+    from core.harness.tools.plan import UpdatePlanTool
+
+    open_plan = [
+        {"step": "Write the notes", "status": "completed"},
+        {"step": "Summarise in the reply", "status": "in_progress"},
+    ]
+    responses = [
+        LLMResponse(
+            content="",
+            tool_calls=[
+                ToolCallRequest(
+                    id="p1", name="update_plan", arguments={"plan": open_plan}
+                )
+            ],
+            finish_reason="tool_calls",
+        ),
+        LLMResponse(content="summary", finish_reason="stop"),
+        LLMResponse(content="summary again", finish_reason="stop"),
+    ]
+    provider = ScriptedProvider(responses)
+    tools = ToolRegistry()
+    tools.register(UpdatePlanTool())
+
+    result = await AgentRunner(provider).run(_spec(provider, tools=tools))
+
+    assert result.stop_reason == "completed"
+    assert provider.calls == 3
+    assert result.final_content == "summary again"
+    notes = [
+        message
+        for message in provider.requests[-1]["messages"]
+        if message.get(CONTEXT_NOTE_KEY) == "plan_progress"
+    ]
+    assert len(notes) == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_plan_from_an_earlier_turn_is_not_closed_by_reminder() -> None:
+    """A plan left in the tool by a previous turn is not this run's work."""
+
+    from core.agent_runtime.helpers import CONTEXT_NOTE_KEY
+    from core.events.protocol import PlanStep, PlanStepStatus
+    from core.harness.tools.plan import UpdatePlanTool
+
+    plan_tool = UpdatePlanTool()
+    plan_tool.restore_plan(
+        [PlanStep(step="Yesterday's step", status=PlanStepStatus.IN_PROGRESS)]
+    )
+    provider = ScriptedProvider(
+        [LLMResponse(content="answer", finish_reason="stop")]
+    )
+    tools = ToolRegistry()
+    tools.register(plan_tool)
+
+    result = await AgentRunner(provider).run(_spec(provider, tools=tools))
+
+    assert result.stop_reason == "completed"
+    assert provider.calls == 1
+    notes = [
+        message
+        for message in provider.requests[-1]["messages"]
+        if message.get(CONTEXT_NOTE_KEY) == "plan_progress"
+    ]
+    assert notes == []

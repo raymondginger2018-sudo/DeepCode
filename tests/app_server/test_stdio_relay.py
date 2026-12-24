@@ -76,6 +76,14 @@ def _slow_list(monkeypatch, service, seconds: float) -> None:
     monkeypatch.setattr(service, "list", slow)
 
 
+def test_startup_timeout_budgets_are_consistent():
+    from app_server import stdio_relay
+    from cli import service_cli
+
+    assert service_cli._START_READY_TIMEOUT >= 240.0
+    assert stdio_relay._connect_timeout() > service_cli._START_READY_TIMEOUT
+
+
 def test_the_relay_waits_as_long_as_the_method_allows(tmp_path, monkeypatch):
     monkeypatch.setattr(timeouts, "DEFAULT_TIMEOUT", 0.3)
     monkeypatch.setitem(timeouts.SLOW_METHOD_TIMEOUTS, "project/list", 5.0)

@@ -1,0 +1,13 @@
+{
+  "name": "ci",
+  "description": "Deterministic unattended run for CI: no prompts, no telemetry export, bounded requests.",
+  "version": "1.0.0",
+  "approval_mode": "auto",
+  "max_iterations": 25,
+  "parallelism": 4,
+  "request_timeout_s": 45,
+  "retention": "failures_only",
+  "analysis": {"passive": true, "active": true, "deep": false, "max_requests_per_endpoint": 5},
+  "telemetry": false,
+  "tags": ["ci", "unattended"]
+}

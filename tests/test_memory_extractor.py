@@ -103,7 +103,7 @@ def test_existing_titles_are_not_rewritten(tmp_path):
 
 def test_write_is_bounded_by_the_caller(tmp_path):
     written = write_extracted(
-        tmp_path, [ExtractedMemory(f"note {i}", "body") for i in range(2)]
+        tmp_path, [ExtractedMemory(f"note {i}", f"body {i}") for i in range(2)]
     )
     assert len(written) == 2
 

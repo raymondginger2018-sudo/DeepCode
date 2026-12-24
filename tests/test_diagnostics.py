@@ -14,19 +14,139 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from core.harness.tools.diagnostics import (  # noqa: E402
+from core.harness.tools.diagnostics import (
     DEFAULT_DIAGNOSTIC_LIMIT,
     Diagnostic,
     NodeCheckChecker,
     PyCompileChecker,
+    build_post_edit_diagnostics,
     format_diagnostics,
     run_diagnostics,
+    run_lsp_diagnostics,
 )
-from core.harness.tools.files import EditTool, WriteTool  # noqa: E402
-from core.harness.tools.patch import ApplyPatchTool  # noqa: E402
-
+from core.harness.tools.files import EditTool, WriteTool
+from core.harness.tools.patch import ApplyPatchTool
 
 # --- checkers ---------------------------------------------------------------
+
+
+class _FakeLspServer:
+    name = "fake-pyright"
+
+
+class _FakeLspClient:
+    server = _FakeLspServer()
+
+    def __init__(self, payload):
+        self.payload = payload
+        self.paths = []
+
+    async def diagnostics(self, path):
+        self.paths.append(path)
+        return self.payload
+
+
+class _FakeLspManager:
+    def __init__(self, client, *, active=None):
+        self.client = client
+        self.active = active
+        self.started = 0
+
+    async def client_for(self, path):
+        self.started += 1
+        return self.client
+
+    def active_client_for(self, path):
+        return self.active
+
+
+def test_lsp_diagnostics_auto_never_cold_starts_a_server(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPCODE_LSP_DIAGNOSTICS", raising=False)
+    client = _FakeLspClient([{"severity": 1, "message": "boom"}])
+    manager = _FakeLspManager(client)
+
+    diags = asyncio.run(run_lsp_diagnostics("a.py", manager))
+
+    assert diags == []
+    assert client.paths == []  # the manager was never touched
+    assert manager.started == 0
+
+
+def test_lsp_diagnostics_auto_uses_an_already_running_client(
+    tmp_path, monkeypatch
+):
+    monkeypatch.delenv("DEEPCODE_LSP_DIAGNOSTICS", raising=False)
+    client = _FakeLspClient([{"severity": 2, "message": "stale import"}])
+    manager = _FakeLspManager(client, active=client)
+
+    diags = asyncio.run(run_lsp_diagnostics("a.py", manager))
+
+    assert [d.message for d in diags] == ["stale import"]
+    assert manager.started == 0
+
+
+def test_lsp_diagnostics_can_be_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPCODE_LSP_DIAGNOSTICS", "0")
+    client = _FakeLspClient([{"severity": 1, "message": "boom"}])
+    manager = _FakeLspManager(client, active=client)
+
+    assert asyncio.run(run_lsp_diagnostics("a.py", manager)) == []
+    assert client.paths == []
+
+
+def test_lsp_diagnostics_convert_errors_and_warnings(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPCODE_LSP_DIAGNOSTICS", "1")
+    client = _FakeLspClient(
+        [
+            {
+                "severity": 1,
+                "range": {"start": {"line": 4, "character": 2}},
+                "message": "unresolved import",
+            },
+            {"severity": 2, "message": "unused variable"},
+            {"severity": 3, "message": "information only"},
+            {"severity": 4, "message": "hint"},
+        ]
+    )
+
+    diags = asyncio.run(run_lsp_diagnostics("a.py", _FakeLspManager(client)))
+
+    assert [(d.line, d.column, d.severity, d.source) for d in diags] == [
+        (5, 3, "error", "lsp:fake-pyright"),
+        (None, None, "warning", "lsp:fake-pyright"),
+    ]
+
+
+def test_lsp_diagnostics_fail_open_on_timeout(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPCODE_LSP_DIAGNOSTICS", "1")
+
+    class _SlowClient(_FakeLspClient):
+        async def diagnostics(self, path):
+            await asyncio.sleep(5)
+            return []
+
+    diags = asyncio.run(
+        run_lsp_diagnostics(
+            "a.py", _FakeLspManager(_SlowClient([])), timeout=0.05
+        )
+    )
+
+    assert diags == []
+
+
+def test_post_edit_hook_merges_checkers_and_lsp(tmp_path, monkeypatch):
+    monkeypatch.setenv("DEEPCODE_LSP_DIAGNOSTICS", "1")
+    bad = tmp_path / "bad.py"
+    bad.write_text("def f(:\n")
+    client = _FakeLspClient(
+        [{"severity": 1, "message": "type error", "range": {"start": {"line": 0}}}]
+    )
+    hook = build_post_edit_diagnostics(_FakeLspManager(client))
+
+    diags = asyncio.run(hook(str(bad)))
+
+    assert {"py_compile", "lsp:fake-pyright"} <= {d.source for d in diags}
+
 
 
 def test_pycompile_flags_syntax_error(tmp_path):

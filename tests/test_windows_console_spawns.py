@@ -37,10 +37,6 @@ _ALLOWLIST: dict[str, str] = {
         "The sandbox helper re-execs its own argv. It is itself started by a "
         "hidden-console parent, so the re-exec inherits the hidden console."
     ),
-    "core/mcp_servers/*": (
-        "MCP servers are stdio children of a hidden-console host and inherit "
-        "that console, so their own children share it instead of allocating."
-    ),
     "core/engine/auto_fixes/pipeline.py": (
         "Packaged legacy DeepCode Engine subsystem; not on the default agent path."
     ),

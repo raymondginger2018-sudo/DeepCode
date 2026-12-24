@@ -1,0 +1,13 @@
+{
+  "name": "balanced",
+  "description": "Default profile: moderate depth, passive plus light active checks, ask before writes.",
+  "version": "1.0.0",
+  "approval_mode": "writes",
+  "max_iterations": 40,
+  "parallelism": 4,
+  "request_timeout_s": 60,
+  "retention": "keep_all",
+  "analysis": {"passive": true, "active": true, "deep": false, "max_requests_per_endpoint": 10},
+  "telemetry": true,
+  "tags": ["default"]
+}
