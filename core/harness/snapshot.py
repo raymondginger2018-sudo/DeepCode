@@ -73,7 +73,7 @@ class Snapshotter:
                 timeout=5,
                 check=True,
                 **hidden_console_kwargs(),
-            )
+            stdin=subprocess.DEVNULL)
             return True
         except (OSError, subprocess.SubprocessError):
             return False
@@ -97,7 +97,7 @@ class Snapshotter:
             timeout=60,
             check=check,
             **hidden_console_kwargs(),
-        )
+        stdin=subprocess.DEVNULL)
 
     def _ensure_init(self) -> None:
         if self._initialized:
@@ -113,7 +113,7 @@ class Snapshotter:
                 timeout=30,
                 check=True,
                 **hidden_console_kwargs(),
-            )
+            stdin=subprocess.DEVNULL)
         self._initialized = True
 
     # -- public API --------------------------------------------------------

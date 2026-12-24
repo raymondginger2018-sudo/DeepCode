@@ -33,6 +33,21 @@ class ServiceLLM:
         )["reasoning"]
         return ModelReasoningCapabilities.from_dict(value)
 
+    def login_start(self, connection_id, *, open_browser=False):
+        return self.rpc.call(
+            "provider/login/start",
+            {"connectionId": connection_id, "openBrowser": open_browser},
+        )
+
+    def login_poll(self, flow_id):
+        return self.rpc.call("provider/login/poll", {"flowId": flow_id})
+
+    def login_cancel(self, flow_id):
+        return self.rpc.call("provider/login/cancel", {"flowId": flow_id})
+
+    def logout(self, connection_id):
+        return self.rpc.call("provider/logout", {"connectionId": connection_id})
+
 
 class ServiceSkills:
     def __init__(self, rpc):
@@ -78,6 +93,20 @@ class ServiceMCP:
     def add_preset(self, preset_id, *, project_id=None):
         return self.rpc.call(
             "mcp/preset/add", {"projectId": project_id, "presetId": preset_id}
+        )
+
+    def upsert(self, *, name, patch, scope, project_id=None):
+        return from_view(
+            McpInventory,
+            self.rpc.call(
+                "mcp/upsert",
+                {
+                    "projectId": project_id,
+                    "scope": scope,
+                    "name": name,
+                    "server": patch,
+                },
+            ),
         )
 
     def probe(self, name, *, project_id=None):

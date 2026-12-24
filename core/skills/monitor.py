@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import math
+import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -50,9 +52,22 @@ class SkillCatalogMonitor:
         self,
         on_change: SkillChangeCallback,
         *,
-        interval_seconds: float = 0.5,
+        interval_seconds: float | None = None,
     ) -> None:
-        if interval_seconds <= 0:
+        if interval_seconds is None:
+            # Each poll stats every skill directory under the GIL; polling
+            # twice a second cost ~19% of a core on a large catalog. Live
+            # reload within a couple of seconds is plenty.
+            try:
+                env_interval = float(
+                    os.environ.get("DEEPCODE_SKILL_MONITOR_INTERVAL_S", "2.0")
+                )
+            except ValueError:
+                env_interval = 2.0
+            if not math.isfinite(env_interval) or env_interval <= 0:
+                env_interval = 2.0
+            interval_seconds = env_interval
+        if not math.isfinite(interval_seconds) or interval_seconds <= 0:
             raise ValueError("Skill monitor interval must be positive")
         self._on_change = on_change
         self._interval_seconds = interval_seconds

@@ -47,6 +47,9 @@ _SYMBOL_KIND = {
 }
 _MAX_LINES = 200
 _MAX_CHARS = 20_000
+# Each LSP request already has its own 8s timeout; this bounds the whole call
+# (server start + several requests) against a wedged server.
+_TOOL_TIMEOUT_S = 60.0
 
 
 def _cap(text: str) -> str:
@@ -184,6 +187,10 @@ class LSPTool(Tool):
     @property
     def read_only(self) -> bool:
         return True
+
+    @property
+    def timeout_s(self) -> float:
+        return _TOOL_TIMEOUT_S
 
     async def aclose(self) -> None:
         await self._manager.close()

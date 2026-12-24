@@ -9,9 +9,9 @@ conversation history and maps developer priority to each provider safely.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Iterable
 
 from core.agent_runtime.helpers import estimate_message_tokens
 from core.skills.models import SkillProviderKind, SkillRecord, SkillTurnSnapshot
@@ -30,7 +30,7 @@ if _override_fraction:
     if 0.0 < _parsed_fraction <= 1.0:
         CATALOG_CONTEXT_FRACTION = _parsed_fraction
 UNKNOWN_CONTEXT_CHAR_BUDGET = 8_000
-_DESCRIPTION_LIMITS = (1_000, 240, 120, 0)
+_DESCRIPTION_LIMITS = (200, 120, 80, 0)
 
 _CATALOG_INTRO = (
     "## Skills\n\n"
@@ -181,8 +181,8 @@ def _summary_line(record: SkillRecord, *, description_limit: int) -> str:
 
 __all__ = [
     "CATALOG_CONTEXT_FRACTION",
-    "SkillPromptBundle",
     "UNKNOWN_CONTEXT_CHAR_BUDGET",
+    "SkillPromptBundle",
     "build_skill_prompt_bundle",
     "render_skill_catalog",
 ]

@@ -36,6 +36,7 @@ def run_service_turn(
         event_sink=on_event,
         surface="headless",
         additional_directories=options.additional_directories,
+        auto_compact_window=options.auto_compact_window,
     )
     interrupted = False
     try:

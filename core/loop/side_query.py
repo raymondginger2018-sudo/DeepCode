@@ -9,6 +9,11 @@ Why Ollama by default: the notes a repository carries are the user's own
 text, and asking a cloud model to read them on every Turn is a privacy and a
 cost decision that a caller should make explicitly, not inherit. A local
 server is the safe default; ``DEEPCODE_MEMORY_SIDE_QUERY`` names another.
+
+The model is optional. Recall falls back to lexical ranking
+(``core.loop.memory_lexical``) when the side query is off or unreachable, and
+capture always keeps explicitly signalled statements
+(``core.loop.memory_autocapture``) whether or not a model answers.
 """
 
 from __future__ import annotations
@@ -30,16 +35,32 @@ _SIDE_TIMEOUT_S = 20.0
 SideQuery = Callable[[str, str], Awaitable[Any]]
 
 
+def _switch_enabled(name: str) -> bool:
+    """An on-by-default switch: unset/empty is on, an explicit falsy is off."""
+    raw = os.environ.get(name, "").strip()
+    return raw.casefold() not in {"0", "off", "none", "false"}
+
+
 def side_query_enabled() -> bool:
-    """Whether the host should wire the memory side query at all.
+    """Whether the host should call a side model at all.
 
     ``DEEPCODE_MEMORY_SIDE_QUERY`` decides: unset means "when a local server
     answers", ``0``/``off`` disables, and a value names an ``ollama:<model>``
     or an ``http(s)://`` endpoint. The environment is read here rather than
     at import so a test can change it.
     """
-    raw = os.environ.get("DEEPCODE_MEMORY_SIDE_QUERY", "").strip()
-    return raw.casefold() not in {"0", "off", "none", "false"}
+    return _switch_enabled("DEEPCODE_MEMORY_SIDE_QUERY")
+
+
+def lexical_recall_enabled() -> bool:
+    """Whether model-free recall may run (``DEEPCODE_MEMORY_LEXICAL``)."""
+    return _switch_enabled("DEEPCODE_MEMORY_LEXICAL")
+
+
+def autocapture_enabled() -> bool:
+    """Whether explicitly signalled statements are captured
+    (``DEEPCODE_MEMORY_AUTOCAPTURE``)."""
+    return _switch_enabled("DEEPCODE_MEMORY_AUTOCAPTURE")
 
 
 def _model_and_host() -> tuple[str, str]:
@@ -112,18 +133,36 @@ def memory_selector_for(
     if workspace is None:
         return None
     workspace = str(workspace)
-    from core.harness.memory import memory_dir
-    from core.loop.memory_selector import build_memory_context
+    from core.harness.memory import core_memory_enabled, memory_dir
+    from core.loop.memory_lexical import lexical_memory_context
 
-    if not side_query_enabled():
+    if not core_memory_enabled():
         return None
+    from core.loop.memory_selector import (
+        query_selection,
+        render_memory_headers,
+        scan_memory_headers,
+    )
+
     directory = memory_dir(workspace)
     if not directory.is_dir():
         return None
-    query = side_query or ollama_side_query()
+    use_model = side_query_enabled()
+    use_lexical = lexical_recall_enabled()
+    if not use_model and not use_lexical:
+        return None
+    model_query = (side_query or ollama_side_query()) if use_model else None
 
     async def select(request: str) -> str | None:
-        return await build_memory_context(request, directory, query)
+        if model_query is not None:
+            headers = scan_memory_headers(directory)
+            selection = await query_selection(request, headers, model_query)
+            if selection.answered:
+                # The model saw the manifest and chose nothing; respect it.
+                return render_memory_headers(selection.headers)
+        if use_lexical:
+            return lexical_memory_context(request, directory)
+        return None
 
     return select
 
@@ -140,32 +179,78 @@ def memory_extractor_for(
     if workspace is None:
         return None
     workspace = str(workspace)
-    from core.harness.memory import memory_dir
+    from core.harness.memory import core_memory_enabled
+    from core.loop.memory_autocapture import capture_memories
     from core.loop.memory_extractor import extract_memories
 
-    if not side_query_enabled():
+    if not core_memory_enabled():
         return None
-    directory = memory_dir(workspace)
-    if not directory.is_dir():
+
+    use_capture = autocapture_enabled()
+    use_model = side_query_enabled()
+    if not use_capture and not use_model:
         return None
-    query = side_query or ollama_side_query()
+    model_query = (side_query or ollama_side_query()) if use_model else None
 
     async def extract(messages: list[dict[str, Any]]) -> list[Any]:
-        return await extract_memories(
-            messages,
-            query,
-            workspace,
-            limit=limit,
-            session_key=session_key,
-        )
+        written: list[Any] = []
+        if use_capture:
+            # Explicit statements first: the model's dedupe then sees them.
+            written.extend(
+                capture_memories(
+                    messages,
+                    workspace,
+                    session_key=session_key,
+                    limit=limit,
+                )
+            )
+        if model_query is not None:
+            written.extend(
+                await extract_memories(
+                    messages,
+                    model_query,
+                    workspace,
+                    limit=limit,
+                    session_key=session_key,
+                )
+            )
+        return written
 
     return extract
+
+
+def memory_citer_for(workspace: str | Path | None) -> Callable[[str], list[str]] | None:
+    """A ``run_spec.memory_citer`` bound to ``workspace``, or ``None``.
+
+    The citer parses memory filenames cited in the assistant's final reply and
+    bumps per-note usage (``.memory-usage.json``), so usage statistics reflect
+    notes the model actually relied on, not just notes the selector surfaced.
+    It is local bookkeeping with no model call — the only gate is the core
+    memory switch.
+    """
+
+    if workspace is None:
+        return None
+    workspace = str(workspace)
+    from core.harness.memory import core_memory_enabled
+    from core.loop.memory_citations import record_cited_memories
+
+    if not core_memory_enabled():
+        return None
+
+    def cite(text: str) -> list[str]:
+        return record_cited_memories(workspace, text)
+
+    return cite
 
 
 __all__ = [
     "DEFAULT_OLLAMA_HOST",
     "DEFAULT_SIDE_MODEL",
     "SideQuery",
+    "autocapture_enabled",
+    "lexical_recall_enabled",
+    "memory_citer_for",
     "memory_extractor_for",
     "memory_selector_for",
     "ollama_side_query",

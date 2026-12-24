@@ -1,9 +1,12 @@
 # P2 Agent Execution Architecture
 
 P2 closes the App Server/Desktop execution slice between the application model
-and the existing Agent kernel. CLI and Desktop share the Agent assembly, policy
-engine, and canonical `SessionStore`, while retaining independent client and
-lifecycle adapters.
+and the existing Agent kernel. CLI, classic TUI, headless, Ink TUI, Desktop and
+Web share the Agent assembly, policy engine, application facade, and canonical
+`SessionStore`, while retaining independent client/transport adapters. The
+in-process compatibility path uses the same `DeepCodeApplication` used by the
+service; `--max-iterations`, `--autocompact`, and `--add-dir` are persisted on
+the canonical Session so service and embedded builds behave identically.
 
 The RPC layer now separates the application host from each client connection;
 see [App Server host lifecycle](APP_SERVER_HOST_LIFECYCLE.md). The stdio
@@ -28,7 +31,8 @@ Desktop JSON-RPC adapter
             │
             └──────────────────────────────▶ canonical SessionStore JSONL
 
-CLI/TUI/MCP ──▶ build_agent_session() + SessionStore (no TurnService dependency)
+CLI/TUI/headless ──▶ app_server service 或 DeepCodeApplication (compatibility) ──▶ TurnService / SessionRuntimeRegistry
+internal sub-agents / goal reviewer / autodream ──▶ build_agent_session() (kernel-internal)
 ```
 
 - `TurnService` owns durable Turn orchestration and terminal-state guarantees.

@@ -175,6 +175,30 @@ catch {
                 raise ServiceOperationError("Task belongs to another Windows user")
         return value
 
+    def _resolve_sid(self, identity):
+        """Translate a Task Scheduler identity to a SID.
+
+        Registration may rewrite the logon trigger's SID as ``DOMAIN\\user``.
+        """
+        if identity.startswith("S-1-"):
+            return identity
+        escaped = identity.replace("'", "''")
+        return self._run(
+            "[Security.Principal.NTAccount]::new('"
+            + escaped
+            + "').Translate([Security.Principal.SecurityIdentifier]).Value"
+        )
+
+    def _same_user(self, actual, expected):
+        if actual == expected:
+            return True
+        if not actual or not expected:
+            return False
+        try:
+            return self._resolve_sid(actual) == self._resolve_sid(expected)
+        except ServiceOperationError:
+            return False
+
     def _verify_definition(self, task, value):
         if not task.get("registered"):
             return
@@ -200,12 +224,21 @@ catch {
             "Settings/RestartOnFailure/Count",
         ):
             query = "/".join("t:" + part for part in path.split("/"))
-            if actual.findtext(query, namespaces=ns) != expected.findtext(
-                query, namespaces=ns
-            ):
-                raise ServiceOperationError(
-                    "Task definition changed; stop and reinstall it"
-                )
+            actual_text = actual.findtext(query, namespaces=ns)
+            expected_text = expected.findtext(query, namespaces=ns)
+            # Task Scheduler omits RunLevel when it is the default, and it
+            # may rewrite the logon trigger's SID as DOMAIN\user.
+            if path == "Principals/Principal/RunLevel":
+                actual_text = actual_text or "LeastPrivilege"
+                expected_text = expected_text or "LeastPrivilege"
+            if path == "Triggers/LogonTrigger/UserId":
+                if self._same_user(actual_text, expected_text):
+                    continue
+            elif actual_text == expected_text:
+                continue
+            raise ServiceOperationError(
+                "Task definition changed; stop and reinstall it"
+            )
 
     def job(self):
         if not self.path.exists():

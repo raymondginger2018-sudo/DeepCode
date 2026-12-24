@@ -328,7 +328,7 @@ def iter_commits_from_git(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-    )
+    stdin=subprocess.DEVNULL)
     assert proc.stdout is not None
 
     block: list[str] = []

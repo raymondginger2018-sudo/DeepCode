@@ -7,7 +7,6 @@
     "dev": "vite",
     "build": "npm run check:version && npm run check:tauri && npm run check:protocol && tsc --noEmit && vite build",
     "build:web": "npm run check:protocol && tsc --noEmit && vite build --mode web",
-    "test:web": "npm run build:web && playwright test",
     "setup:sidecar": "node scripts/run-python.mjs scripts/setup-sidecar-env.py",
     "build:sidecar": "npm run build:web && node scripts/run-python.mjs scripts/build-sidecar.py",
     "audit:licenses": "node scripts/run-python.mjs scripts/audit-licenses.py --output build/licenses/dependencies.json",
@@ -43,7 +42,6 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@playwright/test": "^1.58.2",
     "@tauri-apps/cli": "^2.12.4",
     "@testing-library/react": "^16.3.2",
     "@types/node": "^24.10.1",

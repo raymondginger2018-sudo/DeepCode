@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import heapq
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from typing import Any
 from core.agent_runtime.tools.base import Tool, ToolResult, tool_parameters
 from core.harness.permissions import is_sensitive_path
 from core.harness.tools.diagnostics import format_diagnostics, run_diagnostics
+from core.harness.tools.hashline import CHUNK_SIZE
 from core.harness.tools.media import (
     is_image_path,
     is_pdf_path,
@@ -30,10 +32,17 @@ from core.harness.tools.media import (
 )
 from core.harness.tools.replace import ReplaceError, replace
 
-# Read limits (mirror the proven opencode defaults).
-_DEFAULT_READ_LIMIT = 2000
+# Read limits: a bounded default window keeps a blind read from flooding the
+# context; larger reads use offset/limit on purpose.
+_DEFAULT_READ_LIMIT = 400
 _MAX_LINE_CHARS = 2000
 _MAX_READ_BYTES = 256 * 1024
+# A directory listing is bounded like any other tool output: names past the cap
+# are summarized by count instead of flooding the context.
+_MAX_DIR_ENTRIES = 200
+# Wall-clock budget the runner enforces around one tool call (disk + fuzzy
+# match + post-write diagnostics).
+_TOOL_TIMEOUT_S = 120.0
 
 
 def _resolve(workspace: str, file_path: str) -> Path:
@@ -124,6 +133,84 @@ def _read_window(
     return out, lineno, False, False
 
 
+def _read_anchored_window(
+    target: Path, offset: int, limit: int
+) -> tuple[list[str], int, bool, bool]:
+    """Like :func:`_read_window` but renders ``LINE:HASH:CHUNK→CONTENT``.
+
+    Lines are consumed in fixed-size chunks so the chunk fingerprint covers
+    exactly the same lines whether the caller starts at line 1 or mid-file;
+    only one chunk is held in memory at a time.
+    """
+    from core.harness.tools.hashline import render_anchors_for_lines
+
+    out: list[str] = []
+    size = 0
+    lines_seen = 0
+    more = False
+    capped = False
+    pending: list[tuple[int, str]] = []
+
+    def flush(chunk: list[tuple[int, str]]) -> None:
+        nonlocal size, capped, more
+        if not chunk or capped or more:
+            return
+        anchors = render_anchors_for_lines(
+            [text for _, text in chunk], chunk[0][0], CHUNK_SIZE
+        )
+        for (lineno, text), anchor in zip(chunk, anchors, strict=False):
+            if lineno < offset:
+                continue
+            if len(out) >= limit:
+                more = True
+                return
+            display = (
+                text
+                if len(text) <= _MAX_LINE_CHARS
+                else text[:_MAX_LINE_CHARS] + "… [truncated]"
+            )
+            entry = f"{anchor}→{display}"
+            size += len(entry.encode("utf-8")) + 1
+            if size > _MAX_READ_BYTES:
+                capped = True
+                return
+            out.append(entry)
+
+    at_line_start = True
+    lineno = 0
+    try:
+        handle = target.open("rb")
+    except OSError:
+        raise
+    with handle as f:
+        for raw in iter(lambda: f.readline(_MAX_READ_BYTES), b""):
+            starts_line, at_line_start = at_line_start, raw.endswith(b"\n")
+            if not starts_line:
+                continue
+            lineno += 1
+            lines_seen = lineno
+            line = (
+                raw.decode("utf-8", errors="replace")
+                .removesuffix("\n")
+                .removesuffix("\r")
+            )
+            chunk_index = (lineno - 1) // CHUNK_SIZE
+            if pending and (pending[0][0] - 1) // CHUNK_SIZE != chunk_index:
+                flush(pending)
+                pending = []
+                if capped or more:
+                    break
+            pending.append((lineno, line))
+            if len(pending) == CHUNK_SIZE:
+                flush(pending)
+                pending = []
+                if capped or more:
+                    break
+    if pending and not (capped or more):
+        flush(pending)
+    return out, lines_seen, more, capped
+
+
 def _within(workspace: str, target: Path, extra_roots: tuple[str, ...] = ()) -> bool:
     """Whether ``target`` is inside the workspace or one extra allowed root.
 
@@ -165,6 +252,13 @@ def _within(workspace: str, target: Path, extra_roots: tuple[str, ...] = ()) -> 
                     "Default: first 20 pages."
                 ),
             },
+            "anchors": {
+                "type": "boolean",
+                "description": (
+                    "Return each line as ANCHOR→CONTENT (LINE:HASH:CHUNK→text) "
+                    "for hashline_edit, instead of 'lineno: text'."
+                ),
+            },
         },
         "required": ["file_path"],
     }
@@ -172,8 +266,9 @@ def _within(workspace: str, target: Path, extra_roots: tuple[str, ...] = ()) -> 
 class ReadTool(Tool):
     """Read a file, returning line-numbered content (``<lineno>: <text>``)."""
 
-    def __init__(self, workspace: str):
+    def __init__(self, workspace: str, *, jit_context=None):
         self._workspace = str(workspace)
+        self._jit_context = jit_context
 
     @property
     def name(self) -> str:
@@ -183,16 +278,21 @@ class ReadTool(Tool):
     def description(self) -> str:
         return (
             "Read a file. Text files return their contents with line numbers "
-            "(`<lineno>: <text>`); supports offset/limit for large files and "
-            "long lines are truncated. Images (.png .jpg .jpeg .gif .webp "
-            ".bmp) are downscaled and attached so you can see them. PDFs "
-            "return per-page text; scanned pages are attached as images. Use "
-            "the pages parameter to select PDF pages."
+            "(`<lineno>: <text>`); returns about 400 lines by default; supports offset/limit for large files and "
+            "long lines are truncated. Pass anchors=true to get "
+            "`ANCHOR→text` lines for hashline_edit. Images (.png .jpg .jpeg "
+            ".gif .webp .bmp) are downscaled and attached so you can see them. "
+            "PDFs return per-page text; scanned pages are attached as images. "
+            "Use the pages parameter to select PDF pages."
         )
 
     @property
     def read_only(self) -> bool:
         return True
+
+    @property
+    def timeout_s(self) -> float:
+        return _TOOL_TIMEOUT_S
 
     async def execute(self, **kwargs: Any) -> Any:
         file_path = kwargs.get("file_path", "")
@@ -200,21 +300,41 @@ class ReadTool(Tool):
         limit = max(1, int(kwargs.get("limit") or _DEFAULT_READ_LIMIT))
         pages = kwargs.get("pages")
         pages = str(pages) if pages not in (None, "") else None
+        anchors = bool(kwargs.get("anchors", False))
         # Streaming to a far offset of a large file takes a while: not on the
         # event loop, which the service shares with every other session.
-        return await asyncio.to_thread(self._read, file_path, offset, limit, pages)
+        return await asyncio.to_thread(
+            self._read, file_path, offset, limit, pages, anchors
+        )
 
     def _read(
-        self, file_path: str, offset: int, limit: int, pages: str | None = None
+        self,
+        file_path: str,
+        offset: int,
+        limit: int,
+        pages: str | None = None,
+        anchors: bool = False,
     ) -> ToolResult | str:
         target = _resolve(self._workspace, file_path)
         if not target.exists():
             return f"Error: file not found: {file_path}"
         if target.is_dir():
-            entries = sorted(
-                p.name + ("/" if p.is_dir() else "") for p in target.iterdir()
-            )
-            return f"Directory {file_path}:\n" + "\n".join(entries)
+            total = 0
+
+            def names():
+                nonlocal total
+                for p in target.iterdir():
+                    total += 1
+                    yield p.name + ("/" if p.is_dir() else "")
+
+            entries = heapq.nsmallest(_MAX_DIR_ENTRIES, names())
+            listing = f"Directory {file_path}:\n" + "\n".join(entries)
+            if total > len(entries):
+                listing += (
+                    f"\n… ({total - len(entries)} more entries not shown; "
+                    "list a narrower path)"
+                )
+            return listing
         kind: str | None = None
         if not (is_image_path(target) or is_pdf_path(target)):
             kind = sniff_media_kind(target)
@@ -223,7 +343,12 @@ class ReadTool(Tool):
         if is_image_path(target) or kind == "image":
             return read_image(target, display_path=file_path)
         try:
-            out, lines_seen, more, capped = _read_window(target, offset, limit)
+            if anchors:
+                out, lines_seen, more, capped = _read_anchored_window(
+                    target, offset, limit
+                )
+            else:
+                out, lines_seen, more, capped = _read_window(target, offset, limit)
         except OSError as exc:
             return f"Error: could not read {file_path}: {exc}"
 
@@ -244,6 +369,8 @@ class ReadTool(Tool):
         elif more:
             result += f"\n… [more lines; use offset={next_line} to continue]"
         result += _provenance_footer(target, self._workspace)
+        if self._jit_context is not None:
+            result += self._jit_context.discover(target)
         return result
 
 
@@ -271,6 +398,7 @@ class WriteTool(Tool):
         allow_outside_workspace: bool = False,
         additional_directories: tuple[str, ...] = (),
         checkpoint_capture=None,
+        jit_context=None,
     ):
         self._workspace = str(workspace)
         # Injected async post-write checker (default: the declarative
@@ -280,6 +408,7 @@ class WriteTool(Tool):
         self._allow_outside_workspace = allow_outside_workspace
         self._extra_roots = tuple(additional_directories)
         self._checkpoint_capture = checkpoint_capture
+        self._jit_context = jit_context
 
     @property
     def name(self) -> str:
@@ -297,6 +426,10 @@ class WriteTool(Tool):
             f"Overwrites an existing file. Use edit for targeted changes.{scope}"
         )
 
+    @property
+    def timeout_s(self) -> float:
+        return _TOOL_TIMEOUT_S
+
     async def execute(self, **kwargs: Any) -> Any:
         file_path = kwargs.get("file_path", "")
         content = kwargs.get("content", "")
@@ -309,6 +442,20 @@ class WriteTool(Tool):
                 "Writes are fenced to the workspace and any additional "
                 "directories (permissions.additionalDirectories / --add-dir)."
             )
+        error = await asyncio.to_thread(self._write, target, file_path, content)
+        if error is not None:
+            return error
+        result = f"Wrote {len(content)} bytes to {file_path}"
+        report = format_diagnostics(
+            await self._diagnostics(str(target)), source_path=str(target)
+        )
+        text = f"{result}\n\n{report}" if report else result
+        if self._jit_context is not None:
+            text += self._jit_context.discover(target)
+        return text
+
+    def _write(self, target: Path, file_path: str, content: str) -> str | None:
+        # Disk work runs in a worker thread, not on the shared event loop.
         if self._checkpoint_capture is not None:
             self._checkpoint_capture(str(target))
         try:
@@ -316,9 +463,7 @@ class WriteTool(Tool):
             target.write_text(content, encoding="utf-8")
         except OSError as exc:
             return f"Error: could not write {file_path}: {exc}"
-        result = f"Wrote {len(content)} bytes to {file_path}"
-        report = format_diagnostics(await self._diagnostics(str(target)))
-        return f"{result}\n\n{report}" if report else result
+        return None
 
 
 @tool_parameters(
@@ -356,12 +501,14 @@ class EditTool(Tool):
         allow_outside_workspace: bool = False,
         additional_directories: tuple[str, ...] = (),
         checkpoint_capture=None,
+        jit_context=None,
     ):
         self._workspace = str(workspace)
         self._diagnostics = diagnostics
         self._allow_outside_workspace = allow_outside_workspace
         self._extra_roots = tuple(additional_directories)
         self._checkpoint_capture = checkpoint_capture
+        self._jit_context = jit_context
 
     @property
     def name(self) -> str:
@@ -386,6 +533,10 @@ class EditTool(Tool):
             f"{scope}"
         )
 
+    @property
+    def timeout_s(self) -> float:
+        return _TOOL_TIMEOUT_S
+
     async def execute(self, **kwargs: Any) -> Any:
         file_path = kwargs.get("file_path", "")
         old_string = kwargs.get("old_string", "")
@@ -401,33 +552,52 @@ class EditTool(Tool):
                 "Edits are fenced to the workspace and any additional "
                 "directories (permissions.additionalDirectories / --add-dir)."
             )
+        error, occurrences = await asyncio.to_thread(
+            self._apply, target, file_path, old_string, new_string, replace_all
+        )
+        if error is not None:
+            return error
+
+        result = f"Edited {file_path} ({occurrences} replacement(s))."
+        report = format_diagnostics(
+            await self._diagnostics(str(target)), source_path=str(target)
+        )
+        text = f"{result}\n\n{report}" if report else result
+        if self._jit_context is not None:
+            text += self._jit_context.discover(target)
+        return text
+
+    def _apply(
+        self,
+        target: Path,
+        file_path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool,
+    ) -> tuple[str | None, int | str]:
+        # Read + fuzzy match + write in a worker thread: a big file on a slow
+        # disk must not stall the event loop every other session shares.
         if not target.exists():
             return (
-                f"Error: file not found: {file_path}. Use write to create a new file."
+                f"Error: file not found: {file_path}. Use write to create a new file.",
+                0,
             )
         try:
             content = target.read_text(encoding="utf-8")
         except OSError as exc:
-            return f"Error: could not read {file_path}: {exc}"
-
+            return f"Error: could not read {file_path}: {exc}", 0
         try:
             updated = replace(content, old_string, new_string, replace_all)
-        except ReplaceError as exc:
-            return f"Error: {exc}"
-        except ValueError as exc:
-            return f"Error: {exc}"
-
+        except (ReplaceError, ValueError) as exc:
+            return f"Error: {exc}", 0
         if self._checkpoint_capture is not None:
             self._checkpoint_capture(str(target))
         try:
             target.write_text(updated, encoding="utf-8")
         except OSError as exc:
-            return f"Error: could not write {file_path}: {exc}"
-
-        occurrences = 1
+            return f"Error: could not write {file_path}: {exc}", 0
+        occurrences: int | str = 1
         if replace_all:
             # Report how many were changed for transparency.
             occurrences = content.count(old_string) or "multiple"
-        result = f"Edited {file_path} ({occurrences} replacement(s))."
-        report = format_diagnostics(await self._diagnostics(str(target)))
-        return f"{result}\n\n{report}" if report else result
+        return None, occurrences

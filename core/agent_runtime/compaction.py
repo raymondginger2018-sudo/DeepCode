@@ -24,23 +24,14 @@ COMPACT_TRIGGER_FRACTION = 0.85
 # The estimator's own char/token ratio, reused so the window share and
 # the conversation share are measured in the same unit.
 _CHARS_PER_TOKEN = 4
-SUMMARIZATION_PROMPT = (
-    "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff "
-    "summary for another agent that will resume this task.\n\n"
-    "The conversation above is about to be replaced by your summary. "
-    "Anything you leave out is gone: the next agent cannot look it up.\n\n"
-    "Include:\n"
-    "- Every file read or written and every command run, BY NAME, even when "
-    "the result seemed unremarkable — an omitted artifact reads to the next "
-    "agent as work never done, and it will redo it\n"
-    "- Current progress and key decisions made\n"
-    "- Important context, constraints, or user preferences\n"
-    "- What remains to be done (clear next steps)\n"
-    "- Any critical data, examples, file paths, or references needed to "
-    "continue\n\n"
-    "Be concise and structured, but never drop a concrete name to save room. "
-    "Respond with the summary text only; do not call tools."
+from core.agent_runtime.compaction_prompts import (
+    CONVERSATION_COMPACTION_PROMPT as _CONVERSATION_COMPACTION_PROMPT,
 )
+
+# Seven-section handoff prompt (see compaction_prompts): the summary must fold
+# in any previous compaction summary and enumerate every file, command, error,
+# and user message verbatim-enough that the next turn does not redo work.
+SUMMARIZATION_PROMPT = _CONVERSATION_COMPACTION_PROMPT
 # The checkpoint speaks in the FIRST person on purpose. Framed as "an earlier
 # agent produced this summary", a model treats it as hearsay and discounts it:
 # observed verbatim in a pressure run — "the earlier handoff mentioned doc2.md,

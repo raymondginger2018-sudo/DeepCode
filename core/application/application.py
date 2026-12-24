@@ -203,6 +203,7 @@ class DeepCodeApplication:
             self.turns,
             update_sink=self._publish_goal_update,
             lifecycle_sink=self._publish_goal_lifecycle,
+            workspace_resolver=self._goal_workspace,
         )
         self.turns.configure_goal_runtime(
             self.goals,
@@ -244,6 +245,15 @@ class DeepCodeApplication:
             self.session_store,
             self.broker,
         )
+
+    def _goal_workspace(self, thread_id: str) -> str | None:
+        try:
+            return self.threads.read(thread_id).workspace_path
+        except Exception:  # handoff files are best effort
+            logger.warning(
+                "Could not resolve workspace for thread %s", thread_id, exc_info=True
+            )
+            return None
 
     def _publish_goal_update(self, thread_id, record) -> None:
         from core.application.views import goal_outcome_view, thread_goal_view
@@ -377,7 +387,7 @@ class DeepCodeApplication:
             application.execution_coordinator.start(background=False)
             if lease.recovery_owner:
                 application.deletions.recover_pending()
-                application.threads.reconcile(force=True)
+                application.threads.reconcile(force=True, trust_cached=True)
                 application.workflows.recover_incomplete()
                 application.turns.recover_incomplete(
                     resume_queued=application.turns.may_resume_queued_after_restart
@@ -441,6 +451,7 @@ class DeepCodeApplication:
                 errors.append(exc)
 
         attempt("event relay", self.event_relay.close)
+        attempt("thread reconciler", self.threads.close)
         attempt("execution coordinator quiesce", self.execution_coordinator.quiesce)
         attempt("automation scheduler", self.automation_scheduler.close)
         attempt("terminal sessions", self.terminals.close_all)

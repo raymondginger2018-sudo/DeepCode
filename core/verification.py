@@ -122,7 +122,7 @@ def run_verification(
         env=environment,
         start_new_session=os.name != "nt",
         **hidden_console_kwargs(),
-    )
+    stdin=subprocess.DEVNULL)
     stdout_raw, stderr_raw, timed_out, truncated = _capture(process, timeout_seconds)
     return VerificationResult(
         command=command,

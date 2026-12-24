@@ -1,9 +1,9 @@
-"""Generic task output/stop for background shells.
+"""Deprecated task-vocabulary aliases for background shells.
 
-``bash_output`` and ``bash_kill`` already address a shell by its handle. These
-tools use the task-oriented vocabulary and accept the deprecated ``shell_id``
-as an alias, so a model that learned the task names can still manage the
-session's background work.
+``bash_output`` and ``bash_kill`` are the primary interfaces. These tools
+accept the old task-oriented names (and the deprecated ``shell_id`` field) so
+existing sessions and callers keep working, but they are hidden from
+model-facing schemas and remain callable only by exact name.
 """
 
 from __future__ import annotations
@@ -28,6 +28,10 @@ _DEFAULT_TIMEOUT_MS = 30_000
                 "type": "string",
                 "description": "The background shell task id.",
             },
+            "shell_id": {
+                "type": "string",
+                "description": "Deprecated alias for task_id.",
+            },
             "block": {
                 "type": "boolean",
                 "description": (
@@ -43,7 +47,7 @@ _DEFAULT_TIMEOUT_MS = 30_000
                 ),
             },
         },
-        "required": ["task_id"],
+        "required": [],
     }
 )
 class TaskOutputTool(Tool):
@@ -57,11 +61,17 @@ class TaskOutputTool(Tool):
         return "task_output"
 
     @property
+    def hidden(self) -> bool:
+        return True
+
+    @property
     def description(self) -> str:
         return (
-            "Read the output of a background shell task by id. By default it "
-            "waits for the task to finish (up to the timeout), then returns "
-            "the status, exit code and captured output."
+            "Read the output of a background shell task by id. Use after a "
+            "bash command started in the background (or was promoted with "
+            "Ctrl+B); by default it waits for the task to finish (up to the "
+            "timeout), then returns status, exit code and captured output. "
+            "For spawned sub-agents use wait_agent instead."
         )
 
     @property
@@ -69,7 +79,7 @@ class TaskOutputTool(Tool):
         return True
 
     async def execute(self, **kwargs: Any) -> ToolResult:
-        task_id = str(kwargs.get("task_id") or "").strip()
+        task_id = str(kwargs.get("task_id") or kwargs.get("shell_id") or "").strip()
         if not task_id:
             return ToolResult("Error: task_id is required.", is_error=True)
         shell = self._shells.get(task_id)
@@ -86,12 +96,25 @@ class TaskOutputTool(Tool):
             timeout_ms = _DEFAULT_TIMEOUT_MS
         timeout_ms = max(0, min(timeout_ms, _MAX_TIMEOUT_MS))
 
+        chunks: list[str] = []
         timed_out = False
         if block and shell.running:
             deadline = time.monotonic() + timeout_ms / 1000
-            while shell.running and time.monotonic() < deadline:
-                await asyncio.sleep(0.05)
+            while shell.running:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                # read_output blocks up to wait_seconds, returning as soon as
+                # output arrives or the shell exits; no second sleep loop.
+                text, _filtered = await self._shells.read_output(
+                    shell, wait_seconds=max(0.0, remaining)
+                )
+                if text:
+                    chunks.append(text)
             timed_out = shell.running
+        text, _filtered = await self._shells.read_output(shell)
+        if text:
+            chunks.append(text)
 
         status = "running" if shell.running else f"exited (code {shell.exit_code})"
         payload = {
@@ -99,7 +122,7 @@ class TaskOutputTool(Tool):
             "status": status,
             "retrieval_status": "timeout" if timed_out else "success",
             "exit_code": shell.exit_code,
-            "output": shell.output,
+            "output": "".join(chunks),
         }
         return ToolResult(
             json.dumps(payload, ensure_ascii=False),
@@ -134,10 +157,17 @@ class TaskStopTool(Tool):
         return "task_stop"
 
     @property
+    def hidden(self) -> bool:
+        return True
+
+    @property
     def description(self) -> str:
         return (
             "Stop a running background shell task by id (task_id; shell_id is "
-            "accepted as a deprecated alias)."
+            "accepted as a deprecated alias). Use when a background command is "
+            "hung, no longer needed, or must release its resources; returns the "
+            "final status. This stops shell tasks only — sub-agents use "
+            "interrupt_agent."
         )
 
     async def execute(self, **kwargs: Any) -> ToolResult:

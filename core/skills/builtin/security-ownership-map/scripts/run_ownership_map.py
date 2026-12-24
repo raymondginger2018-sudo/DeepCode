@@ -198,7 +198,7 @@ def main() -> int:
     for pattern in args.author_exclude_regex:
         cmd.extend(["--author-exclude-regex", pattern])
 
-    result = subprocess.run(cmd, check=False)
+    result = subprocess.run(cmd, check=False, stdin=subprocess.DEVNULL)
     return result.returncode
 
 

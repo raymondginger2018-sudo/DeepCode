@@ -7,6 +7,8 @@ import platform
 import shutil
 import sqlite3
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +25,11 @@ from core.version import __version__
 
 
 class DiagnosticsService:
+    # ``PRAGMA quick_check`` reads every page of the database, which is seconds
+    # for a large main SQLite file. Diagnostics is polled for health, so cache
+    # the verdict until the file signature changes (or the TTL expires).
+    _DATABASE_HEALTH_TTL_S = 30.0
+
     def __init__(
         self,
         database: Database,
@@ -32,6 +39,8 @@ class DiagnosticsService:
         self.database = database
         self.projects = projects
         self.session_store = session_store
+        self._health_lock = threading.Lock()
+        self._health_cache: tuple[tuple[Any, ...], float, bool] | None = None
 
     def read(self, project_id: str | None = None) -> dict[str, Any]:
         project = self.projects.read(project_id) if project_id is not None else None
@@ -129,6 +138,47 @@ class DiagnosticsService:
             "checks": checks,
         }
 
+    def support_bundle(
+        self,
+        project_id: str | None = None,
+        *,
+        output: str | os.PathLike[str] | None = None,
+        include_content: bool = False,
+        content_dir: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        """Write a redacted support bundle (``core.support_bundle``) for the project workspace.
+
+        ``output`` defaults to ``support-bundle-<UTC timestamp>.tar.gz`` next to
+        the diagnostics database. Returns ``{path, bytes, include_content}``.
+        """
+        import time
+
+        from core.support_bundle import write_bundle
+
+        project = self.projects.read(project_id) if project_id is not None else None
+        workspace = (
+            Path(project.canonical_path).resolve(strict=False)
+            if project is not None
+            else None
+        )
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        target = (
+            Path(output)
+            if output
+            else Path(self.database.path).parent / f"support-bundle-{stamp}.tar.gz"
+        )
+        written = write_bundle(
+            target,
+            workspace=workspace,
+            include_content=include_content,
+            content_dir=content_dir,
+        )
+        return {
+            "path": str(written),
+            "bytes": written.stat().st_size if written.exists() else 0,
+            "include_content": bool(include_content),
+        }
+
     @staticmethod
     def _config_layers(workspace: Path | None) -> list[dict[str, Any]]:
         """Effective configuration with per-leaf provenance, or ``[]``.
@@ -144,13 +194,39 @@ class DiagnosticsService:
         except Exception:  # noqa: BLE001 - diagnostics report, never crash
             return []
 
+    def _database_signature(self) -> tuple[Any, ...]:
+        signature: list[Any] = []
+        database_path = Path(self.database.path)
+        for suffix in ("", "-wal", "-shm"):
+            path = Path(f"{database_path}{suffix}") if suffix else database_path
+            try:
+                stat = path.stat()
+            except OSError:
+                signature.append(None)
+            else:
+                signature.append((stat.st_size, stat.st_mtime_ns))
+        return tuple(signature)
+
     def _database_health(self) -> bool:
-        try:
-            with sqlite3.connect(self.database.path) as connection:
-                row = connection.execute("PRAGMA quick_check").fetchone()
-            return bool(row and row[0] == "ok")
-        except sqlite3.Error:
-            return False
+        signature = self._database_signature()
+        with self._health_lock:
+            cached = self._health_cache
+            if cached is not None:
+                cached_signature, checked_at, ok = cached
+                if (
+                    cached_signature == signature
+                    and time.monotonic() - checked_at
+                    < self._DATABASE_HEALTH_TTL_S
+                ):
+                    return ok
+            try:
+                with sqlite3.connect(self.database.path) as connection:
+                    row = connection.execute("PRAGMA quick_check").fetchone()
+                ok = bool(row and row[0] == "ok")
+            except sqlite3.Error:
+                ok = False
+            self._health_cache = (signature, time.monotonic(), ok)
+            return ok
 
 
 def _check(identifier: str, label: str, status: str, detail: str) -> dict[str, str]:

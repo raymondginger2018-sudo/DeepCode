@@ -20,8 +20,7 @@ from core.application.errors import (
 from core.application.workspace_service import WorkspaceService
 from core.persistence.database import Database
 from core.persistence.execution_repository import TurnRepository
-from core.safe_git import safe_git_options
-
+from core.safe_git import safe_git_env, safe_git_options
 
 MAX_GIT_OUTPUT = 8 * 1024 * 1024
 MAX_DIFF_FILES = 500
@@ -345,7 +344,7 @@ class GitService:
     def _run_bytes(
         workspace: Path, *arguments: str, check: bool = True
     ) -> subprocess.CompletedProcess[bytes]:
-        environment = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"}
+        environment = safe_git_env(os.environ)
         try:
             process = subprocess.Popen(
                 ["git", *safe_git_options(workspace), *arguments],
@@ -354,7 +353,7 @@ class GitService:
                 stderr=subprocess.PIPE,
                 env=environment,
                 **hidden_console_kwargs(),
-            )
+            stdin=subprocess.DEVNULL)
         except OSError as exc:
             raise GitUnavailableError(f"Git command could not run: {exc}") from exc
         assert process.stdout is not None and process.stderr is not None

@@ -22,9 +22,25 @@ if not defined PY (
     echo [X] no python interpreter found: py / python3 / python not on PATH
     exit /b 2
 )
-echo [*] cerebellum dreaming, layered consolidation: session -^> experience -^> knowledge
-%PY% .deepcode\skills\deepcode-cerebellum\cerebellum_cli.py dreaming --kind session
-%PY% .deepcode\skills\deepcode-cerebellum\cerebellum_cli.py dreaming --kind experience
-%PY% .deepcode\skills\deepcode-cerebellum\cerebellum_cli.py dreaming --kind knowledge
+set "CLI=.deepcode\skills\deepcode-cerebellum\cerebellum_cli.py"
+echo [*] cerebellum DREAMING: full sleep cycle (replay -^> consolidate -^> REM -^> reflect -^> journal)
+rem The full-cycle subcommand needs the copy that has cerebellum_dreaming.py.
+rem If this copy predates it, fall back to the three layered consolidation calls.
+%PY% %CLI% dream --help >nul 2>nul
+if errorlevel 1 goto layered
+%PY% %CLI% dream
+set "RC=%errorlevel%"
+if not "%RC%"=="0" (
+    echo [X] dream failed rc=%RC%
+    exit /b %RC%
+)
+echo [*] done
+exit /b 0
+
+:layered
+echo [!] dream subcommand not available in this copy; falling back to layered consolidation
+%PY% %CLI% dreaming --kind session
+%PY% %CLI% dreaming --kind experience
+%PY% %CLI% dreaming --kind knowledge
 echo [*] done
 exit /b 0

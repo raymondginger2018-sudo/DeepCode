@@ -376,7 +376,7 @@ def run_git_log(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-    )
+    stdin=subprocess.DEVNULL)
     assert proc.stdout is not None
 
     batch: list[str] = []

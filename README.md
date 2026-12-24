@@ -314,6 +314,7 @@ can be continued in any other.
 | **TUI** | `deepcode` | Working in the terminal. See [The terminal UI](docs/guide/the-tui.md). |
 | **Web** | `deepcode web` | The full workbench (diffs, files, terminal, Goals) in your browser, from the same install. See [Web client](docs/WEB_CLIENT.md). |
 | **Desktop** | `deepcode desktop` | The same workbench as a native app. Runs from a source checkout for now, see [below](#desktop). |
+| **VS Code** | `code --install-extension integrations/vscode/deepcode-harness-0.2.0.vsix` | Agent chat over ACP inside the editor, see [below](#vs-code). |
 | **Headless** | `deepcode exec "<task>"` | One turn from a script or CI job; `--json` prints events as NDJSON. `deepcode loop "<goal>"` runs a Goal. See [Headless and automation](docs/HEADLESS_AND_AUTOMATION.md). |
 
 `deepcode web --no-open` prints the sign-in link instead of opening a browser.
@@ -339,6 +340,20 @@ deepcode desktop
 The first launch builds the app's resources and takes a few minutes; keep the
 terminal open while Desktop runs. Windows toolchains and troubleshooting are in
 the [Desktop guide](desktop/README.md).
+
+### VS Code
+
+A packaged extension lives at `integrations/vscode/deepcode-harness-0.2.0.vsix`
+and talks ACP to `deepcode acp`. Install it with
+`code --install-extension integrations/vscode/deepcode-harness-0.2.0.vsix`,
+or rebuild after editing the client:
+
+```console
+npm --prefix integrations/vscode run package
+```
+
+Point `deepcode.acpCommand` at a local checkout's interpreter if `deepcode acp`
+is not on `PATH` (see the setting's description).
 
 ### The background service
 

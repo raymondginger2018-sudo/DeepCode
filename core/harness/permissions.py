@@ -38,6 +38,7 @@ Evaluation precedence (first decisive wins):
 from __future__ import annotations
 
 import fnmatch
+import logging
 import os
 import re
 import shlex
@@ -45,6 +46,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
 from core.domain.execution_security import (
@@ -55,6 +57,15 @@ from core.domain.execution_security import (
 from core.harness.claude_settings import ClaudePermissionSettings
 from core.harness.command_guard import screen_command
 from core.harness.risk_evaluator import RiskEvaluator
+from core.harness.tool_kind import FILE_EDIT_TOOL_NAMES as _KIND_FILE_EDIT_TOOL_NAMES
+from core.harness.tool_kind import READ_ONLY_TOOL_NAMES as _KIND_READ_ONLY_TOOL_NAMES
+from core.harness.tool_kind import SHELL_TOOL_NAMES as _KIND_SHELL_TOOL_NAMES
+from core.harness.write_scope import WriteScope
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from core.observability.audit_log import AuditLogger
+
+_LOG = logging.getLogger(__name__)
 
 
 class PermissionDecision(str, Enum):
@@ -200,6 +211,7 @@ _FILE_EDIT_TOOL_NAMES = frozenset(
     {
         "write",
         "edit",
+        "hashline_edit",
         "apply_patch",
         "create_file",
         "multi_edit",
@@ -207,7 +219,7 @@ _FILE_EDIT_TOOL_NAMES = frozenset(
         "write_file",
         "edit_file",
     }
-)
+) | _KIND_FILE_EDIT_TOOL_NAMES
 
 
 def _is_file_edit_tool(tool_name: str) -> bool:
@@ -330,7 +342,12 @@ def _names_sensitive_path(path: str) -> bool:
 # written-in handler runs commands in a later session, so a file-tool write
 # to one of them is surfaced for confirmation (see
 # ``PermissionEngine._evaluate``).
-_HOOK_CONFIG_SUFFIXES = ("/.deepcode/hooks.json", "/.claude/settings.json")
+_HOOK_CONFIG_SUFFIXES = (
+    "/.deepcode/hooks.json",
+    "/.claude/settings.json",
+    "/.claude/settings.local.json",
+    "/.claude/hooks",
+)
 
 
 def is_hook_config_path(raw: str, cwd: str | None = None) -> bool:
@@ -339,7 +356,8 @@ def is_hook_config_path(raw: str, cwd: str | None = None) -> bool:
     Matched by suffix on the normalized, casefolded path, with symlinks
     resolved and the same trailing-dot/space probe as
     :func:`is_sensitive_path` (Windows drops those at open time, so
-    ``.claude/settings.json.`` still names the real file).
+    ``.claude/settings.json.`` still names the real file). The workspace
+    ``.claude/hooks`` directory is covered as well as the config files.
     """
     normalized = _normalize_path(raw, cwd)
     try:
@@ -350,6 +368,8 @@ def is_hook_config_path(raw: str, cwd: str | None = None) -> bool:
         probe = candidate.replace(os.sep, "/").casefold()
         probes = {probe, "/".join(p.rstrip(" .") or p for p in probe.split("/"))}
         if any(p.endswith(_HOOK_CONFIG_SUFFIXES) for p in probes):
+            return True
+        if any("/.claude/hooks/" in p for p in probes):
             return True
     return False
 
@@ -365,6 +385,23 @@ def sensitive_locations() -> tuple[str, ...]:
         str(deepcode / "credentials.json"),
         str(deepcode / "deepcode_config.json"),
     )
+
+
+def sensitive_locations_with_env() -> tuple[str, ...]:
+    """Fixed credential stores plus directories named by credential env vars.
+
+    ``AWS_SHARED_CREDENTIALS_FILE``, ``DOCKER_CONFIG``, ``KUBECONFIG`` and
+    friends can point outside the well-known home paths; a sandboxed command
+    should not be able to read or write those either (CodeMender
+    ``appendEnvCredentialPathDenies``).
+    """
+    from core.harness.env_sanitize import credential_paths_from_env
+
+    fixed = sensitive_locations()
+    extra = tuple(
+        path for path in credential_paths_from_env() if path not in fixed
+    )
+    return (*fixed, *extra)
 
 
 def public_files_in_sensitive_locations() -> tuple[str, ...]:
@@ -395,13 +432,38 @@ def _path_values(arguments: Mapping[str, object]):
                 yield item
 
 
-_SHELL_TOOL_NAMES = ("bash", "exec", "execute_bash", "execute_commands")
+_SHELL_TOOL_NAMES = (
+    "bash",
+    "exec",
+    "execute_bash",
+    "execute_commands",
+) + tuple(sorted(_KIND_SHELL_TOOL_NAMES - {"bash", "exec", "execute_bash", "execute_commands"}))
+# ``powershell`` is a shell too: it runs arbitrary commands, so the same
+# symlink-alias, argument-string, destructive-command screen and strict
+# write-fence checks apply. POSIX-only pieces (scope-key splitting) stay on
+# ``_SHELL_TOOL_NAMES``.
+_SHELL_LIKE_TOOL_NAMES = (*_SHELL_TOOL_NAMES, "powershell")
 
 
 def _is_shell_tool(tool_name: str) -> bool:
     return tool_name in _SHELL_TOOL_NAMES or any(
         tool_name.endswith(f"_{name}") for name in _SHELL_TOOL_NAMES
     )
+
+
+def _is_shell_like_tool(tool_name: str) -> bool:
+    return tool_name in _SHELL_LIKE_TOOL_NAMES or any(
+        tool_name.endswith(f"_{name}") for name in _SHELL_LIKE_TOOL_NAMES
+    )
+
+
+def _strict_write_fence_requires_approval() -> bool:
+    """Opt-in fail-closed posture for backends that cannot fence writes."""
+
+    # Lazy import: sandbox imports this module at top level.
+    from core.harness.sandbox import fences_writes, strict_write_fence_enabled
+
+    return strict_write_fence_enabled() and not fences_writes()
 
 
 # Shell operators are split off the words around them. A newline ends a
@@ -639,6 +701,18 @@ class PermissionEngine:
         deny > ask > allow. An ``allow`` here is still subject to the
         symlink-alias and hook-config escalations, and cannot lift plan mode
         or the read-only preset.
+    write_scope:
+        Optional :class:`core.harness.write_scope.WriteScope`. When set, every
+        file-edit tool call is checked against the session's write scope and
+        the protected-path gates before any rule or mode default can allow it
+        (ported from CodeMender's write gates). A refusal is a hard DENY whose
+        reason is the CodeMender message verbatim. ``None`` (the default)
+        keeps the engine's historical behaviour unchanged.
+    audit_logger:
+        Optional :class:`core.observability.audit_log.AuditLogger`. When set,
+        every evaluated decision is appended as one JSONL record
+        (``allowed`` / ``blocked`` / ``no_policy``). Best-effort: a failing
+        logger never changes a decision.
     """
 
     mode: PermissionMode = PermissionMode.DEFAULT
@@ -652,9 +726,11 @@ class PermissionEngine:
     protect_hook_configs: bool = True
     risk_evaluator: RiskEvaluator | None = None
     claude_rules: ClaudePermissionSettings | None = None
+    write_scope: WriteScope | None = None
+    audit_logger: AuditLogger | None = None
 
     def is_read_only(self, tool_name: str) -> bool:
-        known = _READ_ONLY_TOOLS | self.read_only_tools
+        known = _READ_ONLY_TOOLS | _KIND_READ_ONLY_TOOL_NAMES | self.read_only_tools
         if tool_name in known:
             return True
         # ``mcp_<server>_<tool>`` names embed both a server and a tool name,
@@ -710,7 +786,7 @@ class PermissionEngine:
         :meth:`hits_sensitive_path` because the two answer different questions:
         that one is a non-overridable deny, this one is a named confirmation.
         """
-        if not tool_name or not _is_shell_tool(tool_name):
+        if not tool_name or not _is_shell_like_tool(tool_name):
             return None
         for key in ("command", "cmd", "commands", "script"):
             value = arguments.get(key)
@@ -741,7 +817,7 @@ class PermissionEngine:
         For shell tools it is the command; otherwise the first path-like arg,
         falling back to the whole argument repr so ``*`` rules still work.
         """
-        if _is_shell_tool(tool_name):
+        if _is_shell_like_tool(tool_name):
             for key in ("command", "cmd", "commands", "script"):
                 value = arguments.get(key)
                 if isinstance(value, str):
@@ -841,7 +917,130 @@ class PermissionEngine:
             )
         return PermissionDecision.DENY, "unknown MCP approval policy (fail-closed)"
 
+    def _audit(self, event: str, *, policy_decision: str, **fields: Any) -> None:
+        """Append an audit record; a broken logger never affects the decision."""
+
+        logger_obj = self.audit_logger
+        if logger_obj is None:
+            return
+        writer = getattr(logger_obj, "log", None)
+        if writer is None:
+            return
+        try:
+            writer(event, policy_decision=policy_decision, **fields)
+        except Exception:  # noqa: BLE001 - audit is best-effort by design
+            _LOG.debug("audit logger raised; decision unchanged", exc_info=True)
+
+    def _log_policy_decision(
+        self,
+        tool_name: str,
+        decision: PermissionDecision,
+        reason: str,
+    ) -> None:
+        if self.audit_logger is None:
+            return
+        name = getattr(decision, "value", str(decision))
+        policy_decision = {
+            "deny": "blocked",
+            "allow": "allowed",
+            "ask": "no_policy",
+        }.get(name, "no_policy")
+        mode = getattr(self.mode, "value", str(self.mode))
+        self._audit(
+            f"permission decision: {name} for tool {tool_name}",
+            policy_decision=policy_decision,
+            tool=tool_name,
+            decision=name,
+            reason=str(reason),
+            mode=str(mode),
+            cwd=str(self.cwd or ""),
+        )
+
+    def _write_scope_denial(
+        self, tool_name: str, arguments: Mapping[str, object]
+    ) -> str | None:
+        """Return the first write-scope refusal reason, or ``None`` if allowed."""
+
+        scope = self.write_scope
+        if scope is None:
+            return None
+        for raw in self._candidate_paths(arguments, tool_name):
+            if not str(raw).strip():
+                continue
+            denial = scope.check(raw, tool_name=tool_name)
+            if denial is None:
+                continue
+            self._audit(
+                denial.audit_event,
+                policy_decision="blocked",
+                violation=denial.violation,
+                tool=tool_name,
+                path=str(raw),
+                decision="deny",
+            )
+            return denial.reason
+        return None
+
     def _evaluate(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, object] | None,
+        *,
+        read_only_override: bool | None,
+    ) -> tuple[PermissionDecision, str]:
+        """Evaluate, then record the decision in the audit log (if wired)."""
+
+        decision, reason = self._evaluate_core(
+            tool_name,
+            arguments,
+            read_only_override=read_only_override,
+        )
+        self._log_policy_decision(tool_name, decision, reason)
+        return decision, reason
+
+    def _evaluate_core(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, object] | None,
+        *,
+        read_only_override: bool | None,
+    ) -> tuple[PermissionDecision, str]:
+        """Evaluate rules and boundaries, then apply the strict write-fence gate.
+
+        The strict gate can only tighten an ALLOW into an ASK: a DENY (rule,
+        boundary or read-only preset) is never overridden before rules run.
+        """
+        arguments = arguments or {}
+        decision, reason = self._evaluate_inner(
+            tool_name,
+            arguments,
+            read_only_override=read_only_override,
+        )
+        if decision is not PermissionDecision.ALLOW:
+            return decision, reason
+        if self.mode in (PermissionMode.PLAN, PermissionMode.BYPASS):
+            return decision, reason
+        read_only = (
+            self.is_read_only(tool_name)
+            if read_only_override is None
+            else read_only_override
+        )
+        if (
+            not read_only
+            and _is_shell_like_tool(tool_name)
+            and _strict_write_fence_requires_approval()
+        ):
+            return self._apply_approval_policy(
+                PermissionDecision.ASK,
+                (
+                    "strict write-fence mode: this platform cannot fence "
+                    "filesystem writes, so this shell command requires "
+                    "confirmation before it runs"
+                ),
+            )
+        return decision, reason
+
+    def _evaluate_inner(
         self,
         tool_name: str,
         arguments: Mapping[str, object] | None,
@@ -891,6 +1090,20 @@ class PermissionEngine:
                 PermissionDecision.DENY,
                 "read-only access preset: mutating tools cannot be enabled by rules",
             )
+
+        # Write-scope gates (CodeMender port): a session may only write where
+        # its scope says, never into VCS/control metadata, never to a locked
+        # task file, and (in fix scope) never to a protected CI/build config
+        # that is not itself the remediation target. Hard deny: rules and mode
+        # defaults below cannot lift it.
+        if (
+            self.write_scope is not None
+            and not read_only
+            and is_file_edit_tool(tool_name)
+        ):
+            scope_denial = self._write_scope_denial(tool_name, arguments)
+            if scope_denial is not None:
+                return PermissionDecision.DENY, scope_denial
 
         # A write to a file hooks are discovered from installs handlers that
         # run commands in a later session. Downgrade every write that would
@@ -1039,7 +1252,7 @@ class PermissionEngine:
                 return self._mode_default_allow(
                     tool_name, arguments, "auto mode: read-only tool allowed"
                 )
-            if _is_shell_tool(tool_name):
+            if _is_shell_like_tool(tool_name):
                 destructive = screen_command(argument)
                 if destructive is not None:
                     return self._apply_approval_policy(

@@ -210,7 +210,7 @@ def _run_in_job(argv: list[str]) -> int:
 def _passthrough(argv: list[str]) -> int:
     """Fallback: run without a job when Win32 calls fail."""
     try:
-        proc = subprocess.run(argv, capture_output=False)
+        proc = subprocess.run(argv, capture_output=False, stdin=subprocess.DEVNULL)
         return proc.returncode
     except OSError as exc:
         print(f"deepcode-windows-sandbox: failed to start: {exc}", file=sys.stderr)

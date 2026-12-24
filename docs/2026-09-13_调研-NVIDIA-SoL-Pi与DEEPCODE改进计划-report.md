@@ -244,7 +244,7 @@
 ### P1-A · Action Fusion：edit + 后续验证合并为一次调用
 
 - **现状**：**完全缺失**（已验证）。
-- **边界说明（重要）**：真正的"同一次工具调用"融合发生在**工具层**。本仓是 Python core；edit/write/bash 工具面主要在 **CLI 仓库（`deepcode-cli-source/`，独立 repo，`.gitignore` 已排除）**。因此本条拆为两半：
+- **边界说明（重要）**：真正的"同一次工具调用"融合发生在**工具层**。本仓是 Python core；edit/write/bash 工具面主要在 **CLI 仓库（原独立 repo `deepcode-cli-source/`，2026-12-13 已收编进本仓 `tui/` 并删除旧目录）**。因此本条拆为两半：
   - **本仓可做**：一个 `run_steps` 式**确定性命令序列原语**（对齐 T5 "Execute deterministic command sequences with `run-steps`"），返回**一个合并 observation**，但**逐步携带 exit code 与 stdout/stderr 归因**。
   - **CLI 仓库另开**：edit 后自动挂验证命令的融合（按"落地在前 PR 在后"铁律，先本地 `dist/cli.js` 生效 + 实机 `-x -p` 验证）。
 - **警戒线（三条，直接来自 152 方向清单）**：

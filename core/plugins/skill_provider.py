@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -54,17 +55,23 @@ class PluginSkillProvider:
         *,
         installation_id: str,
         workspace: Path,
+        disabled_loader: Callable[[], frozenset[str]] | None = None,
     ) -> None:
         self.plugin = plugin
         self.installation_id = installation_id
         self.workspace = workspace.resolve(strict=True)
+        # Plugin Skills share the same user/project enablement policy as local
+        # Skills. Without this the CLI could write ``skills.disabled`` for a
+        # Plugin Skill and the provider would keep serving it.
+        self._disabled_loader = disabled_loader or (lambda: frozenset())
         self.authority = SkillAuthority(SkillProviderKind.CUSTOM, installation_id)
         self._lock = threading.RLock()
         self._signature: tuple[Any, ...] | None = None
         self._catalog: SkillCatalog | None = None
 
     def list(self, query: SkillListQuery) -> SkillCatalog:
-        signature = self._filesystem_signature()
+        disabled = self._disabled_loader()
+        signature = (*self._filesystem_signature(), tuple(sorted(disabled)))
         with self._lock:
             if (
                 not query.force
@@ -72,7 +79,7 @@ class PluginSkillProvider:
                 and signature == self._signature
             ):
                 return self._catalog
-            catalog = self._discover()
+            catalog = self._discover(disabled)
             self._signature = signature
             self._catalog = catalog
             return catalog
@@ -167,9 +174,9 @@ class PluginSkillProvider:
             self._signature = None
 
     def skill_change_token(self) -> object:
-        return self._filesystem_signature()
+        return (*self._filesystem_signature(), tuple(sorted(self._disabled_loader())))
 
-    def _discover(self) -> SkillCatalog:
+    def _discover(self, disabled: frozenset[str] = frozenset()) -> SkillCatalog:
         records: list[SkillRecord] = []
         warnings: list[str] = []
         for directory in self._skill_directories():
@@ -187,8 +194,17 @@ class PluginSkillProvider:
                     f"{directory.name!r}: {record.error or 'validation failed'}"
                 )
                 continue
+            status = (
+                SkillStatus.DISABLED
+                if record.id in disabled
+                else SkillStatus.ACTIVE
+            )
             records.append(
-                replace(record, status=SkillStatus.ACTIVE).without_instructions()
+                replace(
+                    record,
+                    status=status,
+                    policy_enabled=status is SkillStatus.ACTIVE,
+                ).without_instructions()
             )
         return SkillCatalog(tuple(records), warnings=tuple(warnings))
 

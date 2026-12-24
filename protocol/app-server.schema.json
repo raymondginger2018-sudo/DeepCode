@@ -2173,6 +2173,49 @@
         }
       }
     },
+    "SandboxStatus": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Live health of the command sandbox for status surfaces.",
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "limited",
+            "degraded",
+            "off"
+          ]
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "backend": {
+          "type": "string"
+        },
+        "backendDescription": {
+          "type": "string"
+        },
+        "writeFence": {
+          "type": "boolean"
+        },
+        "strictWriteFence": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "state",
+        "enabled",
+        "backend",
+        "backendDescription",
+        "writeFence",
+        "strictWriteFence",
+        "detail"
+      ]
+    },
     "SkillListParams": {
       "type": "object",
       "additionalProperties": false,
@@ -2432,6 +2475,188 @@
       "required": [
         "name"
       ]
+    },
+    "McpPromptGetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "pattern": "^proj_"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "name",
+        "prompt"
+      ]
+    },
+    "McpResourceReadParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "pattern": "^proj_"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uri": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "name",
+        "uri"
+      ]
+    },
+    "HooksUpsertParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "pattern": "^proj_"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "user",
+            "project"
+          ]
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "PreToolUse",
+            "PermissionRequest",
+            "PostToolUse",
+            "PreCompact",
+            "PostCompact",
+            "SessionStart",
+            "SessionEnd",
+            "UserPromptSubmit",
+            "SubagentStart",
+            "SubagentStop",
+            "Notification",
+            "Stop"
+          ]
+        },
+        "matcher": {
+          "type": "string"
+        },
+        "handler": {
+          "$ref": "#/$defs/HookHandlerDefinition"
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "event",
+        "handler"
+      ]
+    },
+    "HooksRemoveParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "projectId": {
+          "type": "string",
+          "pattern": "^proj_"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "user",
+            "project"
+          ]
+        },
+        "event": {
+          "type": "string",
+          "enum": [
+            "PreToolUse",
+            "PermissionRequest",
+            "PostToolUse",
+            "PreCompact",
+            "PostCompact",
+            "SessionStart",
+            "SessionEnd",
+            "UserPromptSubmit",
+            "SubagentStart",
+            "SubagentStop",
+            "Notification",
+            "Stop"
+          ]
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "event",
+        "index"
+      ]
+    },
+    "HookHandlerDefinition": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "command",
+            "prompt",
+            "agent"
+          ]
+        },
+        "command": {
+          "type": "string",
+          "minLength": 1
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timeout": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "async": {
+          "type": "boolean"
+        },
+        "priority": {
+          "type": "integer"
+        },
+        "statusMessage": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     },
     "SkillInfo": {
       "type": "object",
@@ -3138,6 +3363,10 @@
             "string",
             "null"
           ]
+        },
+        "groupIndex": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "required": [
@@ -3148,7 +3377,8 @@
         "source",
         "sourcePath",
         "displayOrder",
-        "statusMessage"
+        "statusMessage",
+        "groupIndex"
       ]
     },
     "ProjectHooksApproval": {
@@ -3664,6 +3894,191 @@
         "resourceCount",
         "promptCount",
         "elapsedSeconds",
+        "error"
+      ]
+    },
+    "McpDescribeResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "serverId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "prompts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "arguments": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "description": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "required": {
+                      "type": "boolean"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "resources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "uri": {
+                "type": "string"
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "description": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "mimeType": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          }
+        },
+        "truncated": {
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "serverId",
+        "name",
+        "ok",
+        "prompts",
+        "resources",
+        "truncated",
+        "error"
+      ]
+    },
+    "McpPromptResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "serverId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "messages": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "serverId",
+        "name",
+        "prompt",
+        "ok",
+        "description",
+        "messages",
+        "error"
+      ]
+    },
+    "McpResourceResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "serverId": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "uri": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "contents": {
+          "type": "array",
+          "items": {
+            "type": "object"
+          }
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "serverId",
+        "name",
+        "uri",
+        "ok",
+        "contents",
         "error"
       ]
     },
@@ -4311,6 +4726,15 @@
         "agentPreset": {
           "type": "string",
           "minLength": 1
+        },
+        "maxIterations": {
+          "description": "Optional model-sampling cap for every Turn in this Session.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 100000
         }
       },
       "required": [
@@ -6525,6 +6949,12 @@
         "hooks/approve": {
           "$ref": "#/$defs/HookApproveParams"
         },
+        "hooks/upsert": {
+          "$ref": "#/$defs/HooksUpsertParams"
+        },
+        "hooks/remove": {
+          "$ref": "#/$defs/HooksRemoveParams"
+        },
         "mcp/list": {
           "$ref": "#/$defs/OptionalProjectParams"
         },
@@ -6546,6 +6976,15 @@
         "mcp/probe": {
           "$ref": "#/$defs/McpIdentityParams"
         },
+        "mcp/describe": {
+          "$ref": "#/$defs/McpIdentityParams"
+        },
+        "mcp/prompt/get": {
+          "$ref": "#/$defs/McpPromptGetParams"
+        },
+        "mcp/resource/read": {
+          "$ref": "#/$defs/McpResourceReadParams"
+        },
         "mcp/oauth/start": {
           "$ref": "#/$defs/McpOAuthStartParams"
         },
@@ -6556,6 +6995,9 @@
           "$ref": "#/$defs/McpIdentityParams"
         },
         "diagnostics/read": {
+          "$ref": "#/$defs/OptionalProjectParams"
+        },
+        "sandbox/status": {
           "$ref": "#/$defs/OptionalProjectParams"
         },
         "automation/list": {
@@ -6788,6 +7230,30 @@
         },
         "permission/grant": {
           "$ref": "#/$defs/PermissionGrantParams"
+        },
+        "tasks/list": {
+          "$ref": "#/$defs/ThreadReadParams"
+        },
+        "agents/list": {
+          "$ref": "#/$defs/ThreadReadParams"
+        },
+        "memory/list": {
+          "$ref": "#/$defs/ThreadReadParams"
+        },
+        "memory/read": {
+          "$ref": "#/$defs/MemoryReadParams"
+        },
+        "memory/write": {
+          "$ref": "#/$defs/MemoryWriteParams"
+        },
+        "workflow/runs/list": {
+          "$ref": "#/$defs/WorkflowRunsListParams"
+        },
+        "process/background-list": {
+          "$ref": "#/$defs/ThreadReadParams"
+        },
+        "thread/additional-directories/add": {
+          "$ref": "#/$defs/ThreadAdditionalDirectoriesParams"
         }
       },
       "required": [
@@ -6822,6 +7288,8 @@
         "plugins/remove",
         "hooks/list",
         "hooks/approve",
+        "hooks/upsert",
+        "hooks/remove",
         "mcp/list",
         "mcp/upsert",
         "mcp/remove",
@@ -6829,6 +7297,9 @@
         "mcp/preset/add",
         "mcp/set-enabled",
         "mcp/probe",
+        "mcp/describe",
+        "mcp/prompt/get",
+        "mcp/resource/read",
         "mcp/oauth/start",
         "mcp/oauth/cancel",
         "mcp/oauth/logout",
@@ -6908,7 +7379,16 @@
         "userinput/respond",
         "process/list",
         "process/adjust-timeout",
-        "permission/grant"
+        "permission/grant",
+        "sandbox/status",
+        "tasks/list",
+        "agents/list",
+        "memory/list",
+        "memory/read",
+        "memory/write",
+        "workflow/runs/list",
+        "process/background-list",
+        "thread/additional-directories/add"
       ]
     },
     "MethodResults": {
@@ -7198,6 +7678,12 @@
         "hooks/approve": {
           "$ref": "#/$defs/HookCatalogResult"
         },
+        "hooks/upsert": {
+          "$ref": "#/$defs/HookCatalogResult"
+        },
+        "hooks/remove": {
+          "$ref": "#/$defs/HookCatalogResult"
+        },
         "mcp/list": {
           "$ref": "#/$defs/McpInventory"
         },
@@ -7218,6 +7704,15 @@
         },
         "mcp/probe": {
           "$ref": "#/$defs/McpProbeResult"
+        },
+        "mcp/describe": {
+          "$ref": "#/$defs/McpDescribeResult"
+        },
+        "mcp/prompt/get": {
+          "$ref": "#/$defs/McpPromptResult"
+        },
+        "mcp/resource/read": {
+          "$ref": "#/$defs/McpResourceResult"
         },
         "mcp/oauth/start": {
           "$ref": "#/$defs/McpOAuthFlow"
@@ -7256,6 +7751,18 @@
           },
           "required": [
             "diagnostics"
+          ]
+        },
+        "sandbox/status": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "sandbox": {
+              "$ref": "#/$defs/SandboxStatus"
+            }
+          },
+          "required": [
+            "sandbox"
           ]
         },
         "automation/list": {
@@ -7964,6 +8471,172 @@
         },
         "dictation/transcribe": {
           "$ref": "#/$defs/DictationTranscribeResult"
+        },
+        "tasks/list": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "tasks": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/JsonObject"
+              }
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "tasks",
+            "path"
+          ]
+        },
+        "agents/list": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "definitions": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/JsonObject"
+              }
+            },
+            "runs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/JsonObject"
+              }
+            }
+          },
+          "required": [
+            "definitions",
+            "runs"
+          ]
+        },
+        "memory/list": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "index": {
+              "type": "string"
+            },
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "size": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "name",
+                  "size"
+                ]
+              }
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "index",
+            "files",
+            "path"
+          ]
+        },
+        "memory/read": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name",
+            "status",
+            "text",
+            "reason"
+          ]
+        },
+        "memory/write": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "size": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "size"
+          ]
+        },
+        "workflow/runs/list": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "runs": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/JsonObject"
+              }
+            }
+          },
+          "required": [
+            "runs"
+          ]
+        },
+        "process/background-list": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "shells": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/JsonObject"
+              }
+            }
+          },
+          "required": [
+            "shells"
+          ]
+        },
+        "thread/additional-directories/add": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "thread": {
+              "$ref": "#/$defs/Thread"
+            },
+            "additionalDirectories": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          },
+          "required": [
+            "thread",
+            "additionalDirectories"
+          ]
         }
       },
       "required": [
@@ -8004,6 +8677,8 @@
         "plugins/remove",
         "hooks/list",
         "hooks/approve",
+        "hooks/upsert",
+        "hooks/remove",
         "mcp/list",
         "mcp/upsert",
         "mcp/remove",
@@ -8011,6 +8686,9 @@
         "mcp/preset/add",
         "mcp/set-enabled",
         "mcp/probe",
+        "mcp/describe",
+        "mcp/prompt/get",
+        "mcp/resource/read",
         "mcp/oauth/start",
         "mcp/oauth/cancel",
         "mcp/oauth/logout",
@@ -8083,7 +8761,16 @@
         "provider/login/cancel",
         "provider/logout",
         "dictation/status",
-        "dictation/transcribe"
+        "dictation/transcribe",
+        "sandbox/status",
+        "tasks/list",
+        "agents/list",
+        "memory/list",
+        "memory/read",
+        "memory/write",
+        "workflow/runs/list",
+        "process/background-list",
+        "thread/additional-directories/add"
       ]
     },
     "Notifications": {
@@ -9306,6 +9993,89 @@
       "required": [
         "threadId",
         "processId"
+      ]
+    },
+    "MemoryReadParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "threadId",
+        "name"
+      ]
+    },
+    "MemoryWriteParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string"
+        },
+        "append": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "threadId",
+        "name",
+        "text"
+      ]
+    },
+    "WorkflowRunsListParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        }
+      },
+      "required": [
+        "threadId"
+      ]
+    },
+    "ThreadAdditionalDirectoriesParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "directory": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "threadId",
+        "directory"
       ]
     }
   }

@@ -54,11 +54,46 @@ class McpConnection:
         self._session: Any | None = None
         self._active_calls: set[asyncio.Task[Any]] = set()
         self._tools: tuple[Any, ...] = ()
+        # A long-lived server can add or remove tools after startup (OAuth
+        # completion, lazy loading). Record the notification here; the runtime
+        # applies it at the next Turn boundary, never mid-call.
+        self._tool_list_revision = 0
+        self._tools_dirty = False
+        self._refresh_lock = asyncio.Lock()
         self.resources_supported = False
         self.resource_count = 0
         self.prompt_count = 0
         self.instructions: str | None = None
         self.last_error: str | None = None
+        # Core lifecycle state machine (Burp ConnectionHandoverState pattern):
+        # Closed -> Active on start, -> Closed on close/failure. The snapshot is
+        # diagnostic metadata and never contains header/token values. Imports
+        # are local because core.extension_api imports core.config, which is
+        # still initializing when core.mcp is first imported.
+        from core.extension_api.mcp_handover import HandoverController
+        from core.extension_api.mcp_protocol import ProtocolError, negotiate_protocol
+
+        self._handover = HandoverController(account_id=server.server_id)
+        requested_protocol = os.environ.get(
+            "DEEPCODE_MCP_PROTOCOL_VERSION", ""
+        ).strip()
+        self._requested_protocol = requested_protocol
+        try:
+            self.protocol_negotiation = negotiate_protocol(
+                requested_protocol or None
+            )
+        except ProtocolError as exc:
+            raise McpConfigurationError(
+                f"MCP server {server.name!r}: {exc}"
+            ) from exc
+
+    @property
+    def handover(self) -> HandoverController:
+        return self._handover
+
+    @property
+    def handover_snapshot(self) -> dict[str, Any]:
+        return self._handover.snapshot()
 
     @property
     def ready(self) -> bool:
@@ -68,6 +103,62 @@ class McpConnection:
             and self._session is not None
         )
 
+    @property
+    def tool_list_revision(self) -> int:
+        return self._tool_list_revision
+
+    @property
+    def tools_dirty(self) -> bool:
+        return self._tools_dirty
+
+    async def _handle_message(self, message: Any) -> None:
+        """Record catalog invalidations without touching the live registry."""
+        if isinstance(message, BaseException):
+            logger.debug(
+                "MCP server '{}' message handler saw {}",
+                self.server.name,
+                type(message).__name__,
+            )
+            return
+        root = getattr(message, "root", message)
+        if getattr(root, "method", None) == "notifications/tools/list_changed":
+            self._tool_list_revision += 1
+            self._tools_dirty = True
+
+    async def refresh_tools(self) -> tuple[Any, ...] | None:
+        """Re-list tools after a notification; ``None`` means keep the old set."""
+        if not self._tools_dirty:
+            return None
+        session = self._session
+        if session is None or not self.ready:
+            return None
+        async with self._refresh_lock:
+            if not self._tools_dirty:
+                return None
+            definition = getattr(self.server, "definition", None)
+            timeout = float(
+                getattr(definition, "tool_timeout_seconds", None)
+                or getattr(definition, "startup_timeout_seconds", None)
+                or 60.0
+            )
+            try:
+                tools = await asyncio.wait_for(
+                    _list_all_tools(session), timeout=timeout
+                )
+            except Exception as exc:  # noqa: BLE001 - keep the last good catalog
+                # A timeout/error leaves _tools_dirty set so the next Turn
+                # boundary retries instead of pinning a stale catalog forever.
+                self.last_error = (
+                    f"tool list refresh failed: {type(exc).__name__}: {exc}"
+                )
+                logger.warning(
+                    "MCP server '{}': {}", self.server.name, self.last_error
+                )
+                return None
+            self._tools = tools
+            self._tools_dirty = False
+            return tools
+
     async def start(self, *, timeout_seconds: float | None = None) -> tuple[Any, ...]:
         if self.ready:
             return self._tools
@@ -76,6 +167,10 @@ class McpConnection:
         loop = asyncio.get_running_loop()
         self._ready = loop.create_future()
         self._close_event = asyncio.Event()
+        try:
+            self._handover.open(self.server.server_id)
+        except Exception:  # noqa: BLE001 - lifecycle telemetry is non-fatal
+            pass
         self._task = asyncio.create_task(
             self._serve(),
             name=f"deepcode-mcp-{self.server.server_id}",
@@ -85,10 +180,32 @@ class McpConnection:
             return await asyncio.wait_for(asyncio.shield(self._ready), timeout=timeout)
         except TimeoutError as exc:
             self.last_error = f"startup timed out after {timeout:g}s"
+            self._fail_handover(self.last_error)
             await self.close()
             raise TimeoutError(
                 f"MCP server {self.server.name!r} {self.last_error}"
             ) from exc
+        except BaseException as exc:
+            self._fail_handover(f"{type(exc).__name__}: {exc}")
+            await self.close()
+            raise
+
+    def _fail_handover(self, detail: str) -> None:
+        try:
+            from core.extension_api.mcp_handover import HandoverReason
+
+            if self._handover.state.kind not in {"closed"}:
+                self._handover.fail(
+                    HandoverReason.APPLICATION_UNRESPONSIVE, detail=detail[:300]
+                )
+        except Exception:  # noqa: BLE001 - lifecycle tracking is non-fatal
+            pass
+
+    def _close_handover(self) -> None:
+        try:
+            self._handover.close()
+        except Exception:  # noqa: BLE001
+            pass
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         session = self._session
@@ -96,23 +213,51 @@ class McpConnection:
             detail = self.last_error or "connection is not ready"
             raise RuntimeError(f"MCP server {self.server.name!r}: {detail}")
         timeout = self.server.definition.tool_timeout_seconds
-        call = asyncio.create_task(
-            session.call_tool(
-                name,
-                arguments=arguments,
-                read_timeout_seconds=timedelta(seconds=timeout),
-            ),
-            name=f"deepcode-mcp-call-{self.server.server_id}-{name}",
-        )
-        self._active_calls.add(call)
-        try:
-            return await asyncio.wait_for(call, timeout=timeout)
-        except TimeoutError as exc:
-            raise TimeoutError(
-                f"MCP tool {self.server.name}.{name} timed out after {timeout:g}s"
-            ) from exc
-        finally:
-            self._active_calls.discard(call)
+        from core.extension_api.runtime_bridge import report_error, trace_span
+
+        with trace_span(
+            "mcp.call_tool",
+            server=self.server.server_id,
+            tool=name,
+        ) as _trace_span:
+            call = asyncio.create_task(
+                session.call_tool(
+                    name,
+                    arguments=arguments,
+                    read_timeout_seconds=timedelta(seconds=timeout),
+                ),
+                name=f"deepcode-mcp-call-{self.server.server_id}-{name}",
+            )
+            self._active_calls.add(call)
+            try:
+                result = await asyncio.wait_for(call, timeout=timeout)
+            except TimeoutError as exc:
+                if _trace_span is not None:
+                    _trace_span.finish("error")
+                report_error(
+                    exc,
+                    tags={"component": "mcp", "server": self.server.server_id},
+                )
+                raise TimeoutError(
+                    f"MCP tool {self.server.name}.{name} timed out after {timeout:g}s"
+                ) from exc
+            except BaseException as exc:
+                if not isinstance(exc, asyncio.CancelledError):
+                    if _trace_span is not None:
+                        _trace_span.finish("error")
+                    report_error(
+                        exc,
+                        tags={
+                            "component": "mcp",
+                            "server": self.server.server_id,
+                        },
+                    )
+                raise
+            finally:
+                self._active_calls.discard(call)
+            if _trace_span is not None and getattr(result, "isError", False):
+                _trace_span.finish("error")
+            return result
 
     async def list_resources(self) -> tuple[Any, ...]:
         """List the resources this server currently advertises."""
@@ -126,6 +271,44 @@ class McpConnection:
             timeout=timeout,
         )
         return tuple(getattr(result, "resources", ()) or ())
+
+    async def list_prompts(self) -> tuple[Any, ...]:
+        """List the prompt templates this server currently advertises."""
+        session = self._session
+        if session is None or not self.ready:
+            detail = self.last_error or "connection is not ready"
+            raise RuntimeError(f"MCP server {self.server.name!r}: {detail}")
+        timeout = self.server.definition.tool_timeout_seconds
+        result = await asyncio.wait_for(
+            session.list_prompts(),
+            timeout=timeout,
+        )
+        return tuple(getattr(result, "prompts", ()) or ())
+
+    async def get_prompt(
+        self,
+        name: str,
+        arguments: dict[str, str] | None = None,
+    ) -> Any:
+        """Render one prompt template with its arguments."""
+        session = self._session
+        if session is None or not self.ready:
+            detail = self.last_error or "connection is not ready"
+            raise RuntimeError(f"MCP server {self.server.name!r}: {detail}")
+        timeout = self.server.definition.tool_timeout_seconds
+        call = asyncio.create_task(
+            session.get_prompt(name, arguments=arguments),
+            name=f"deepcode-mcp-prompt-{self.server.server_id}-{name}",
+        )
+        self._active_calls.add(call)
+        try:
+            return await asyncio.wait_for(call, timeout=timeout)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"MCP prompt {self.server.name}.{name} timed out after {timeout:g}s"
+            ) from exc
+        finally:
+            self._active_calls.discard(call)
 
     async def read_resource(self, uri: str) -> Any:
         """Read one resource by URI from this server."""
@@ -153,6 +336,7 @@ class McpConnection:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
             self._session = None
+            self._close_handover()
             return
         if self._close_event is not None:
             self._close_event.set()
@@ -169,6 +353,7 @@ class McpConnection:
             )
         finally:
             self._session = None
+            self._close_handover()
 
     async def _serve(self) -> None:
         assert self._ready is not None
@@ -178,8 +363,25 @@ class McpConnection:
                 read, write = await self._open_transport(stack)
                 from mcp import ClientSession
 
-                session = await stack.enter_async_context(ClientSession(read, write))
+                session = await stack.enter_async_context(
+                    ClientSession(read, write, message_handler=self._handle_message)
+                )
                 initialized = await session.initialize()
+                server_version = getattr(initialized, "protocolVersion", None) or getattr(
+                    initialized, "protocol_version", None
+                )
+                if isinstance(server_version, str) and server_version.strip():
+                    from core.extension_api.mcp_protocol import (
+                        ProtocolError,
+                        negotiate_protocol,
+                    )
+
+                    try:
+                        self.protocol_negotiation = negotiate_protocol(
+                            server_version.strip()
+                        )
+                    except ProtocolError:
+                        pass
                 self.instructions = _bounded_instructions(
                     getattr(initialized, "instructions", None)
                 )
@@ -220,6 +422,7 @@ class McpConnection:
             raise
         except BaseException as exc:  # noqa: BLE001 - publish startup/runtime failure
             self.last_error = f"{type(exc).__name__}: {exc}"
+            self._fail_handover(self.last_error)
             if not self._ready.done():
                 self._ready.set_exception(exc)
             else:
@@ -342,6 +545,25 @@ class McpConnection:
             token = self._credential(definition.bearer_token_credential.connection_id)
         if token is not None:
             _set_header(headers, "Authorization", f"Bearer {token}")
+        from core.extension_api.mcp_protocol import (
+            ProtocolError,
+            ProtocolHeaders,
+            validate_headers,
+        )
+
+        try:
+            headers = validate_headers(headers, allow_reserved=False)
+        except ProtocolError as exc:
+            raise McpConfigurationError(
+                f"MCP server {self.server.name!r} has an invalid header: {exc}"
+            ) from exc
+        # An explicitly requested protocol version is the only host-owned
+        # header a server definition may receive; normal SDK negotiation
+        # remains authoritative for everything else.
+        if self._requested_protocol:
+            headers[ProtocolHeaders.MCP_PROTOCOL_VERSION] = (
+                self.protocol_negotiation.selected
+            )
         return headers
 
     def _http_url(self) -> str:

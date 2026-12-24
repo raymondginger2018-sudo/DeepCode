@@ -244,6 +244,8 @@ def hook_info_view(hook) -> dict[str, Any]:
         "sourcePath": hook.source_path,
         "displayOrder": hook.display_order,
         "statusMessage": hook.status_message,
+        "groupIndex": hook.group_index,
+        "handlerIndex": hook.handler_index,
     }
 
 
@@ -364,6 +366,63 @@ def mcp_probe_view(result) -> dict[str, Any]:
         "resourceCount": result.resource_count,
         "promptCount": result.prompt_count,
         "elapsedSeconds": result.elapsed_seconds,
+        "error": result.error,
+    }
+
+
+def mcp_describe_view(result) -> dict[str, Any]:
+    return {
+        "serverId": result.server_id,
+        "name": result.name,
+        "ok": result.ok,
+        "prompts": [
+            {
+                "name": prompt.name,
+                "description": prompt.description,
+                "arguments": [
+                    {
+                        "name": argument.name,
+                        "description": argument.description,
+                        "required": argument.required,
+                    }
+                    for argument in prompt.arguments
+                ],
+            }
+            for prompt in result.prompts
+        ],
+        "resources": [
+            {
+                "uri": resource.uri,
+                "name": resource.name,
+                "description": resource.description,
+                "mimeType": resource.mime_type,
+            }
+            for resource in result.resources
+        ],
+        "truncated": result.truncated,
+        "error": result.error,
+    }
+
+
+def mcp_prompt_view(result) -> dict[str, Any]:
+    return {
+        "serverId": result.server_id,
+        "name": result.name,
+        "prompt": result.prompt,
+        "ok": result.ok,
+        "description": result.description,
+        "messages": list(result.messages),
+        "error": result.error,
+    }
+
+
+def mcp_resource_view(result) -> dict[str, Any]:
+    return {
+        "serverId": result.server_id,
+        "name": result.name,
+        "uri": result.uri,
+        "ok": result.ok,
+        "contents": list(result.contents),
         "error": result.error,
     }
 

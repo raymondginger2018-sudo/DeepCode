@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -32,6 +33,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from core.agent_runtime.injections import SubagentMessage, TurnInputSink
+from core.harness.agents.journal import AgentJournal
 from core.harness.permissions import PermissionMode
 
 if TYPE_CHECKING:
@@ -43,6 +45,28 @@ if TYPE_CHECKING:
 # the common case, so the default fits it without forcing a wait-and-retry,
 # while still bounding concurrent model sessions.
 MAX_CONCURRENT_SUBAGENTS = 5
+
+# Native children have no per-turn wall clock or budget of their own otherwise:
+# a hung provider call would hold one of the few concurrency slots forever.
+DEFAULT_NATIVE_TURN_TIMEOUT_S = 1800.0
+DEFAULT_IDLE_TTL_S = 3600.0
+DEFAULT_NATIVE_MAX_ITERATIONS = 50
+# Finished/idle children are kept for follow-ups; beyond this cap the oldest
+# finished ones are discarded on the next spawn.
+MAX_RETAINED_AGENTS = 100
+
+
+def _env_positive_float(name: str, default: float) -> float:
+    """Read a positive float from the environment; ``0`` disables the limit."""
+
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else 0.0
 
 
 def _slug(name: str) -> str:
@@ -76,6 +100,43 @@ class DuplicateAgentError(AgentLimitError):
 # accepted-then-ignored.
 NATIVE_BACKEND = "native"
 
+# Permission mode ladder, loosest last. A sub-agent definition may narrow its
+# own mode but never climb above the parent session's mode.
+_PERMISSION_RANK = {
+    PermissionMode.PLAN: 0,
+    PermissionMode.DEFAULT: 1,
+    PermissionMode.ACCEPT_EDITS: 2,
+    PermissionMode.AUTO: 3,
+    PermissionMode.FULL_AUTO: 4,
+    PermissionMode.BYPASS: 5,
+}
+
+
+def _permission_mode(value: str | PermissionMode) -> PermissionMode:
+    if isinstance(value, PermissionMode):
+        return value
+    try:
+        return PermissionMode(str(value).strip().lower())
+    except ValueError as exc:
+        raise AgentLimitError(
+            f"unknown permission_mode {value!r}; use one of "
+            + ", ".join(mode.value for mode in PermissionMode)
+        ) from exc
+
+
+def _clamp_permission_mode(
+    requested: str | PermissionMode | None,
+    ceiling: str | PermissionMode,
+) -> str | None:
+    """Keep a child's mode at or below the parent ceiling."""
+    if requested is None or str(requested).strip() == "":
+        return None
+    wanted = _permission_mode(requested)
+    top = _permission_mode(ceiling)
+    if _PERMISSION_RANK[wanted] > _PERMISSION_RANK[top]:
+        wanted = top
+    return wanted.value
+
 
 @dataclass
 class SubAgent:
@@ -88,7 +149,31 @@ class SubAgent:
     # JSON Schema the child must satisfy through the forced capture tool.
     persona: str | None = None
     tool_names: tuple[str, ...] | None = None
+    disallowed_tools: tuple[str, ...] = ()
+    model: str | None = None
+    reasoning_effort: str | None = None
+    # Subagent frontmatter ``autoCompactWindow`` (2.1.353): overrides the
+    # inherited auto-compact window for this child.
+    auto_compact_window: int | str | None = None
+    # Grok Build ``completionRequirement``: the sub-agent must call this tool
+    # before its turn can end; the runner enforces it with bounded reminders.
+    completion_requirement: Any | None = None
+    max_iterations: int | None = None
+    permission_mode: str | None = None
     output_schema: dict | None = field(default=None, repr=False)
+    role: str = ""
+    # Role-defined required skills / MCP servers (validated at spawn).
+    skills: tuple[str, ...] = ()
+    mcp_servers: tuple[str, ...] = ()
+    required_mcp_servers: tuple[str, ...] = ()
+    # When False, isolated work is committed to the worker's branch and left
+    # unmerged for the parent to review/merge manually.
+    auto_merge: bool = True
+    base_dirty_at_spawn: bool = False
+    last_active_at: float = field(default_factory=time.monotonic)
+    # Native children reuse one AgentSession across turns (hooks fire once per
+    # child, not per turn); closed on interruption/failure/teardown.
+    session: Any = field(default=None, repr=False)
     status: str = _RUNNING
     result: str = ""
     seed_history: list = field(default_factory=list, repr=False)
@@ -158,6 +243,15 @@ class AgentControl:
         # Widened write fence inherited from the parent Session
         # (permissions.additionalDirectories / --add-dir).
         additional_directories: tuple[str, ...] = (),
+        # Durable, best-effort run records under deepcode_home()/agents/runs.
+        # Set False for a throwaway control with no user-facing history.
+        persist_runs: bool = True,
+        # Owning session/thread id; stamped on every spawn edge of this control.
+        parent_session_id: str | None = None,
+        # Idle sub-agents older than this are discarded on the next spawn
+        # (0 disables). Per-turn wall clock for native children (0 disables).
+        idle_ttl_s: float | None = None,
+        turn_timeout_s: float | None = None,
     ) -> None:
         self._workspace = workspace
         self._model = model
@@ -187,12 +281,113 @@ class AgentControl:
         self._mailbox_sequence = 0
         self._activity = asyncio.Event()
         self._git_lock = asyncio.Lock()
+        # Namespace every worktree dir/branch per control so two sessions on
+        # the same workspace never collide on `agent-1` / team/agent-1.
+        base_ns = re.sub(r"[^a-z0-9]+", "-", (parent_session_id or "").lower()).strip("-")[:12]
+        self._worktree_namespace = (
+            f"{base_ns}-{uuid.uuid4().hex[:6]}" if base_ns else uuid.uuid4().hex[:8]
+        )
+        self._idle_ttl_s = (
+            idle_ttl_s
+            if idle_ttl_s is not None
+            else _env_positive_float("DEEPCODE_SUBAGENT_IDLE_TTL_S", DEFAULT_IDLE_TTL_S)
+        )
+        self._turn_timeout_s = (
+            turn_timeout_s
+            if turn_timeout_s is not None
+            else _env_positive_float(
+                "DEEPCODE_SUBAGENT_TURN_TIMEOUT_S", DEFAULT_NATIVE_TURN_TIMEOUT_S
+            )
+        )
+        # Shared with native children when the parent has a hard USD fuse.
+        self._cost_budget: Any = None
         self._history_provider = None  # set to the parent session's history()
+        self._parent_session_id = parent_session_id
+        self._journal = (
+            AgentJournal(workspace, parent_session_id=parent_session_id)
+            if persist_runs
+            else None
+        )
+        # R2 event_schema: typed TaskObservation per finished sub-agent run.
+        self.task_observations: list[dict[str, Any]] = []
 
     def set_history_provider(self, provider) -> None:
         """Wire the parent session's ``history()`` so fork_turns can inherit
         the parent's context. Called once, after the session is built."""
         self._history_provider = provider
+
+    def set_cost_budget(self, budget: Any) -> None:
+        """Share the parent session's CostBudget with native children."""
+        self._cost_budget = budget
+
+    def worktree_key(self, agent_id: str) -> str:
+        """Namespace-prefixed worktree/branch key for one child id."""
+        return f"{self._worktree_namespace}-{agent_id}"
+
+    def worktree_path(self, agent_id: str) -> str:
+        from pathlib import Path
+
+        base = Path(self._workspace).resolve()
+        root = base.parent / (base.name + ".worktrees")
+        return str(root / self.worktree_key(agent_id))
+
+    def _salvage_dest(self, agent_id: str) -> str:
+        from pathlib import Path
+
+        return str(
+            Path(self._workspace).resolve()
+            / ".deepcode"
+            / "agents"
+            / "salvage"
+            / agent_id
+        )
+
+    def _discard_agent(self, sub: SubAgent) -> None:
+        self._agents.pop(sub.id, None)
+        handle = sub.handle
+        if handle is not None and not handle.done() and handle.cancelling() == 0:
+            handle.cancel()
+
+    def _evict_idle(self) -> None:
+        if self._idle_ttl_s <= 0:
+            return
+        now = time.monotonic()
+        for sub in list(self._agents.values()):
+            if sub.idle and now - sub.last_active_at > self._idle_ttl_s:
+                self._discard_agent(sub)
+
+    def _enforce_retained_cap(self) -> None:
+        finished = [s for s in self._agents.values() if not s.running]
+        while len(self._agents) >= MAX_RETAINED_AGENTS + self._max_threads and finished:
+            oldest = min(finished, key=lambda s: s.last_active_at)
+            finished.remove(oldest)
+            self._discard_agent(oldest)
+
+    async def close_agent(self, agent_id: str) -> str:
+        """Close one sub-agent (cancelling a running turn) and forget it."""
+        sub = self._agents.get(agent_id)
+        if sub is None:
+            return f"no such agent: {agent_id}"
+        handle = sub.handle
+        if handle is not None and not handle.done():
+            if handle.cancelling() == 0:
+                handle.cancel()
+            await asyncio.gather(handle, return_exceptions=True)
+        self._agents.pop(agent_id, None)
+        return f"closed {agent_id}"
+
+    async def _close_child_session(self, sub: SubAgent) -> None:
+        session = sub.session
+        sub.session = None
+        if session is None:
+            return
+        close = getattr(session, "aclose", None)
+        if close is None:
+            return
+        try:
+            await close()
+        except Exception:  # noqa: BLE001 - teardown is best-effort
+            logger.exception("sub-agent session close failed: {}", sub.id)
 
     # -- introspection ---------------------------------------------------------
 
@@ -201,6 +396,14 @@ class AgentControl:
 
     def get(self, agent_id: str) -> SubAgent | None:
         return self._agents.get(agent_id)
+
+    @property
+    def project_trusted(self) -> bool:
+        return self._project_trusted
+
+    @property
+    def permission_mode(self) -> PermissionMode:
+        return self._permission_mode
 
     def all(self) -> list[SubAgent]:
         return list(self._agents.values())
@@ -300,7 +503,20 @@ class AgentControl:
         backend: str = NATIVE_BACKEND,
         persona: str | None = None,
         tools: list[str] | tuple[str, ...] | None = None,
+        disallowed_tools: list[str] | tuple[str, ...] | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        auto_compact_window: int | str | None = None,
+        completion_requirement: Any | None = None,
+        max_iterations: int | None = None,
+        permission_mode: str | None = None,
         output_schema: dict | None = None,
+        role: str = "",
+        force: bool = False,
+        auto_merge: bool = True,
+        skills: tuple[str, ...] | list[str] = (),
+        mcp_servers: tuple[str, ...] | list[str] = (),
+        required_mcp_servers: tuple[str, ...] | list[str] = (),
     ) -> str:
         """Start a sub-agent in the background and return its id (non-blocking).
 
@@ -335,6 +551,7 @@ class AgentControl:
                 for label, value in (
                     ("persona", persona),
                     ("tools", tools),
+                    ("disallowed_tools", disallowed_tools),
                     ("output_schema", output_schema),
                 )
                 if value is not None
@@ -359,6 +576,13 @@ class AgentControl:
                 )
         else:
             tool_names = None
+        if disallowed_tools is not None:
+            denied_names = tuple(
+                str(t).strip() for t in disallowed_tools if str(t).strip()
+            )
+        else:
+            denied_names = ()
+        clamped_mode = _clamp_permission_mode(permission_mode, self._permission_mode)
         if output_schema is not None:
             from core.harness.agents.structured_result import (
                 SchemaError,
@@ -375,21 +599,40 @@ class AgentControl:
         # subtask may be retried.
         key = _slug(name) if name else " ".join(task.split()).lower()
         for existing in self._agents.values():
-            if existing.dedup_key == key and existing.status != _FAILED:
-                verb = "is already handling" if existing.running else "already handled"
-                tail = (
-                    "its result will come back on its own; call wait_agent"
-                    if existing.running
-                    else "its output is already in the workspace; read it — do not re-spawn"
-                )
+            if existing.dedup_key != key or existing.status == _FAILED:
+                continue
+            if existing.running:
                 raise DuplicateAgentError(
-                    f"{existing.id} {verb} this subtask — {tail}."
+                    f"{existing.id} is already handling this subtask — its result "
+                    "will come back on its own; call wait_agent."
                 )
+            if not force:
+                raise DuplicateAgentError(
+                    f"{existing.id} already handled this subtask — its output is "
+                    "already in the workspace; read it, or pass force=true to re-run."
+                )
+        self._evict_idle()
+        self._enforce_retained_cap()
         if self.active_count() >= self._max_threads:
             raise AgentLimitError(
                 f"at most {self._max_threads} sub-agents can run at once; call "
                 "wait_agent to collect a finished one before spawning more"
             )
+        base_dirty = False
+        if isolate:
+            from core.team.worktree import WorktreeError, WorktreeManager
+
+            wm = WorktreeManager(str(self._workspace), allow_init=False)
+            try:
+                if not wm.is_git_repo():
+                    raise AgentLimitError(
+                        "isolated sub-agents require a git repository in the workspace; "
+                        "run `git init` (and commit) or spawn with isolate=false to share "
+                        "the workspace"
+                    )
+                base_dirty = wm.is_dirty()
+            except WorktreeError as exc:
+                raise AgentLimitError(str(exc)) from exc
         self._seq += 1
         base = _slug(name) if name else f"agent-{self._seq}"
         agent_id = base if base not in self._agents else f"{base}-{self._seq}"
@@ -400,11 +643,25 @@ class AgentControl:
             backend=backend,
             persona=(persona or "").strip() or None,
             tool_names=tool_names,
+            disallowed_tools=denied_names,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            auto_compact_window=auto_compact_window,
+            completion_requirement=completion_requirement,
+            max_iterations=max_iterations,
+            permission_mode=clamped_mode,
             output_schema=output_schema,
+            role=role,
+            skills=tuple(str(s) for s in skills),
+            mcp_servers=tuple(str(s) for s in mcp_servers),
+            required_mcp_servers=tuple(str(s) for s in required_mcp_servers),
+            auto_merge=bool(auto_merge),
+            base_dirty_at_spawn=base_dirty,
             seed_history=self._fork_history(fork_turns),
             dedup_key=key,
         )
         self._agents[agent_id] = sub
+        self._persist(sub, created=True)
         sub.handle = asyncio.ensure_future(self._run(sub))
         return agent_id
 
@@ -455,6 +712,7 @@ class AgentControl:
         finally:
             if sub.status not in (_RUNNING, _IDLE):
                 self._post(sub.id, _format_result_message(sub))
+            self._persist(sub)
             sub.settled.set()  # release anyone awaiting this child
 
     async def _converse(self, sub: SubAgent) -> None:
@@ -465,32 +723,52 @@ class AgentControl:
         ``sub.seed_history`` with the finished conversation so the next turn
         continues it. Between turns the child parks on ``sub.wake`` until the
         parent sends a follow-up. The loop never returns normally: it ends by
-        the parent's hard cancel (Turn teardown) or by a turn failure, both
-        of which propagate to ``_run``.
+        the parent's hard cancel (Turn teardown) or by a turn failure, both of
+        which propagate to ``_run``.
 
-        Soft interrupts land here: ``interrupt`` cancels only ``turn_task``,
-        so the ``await`` below raises CancelledError while THIS task was not
-        itself cancelled — distinguishable via ``cancelling()``, the same
-        probe the kernel uses — and the child parks instead of dying.
+        Soft interrupts and per-turn timeouts cancel only ``turn_task`` — this
+        task is not cancelled — so the child parks idle with its conversation
+        intact. Worktree git operations run off the event loop and under a
+        per-workspace lock shared across sessions.
         """
         workspace = self._workspace
         worktree = None
+        worktree_key = self.worktree_key(sub.id)
+        unsaved = False
+        kept_branch = False
         if sub.isolate:
-            from core.team.worktree import WorktreeManager
+            from core.team.worktree import (
+                WorktreeError,
+                WorktreeManager,
+                workspace_git_lock,
+            )
 
-            worktree = WorktreeManager(self._workspace)
-            async with self._git_lock:
-                worktree.ensure_base()
-                workspace = worktree.create(sub.id)
+            worktree = WorktreeManager(self._workspace, allow_init=False)
+            try:
+                async with workspace_git_lock(self._workspace):
+                    await asyncio.to_thread(worktree.ensure_base)
+                    workspace = await asyncio.to_thread(worktree.create, worktree_key)
+            except WorktreeError as exc:
+                raise RuntimeError(str(exc)) from exc
         try:
             while True:
                 sub.status = _RUNNING
                 sub.settled.clear()
+                sub.last_active_at = time.monotonic()
+                self._persist(sub)
                 sub.turn_task = asyncio.ensure_future(
                     self._run_subagent(sub, workspace)
                 )
+                timeout = self._turn_timeout_s if self._turn_timeout_s > 0 else None
                 try:
-                    result = await sub.turn_task
+                    result = await asyncio.wait_for(sub.turn_task, timeout=timeout)
+                except TimeoutError:
+                    sub.result = (
+                        f"(turn timed out after {self._turn_timeout_s:g}s; the "
+                        "sub-agent is parked idle with its conversation intact — "
+                        "send_message to redirect it)"
+                    )
+                    unsaved = worktree is not None
                 except asyncio.CancelledError:
                     current = asyncio.current_task()
                     if current is not None and current.cancelling() > 0:
@@ -499,49 +777,159 @@ class AgentControl:
                         "(turn interrupted; the sub-agent is parked idle with "
                         "its conversation intact — send_message to redirect it)"
                     )
+                    unsaved = worktree is not None
                 else:
                     if worktree is not None:
-                        async with self._git_lock:
-                            merge = worktree.merge(
-                                sub.id, before_merge=self._capture_merge_base
-                            )
-                        result = self._describe_merge(merge, result)
+                        result = await self._finish_isolated_turn(
+                            sub, worktree, worktree_key, result
+                        )
+                        kept_branch = kept_branch or bool(
+                            getattr(sub, "_kept_branch", False)
+                        )
+                        unsaved = bool(getattr(sub, "_last_unsaved", False))
                     sub.completed_turns += 1
                     sub.result = result
                 finally:
                     sub.turn_task = None
                 sub.status = _IDLE
+                sub.last_active_at = time.monotonic()
                 sub.settled.set()
                 self._post(sub.id, _format_result_message(sub))
-                if sub.seed_history:
-                    # Refresh the transcript now that the turn's status is
-                    # settled — the in-turn dump necessarily wrote "running".
-                    self._write_transcript(sub, sub.seed_history)
+                self._persist(sub)
+                self._dump_transcript_if_any(sub)
+                if sub.inbox:
+                    # send_message raced with the end of the turn: never strand
+                    # those queued messages — start a follow-up turn now.
+                    pending = [payload for _, payload in sub.inbox]
+                    sub.inbox = []
+                    sub.task = "\n\n".join(pending)
+                    continue
                 sub.task = await sub.wake.get()
         finally:
+            await self._close_child_session(sub)
             if worktree is not None:
-                async with self._git_lock:
-                    worktree.cleanup(sub.id)
-                    self._remove_empty_worktree_root(worktree)
+                from core.team.worktree import workspace_git_lock
+
+                async with workspace_git_lock(self._workspace):
+                    if unsaved:
+                        try:
+                            salvaged = await asyncio.to_thread(
+                                worktree.salvage,
+                                worktree_key,
+                                self._salvage_dest(sub.id),
+                            )
+                        except Exception:  # noqa: BLE001 - never block teardown
+                            logger.exception("salvage failed for {}", sub.id)
+                            salvaged = None
+                        if salvaged is not None:
+                            logger.info(
+                                "sub-agent {} left unmerged work; salvaged to {}",
+                                sub.id,
+                                salvaged[0],
+                            )
+                    delete_branch = sub.auto_merge or not kept_branch
+                    if delete_branch:
+                        await asyncio.to_thread(worktree.cleanup, worktree_key)
+                    else:
+                        await asyncio.to_thread(
+                            worktree.cleanup, worktree_key, delete_branch=False
+                        )
+                    await asyncio.to_thread(self._remove_empty_worktree_root, worktree)
+
+    async def _finish_isolated_turn(
+        self, sub: SubAgent, worktree: Any, worktree_key: str, result: str
+    ) -> str:
+        """Merge (or branch-commit) one finished isolated turn; returns the result text."""
+
+        from core.team.worktree import MergeResult, workspace_git_lock
+
+        sub._last_unsaved = False  # type: ignore[attr-defined]
+        sub._kept_branch = getattr(sub, "_kept_branch", False)  # type: ignore[attr-defined]
+        async with workspace_git_lock(self._workspace):
+            if not sub.auto_merge:
+                try:
+                    committed = await asyncio.to_thread(
+                        worktree.commit_only,
+                        worktree_key,
+                        f"subagent {sub.id}: turn {sub.completed_turns + 1}",
+                    )
+                except Exception as exc:  # noqa: BLE001 - merge failure is data
+                    sub._last_unsaved = True  # type: ignore[attr-defined]
+                    return f"(isolated, NOT merged — commit failed: {exc})\n{result}"
+                if committed:
+                    sub._kept_branch = True  # type: ignore[attr-defined]
+                branch = worktree.branch_name(worktree_key)
+                changed = worktree.changed_files(worktree_key)
+                listed = ", ".join(changed[:12])
+                if len(changed) > 12:
+                    listed += f", … (+{len(changed) - 12} more)"
+                tail = f" ({listed})" if listed else ""
+                return (
+                    f"(isolated, NOT merged — auto_merge is off; changes kept on "
+                    f"branch {branch}{tail})\n{result}"
+                )
+            try:
+                merge = await asyncio.to_thread(
+                    worktree.merge, worktree_key, before_merge=self._capture_merge_base
+                )
+            except Exception as exc:  # noqa: BLE001 - merge failure is data
+                merge = MergeResult(
+                    worker_id=worktree_key,
+                    clean=False,
+                    detail=f"merge failed: {exc}",
+                )
+            if not merge.clean:
+                # The worktree is removed at teardown; keep the worker's files
+                # somewhere durable first so a conflict / blocked / failed merge
+                # loses nothing.
+                try:
+                    salvaged = await asyncio.to_thread(
+                        worktree.salvage, worktree_key, self._salvage_dest(sub.id)
+                    )
+                except Exception:  # noqa: BLE001 - salvage is best-effort
+                    logger.exception("salvage failed for {}", sub.id)
+                    salvaged = None
+                if salvaged is not None:
+                    merge.salvage_dir, merge.changed = salvaged
+        sub._last_unsaved = not merge.clean and not merge.salvage_dir  # type: ignore[attr-defined]
+        return self._describe_merge(merge, result)
+
+    def _dump_transcript_if_any(self, sub: SubAgent) -> None:
+        if self._transcript_sink is None:
+            return
+        if sub.session is not None and getattr(sub.session, "history", None):
+            self._write_transcript(sub, sub.session.history)
+        elif sub.seed_history:
+            self._write_transcript(sub, sub.seed_history)
 
     @staticmethod
     def _describe_merge(merge, summary: str) -> str:
         if merge.clean:
             return f"(isolated, merged cleanly)\n{summary}"
         if merge.conflicts:
-            return (
+            head = (
                 f"(isolated, NOT merged — conflicts in "
-                f"{', '.join(merge.conflicts)}; reconcile manually)\n{summary}"
+                f"{', '.join(merge.conflicts)}; reconcile manually)"
             )
-        return f"(isolated, merge blocked: {merge.detail})\n{summary}"
+        else:
+            head = f"(isolated, merge blocked: {merge.detail})"
+        if merge.salvage_dir:
+            listed = ", ".join(merge.changed[:12])
+            if len(merge.changed) > 12:
+                listed += f", … (+{len(merge.changed) - 12} more)"
+            head += f"\n(worker changes saved to {merge.salvage_dir}: {listed})"
+        return f"{head}\n{summary}"
 
     @staticmethod
     def _remove_empty_worktree_root(worktree) -> None:
-        """Last isolated agent out removes the now-empty shared dir."""
+        """Last isolated agent out removes the shared dir and our exclude block."""
         try:
             root = worktree.worktrees_root
             if root.is_dir() and not any(root.iterdir()):
                 root.rmdir()
+                remove_exclude = getattr(worktree, "_remove_team_exclude", None)
+                if callable(remove_exclude):
+                    remove_exclude()
         except OSError:
             pass
 
@@ -563,21 +951,79 @@ class AgentControl:
 
     async def _run_isolated(self, sub: SubAgent) -> str:
         """One-shot isolated run (external backends; natives use _converse)."""
-        from core.team.worktree import WorktreeManager
+        from core.team.worktree import (
+            MergeResult,
+            WorktreeError,
+            WorktreeManager,
+            workspace_git_lock,
+        )
 
-        wt = WorktreeManager(self._workspace)
-        async with self._git_lock:
-            wt.ensure_base()
-            tree = wt.create(sub.id)
+        worktree_key = self.worktree_key(sub.id)
+        wt = WorktreeManager(self._workspace, allow_init=False)
+        try:
+            async with workspace_git_lock(self._workspace):
+                await asyncio.to_thread(wt.ensure_base)
+                tree = await asyncio.to_thread(wt.create, worktree_key)
+        except WorktreeError as exc:
+            raise RuntimeError(str(exc)) from exc
+        unsaved = True
+        kept_branch = False
         try:
             summary = await self._run_task_in(sub, tree)
-            async with self._git_lock:
-                merge = wt.merge(sub.id, before_merge=self._capture_merge_base)
+            if not sub.auto_merge:
+                async with workspace_git_lock(self._workspace):
+                    try:
+                        committed = await asyncio.to_thread(
+                            wt.commit_only, worktree_key, f"subagent {sub.id}"
+                        )
+                    except Exception as exc:  # noqa: BLE001 - merge failure is data
+                        return f"(isolated, NOT merged — commit failed: {exc})\n{summary}"
+                    kept_branch = bool(committed)
+                    branch = wt.branch_name(worktree_key)
+                unsaved = False
+                return (
+                    f"(isolated, NOT merged — auto_merge is off; changes kept on "
+                    f"branch {branch})\n{summary}"
+                )
+            async with workspace_git_lock(self._workspace):
+                try:
+                    merge = await asyncio.to_thread(
+                        wt.merge, worktree_key, before_merge=self._capture_merge_base
+                    )
+                except Exception as exc:  # noqa: BLE001 - merge failure is data
+                    merge = MergeResult(
+                        worker_id=worktree_key,
+                        clean=False,
+                        detail=f"merge failed: {exc}",
+                    )
+                if not merge.clean:
+                    # The worktree goes away below; keep the files first.
+                    try:
+                        salvaged = await asyncio.to_thread(
+                            wt.salvage, worktree_key, self._salvage_dest(sub.id)
+                        )
+                    except Exception:  # noqa: BLE001 - salvage is best-effort
+                        logger.exception("salvage failed for {}", sub.id)
+                        salvaged = None
+                    if salvaged is not None:
+                        merge.salvage_dir, merge.changed = salvaged
+            unsaved = not merge.clean and not merge.salvage_dir
+            return self._describe_merge(merge, summary)
         finally:
-            async with self._git_lock:
-                wt.cleanup(sub.id)
-                self._remove_empty_worktree_root(wt)
-        return self._describe_merge(merge, summary)
+            async with workspace_git_lock(self._workspace):
+                if unsaved:
+                    try:
+                        await asyncio.to_thread(
+                            wt.salvage, worktree_key, self._salvage_dest(sub.id)
+                        )
+                    except Exception:  # noqa: BLE001 - never block teardown
+                        logger.exception("salvage failed for {}", sub.id)
+                delete_branch = sub.auto_merge or not kept_branch
+                if delete_branch:
+                    await asyncio.to_thread(wt.cleanup, worktree_key)
+                else:
+                    await asyncio.to_thread(wt.cleanup, worktree_key, delete_branch=False)
+                await asyncio.to_thread(self._remove_empty_worktree_root, wt)
 
     async def _run_task_in(self, sub: SubAgent, workspace: str) -> str:
         """Dispatch one sub-agent's task to its backend in ``workspace``.
@@ -602,6 +1048,31 @@ class AgentControl:
         prompt_sections = [SYSTEM_PROMPT]
         if sub.persona:
             prompt_sections.append(f"## Persona\n{sub.persona}")
+        if sub.skills:
+            prompt_sections.append(
+                "## Required skills\nLoad and follow these skills before acting: "
+                + ", ".join(sub.skills)
+            )
+        servers = list(dict.fromkeys((*sub.mcp_servers, *sub.required_mcp_servers)))
+        if servers:
+            prompt_sections.append(
+                "## MCP servers\nThis role depends on these MCP servers: "
+                + ", ".join(servers)
+                + ". Deferred servers must be activated with the runtime activation "
+                "tool before the first call."
+            )
+        if sub.isolate and sub.base_dirty_at_spawn:
+            prompt_sections.append(
+                "## Isolated worktree note\nAt spawn time the base workspace had "
+                "uncommitted changes. This isolated worktree is branched from HEAD "
+                "and does not contain them."
+            )
+        if sub.completion_requirement is not None:
+            prompt_sections.append(
+                "## Completion requirement\nBefore ending your turn you MUST call `"
+                + sub.completion_requirement.tool
+                + "`. The turn cannot finish until that tool has been called."
+            )
         capture = None
         extra_tools: tuple = ()
         if sub.output_schema is not None:
@@ -613,17 +1084,24 @@ class AgentControl:
             extra_tools = (capture.make_tool(),)
             prompt_sections.append(capture.prompt_addendum())
         tool_filter = None
-        if sub.tool_names is not None:
+        denied = frozenset(sub.disallowed_tools)
+        if sub.tool_names is not None or denied:
             from core.harness.agents.structured_result import CAPTURE_TOOL_NAME
 
-            allowed = frozenset(sub.tool_names)
+            allowed = frozenset(sub.tool_names) if sub.tool_names is not None else None
             if capture is not None:
                 # The allowlist must never lock out the mandatory submission
                 # channel — that would be a self-contradictory composition.
-                allowed |= {CAPTURE_TOOL_NAME}
+                if allowed is not None:
+                    allowed |= {CAPTURE_TOOL_NAME}
+                denied = denied - {CAPTURE_TOOL_NAME}
 
             def tool_filter(names: tuple[str, ...]) -> tuple[str, ...]:
-                return tuple(n for n in names if n in allowed)
+                return tuple(
+                    n
+                    for n in names
+                    if (allowed is None or n in allowed) and n not in denied
+                )
 
         # A child on the shared workspace writes through the parent Turn's
         # capture directly. An isolated child writes into a throwaway
@@ -640,43 +1118,72 @@ class AgentControl:
             if shared:
                 checkpoint_capture = self._checkpoint_capture
 
-        session, _model, _engine = build_agent_session(
-            workspace=workspace,
-            model=self._model,
-            system_prompt="\n\n".join(prompt_sections),
-            execution_profile=self._execution_profile,
-            allow_spawn=False,  # depth cap: sub-agents cannot spawn again
-            injection_callback=self._make_inbox_drainer(sub),
-            agent_context=(sub.id, "subagent"),  # fires SubagentStart/Stop hooks
-            approval_callback=self._approval_callback,
-            permission_mode_override=(
-                self._permission_mode
-                if self._execution_security_profile is None
-                else None
-            ),
-            execution_security_profile=self._execution_security_profile,
-            runtime=self._runtime,
-            checkpoint_capture=checkpoint_capture,
-            project_trusted=self._project_trusted,
-            project_hook_approval=self._project_hook_approval,
-            additional_directories=self._additional_directories,
-            extra_tools=extra_tools,
-            tool_filter=tool_filter,
-        )
-        try:
+        session = sub.session
+        if session is None:
+            session, _model, _engine = build_agent_session(
+                workspace=workspace,
+                model=sub.model or self._model,
+                reasoning_effort=sub.reasoning_effort,
+                subagent_auto_compact_window=sub.auto_compact_window,
+                completion_requirement=sub.completion_requirement,
+                max_iterations=(
+                    sub.max_iterations
+                    if sub.max_iterations is not None
+                    else DEFAULT_NATIVE_MAX_ITERATIONS
+                ),
+                system_prompt="\n\n".join(prompt_sections),
+                execution_profile=self._execution_profile,
+                allow_spawn=False,  # depth cap: sub-agents cannot spawn again
+                injection_callback=self._make_inbox_drainer(sub),
+                agent_context=(sub.id, "subagent"),  # fires SubagentStart/Stop hooks
+                agent_role=sub.role,
+                approval_callback=self._approval_callback,
+                permission_mode_override=(
+                    PermissionMode(sub.permission_mode)
+                    if sub.permission_mode
+                    else (
+                        self._permission_mode
+                        if self._execution_security_profile is None
+                        else None
+                    )
+                ),
+                execution_security_profile=self._execution_security_profile,
+                runtime=self._runtime,
+                checkpoint_capture=checkpoint_capture,
+                project_trusted=self._project_trusted,
+                project_hook_approval=self._project_hook_approval,
+                additional_directories=self._additional_directories,
+                extra_tools=extra_tools,
+                tool_filter=tool_filter,
+                cost_budget=self._cost_budget,
+            )
+            sub.session = session
             if sub.seed_history:
-                # fork_turns seed on the first turn; on follow-up turns this
-                # is the child's own accumulated conversation, which is what
-                # makes the resumed turn a continuation rather than a restart.
+                # fork_turns seed on the first turn; the session is then reused
+                # for follow-up turns, so later turns continue in place.
                 session.load_history(sub.seed_history)
+        try:
             final = ""
             async for event in session.run_stream(UserInput(text=sub.task)):
                 if event.msg.type == "task_complete":
                     final = event.msg.final_text or ""
-            # Carry the finished conversation forward for the next turn.
+            # Carry the finished conversation forward (journal / resume / a
+            # rebuilt session after a soft interrupt).
             history = getattr(session, "history", None)
             if history is not None:
                 sub.seed_history = [dict(m) for m in history]
+            audit = self._audit_child_tool_calls(sub, history)
+            from core.event_schema import TaskObservation
+
+            observation = TaskObservation(
+                content=(final or "")[:2000], task_id=sub.id
+            ).to_dict()
+            self.task_observations.append(observation)
+            logger.bind(subagent_observation=observation).info(
+                "subagent observation task_id={} turns={}",
+                sub.id,
+                sub.completed_turns,
+            )
             if capture is not None:
                 structured = capture.render()
                 if structured is None:
@@ -686,11 +1193,60 @@ class AgentControl:
                         "sub-agent finished without submitting a structured "
                         f"result; its last message: {final.strip()[:400]!r}"
                     )
+                if audit:
+                    structured = f"{structured}\n\n{audit}"
                 return structured
-            return final.strip() or "(sub-agent produced no summary)"
+            result = final.strip() or "(sub-agent produced no summary)"
+            return f"{result}\n\n{audit}" if audit else result
+        except BaseException:
+            # Interrupt/timeout/failure: close the session so the next turn
+            # rebuilds it from seed_history (a clean conversation).
+            await self._close_child_session(sub)
+            raise
         finally:
             self._dump_transcript(sub, session)
-            await session.aclose()
+
+    @staticmethod
+    def _audit_child_tool_calls(sub: SubAgent, history: Any) -> str:
+        """Post-hoc audit: flag tool calls outside the child's declared allowlist.
+
+        A child's allowlist narrowing is enforced by the registry filter; this
+        audit turns any silent bypass (e.g. a tool added by a hook) into a
+        visible warning on the result the parent receives.
+        """
+
+        if history is None:
+            return ""
+        if sub.tool_names is None and not sub.disallowed_tools:
+            return ""
+        from core.fanout_guard import forbidden_calls
+
+        calls: list[dict[str, Any]] = []
+        for message in history:
+            if not isinstance(message, dict):
+                continue
+            for raw in message.get("tool_calls") or []:
+                if not isinstance(raw, dict):
+                    continue
+                fn = (
+                    raw.get("function") if isinstance(raw.get("function"), dict) else {}
+                )
+                name = fn.get("name") or raw.get("name") or ""
+                if name:
+                    calls.append({"tool": str(name)})
+        allowed = sub.tool_names if sub.tool_names is not None else None
+        if allowed is None:
+            banned = set(sub.disallowed_tools)
+            offenders = [c for c in calls if c["tool"] in banned]
+        else:
+            offenders = forbidden_calls(calls, list(allowed))
+        if not offenders:
+            return ""
+        names = ", ".join(sorted({str(c["tool"]) for c in offenders}))
+        return (
+            f"[tool-call audit] {len(offenders)} call(s) outside the sub-agent's "
+            f"allowlist: {names}"
+        )
 
     def _dump_transcript(self, sub: SubAgent, session: Any) -> None:
         """Report the child's full conversation to the host's transcript sink.
@@ -720,6 +1276,15 @@ class AgentControl:
             )
         except Exception:  # noqa: BLE001 - observability must not kill the run
             logger.exception("sub-agent transcript could not be written: {}", sub.id)
+
+    def _persist(self, sub: SubAgent, *, created: bool = False) -> None:
+        """Best-effort durable record so the run outlives this process."""
+        if self._journal is None:
+            return
+        try:
+            self._journal.record(sub, created=created)
+        except Exception:  # noqa: BLE001 - history must not kill the child
+            logger.exception("sub-agent run record could not be written: {}", sub.id)
 
     # -- mailbox ---------------------------------------------------------------
 

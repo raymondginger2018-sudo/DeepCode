@@ -6,22 +6,23 @@ import argparse
 import asyncio
 import hmac
 import logging
-from logging.handlers import RotatingFileHandler
 import math
 import os
-from pathlib import Path
 import secrets
 import signal
 import socket
 import threading
 import time
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 from aiohttp import web
 
 from app_server.browser_auth import BrowserAuth
-from app_server.host import ServiceHost
 from app_server.errors import RpcError
+from app_server.host import ServiceHost
 from app_server.protocol.codec import decode_request
+from app_server.remote_access import RemoteAccessConfig, content_security_policy
 from app_server.service_client import ServiceClient, ServiceUnavailable
 from app_server.service_state import (
     DEFAULT_PORT,
@@ -31,8 +32,8 @@ from app_server.service_state import (
     identity_proof,
     launched_instance_id,
 )
-from app_server.websocket import WebSocketTransport
 from app_server.web_surface import WebSurface
+from app_server.websocket import WebSocketTransport
 from core.application.application import DeepCodeApplication
 from core.application.service_lifecycle import ServiceLifecycle
 from core.config import LoggerConfig
@@ -92,10 +93,18 @@ class _PrivateRotatingLog(RotatingFileHandler):
 class ControlServer:
     """Compose management and business transports with separate authorization."""
 
-    def __init__(self, host: ServiceHost, record: ServiceRecord, token: str) -> None:
+    def __init__(
+        self,
+        host: ServiceHost,
+        record: ServiceRecord,
+        token: str,
+        *,
+        remote: RemoteAccessConfig | None = None,
+    ) -> None:
         self.host = host
         self.record = record
         self._token = token
+        self.remote = remote or RemoteAccessConfig()
         self.lifecycle = ServiceLifecycle(host.application)
         self.stopped = asyncio.Event()
         self.interrupt = threading.Event()
@@ -142,20 +151,34 @@ class ControlServer:
 
     @web.middleware
     async def _local_only(self, request: web.Request, handler):
-        if request.headers.getall("Host", []) != [f"127.0.0.1:{self.record.port}"]:
+        hosts = request.headers.getall("Host", [])
+        if len(hosts) != 1 or not self.remote.allows_host(
+            hosts[0], self.record.port
+        ):
             raise web.HTTPForbidden(text="Local service management only")
         origins = request.headers.getall("Origin", [])
         browser_route = request.path.startswith(
             ("/auth/", "/api/", "/assets/")
         ) or request.path in {"/", "/index.html", "/web-build.json"}
-        if origins and (not browser_route or origins != [self.record.url]):
+        if origins and (
+            not browser_route
+            or len(origins) != 1
+            or not self.remote.allows_origin(
+                origins[0], hosts[0], self.record.port
+            )
+        ):
             raise web.HTTPForbidden(text="Invalid browser origin")
         if request.path.startswith("/auth/") and not origins:
             raise web.HTTPForbidden(text="Browser origin required")
         if (
             request.path.startswith("/api/")
             and request.method not in {"GET", "HEAD"}
-            and origins != [self.record.url]
+            and (
+                len(origins) != 1
+                or not self.remote.allows_origin(
+                    origins[0], hosts[0], self.record.port
+                )
+            )
         ):
             raise web.HTTPForbidden(text="Browser origin required")
         return await handler(request)
@@ -164,8 +187,8 @@ class ControlServer:
         response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Content-Security-Policy"] = (
-            f"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; worker-src 'self' blob:; connect-src 'self' ws://127.0.0.1:{self.record.port}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+        response.headers["Content-Security-Policy"] = content_security_policy(
+            self.record.port, self.remote
         )
 
     async def _exchange(self, request: web.Request) -> web.Response:
@@ -217,6 +240,7 @@ class ControlServer:
             "url": self.record.url,
             "version": self.record.version,
             "protocolVersion": self.record.protocol_version,
+            "remoteAccess": self.remote.public_status(),
             **await asyncio.to_thread(self.lifecycle.activity),
         }
 
@@ -403,7 +427,14 @@ async def serve(files: ServiceFiles, port: int) -> None:
             },
         )
         await asyncio.to_thread(host.start)
-        control = ControlServer(host, record, token)
+        remote = RemoteAccessConfig.from_env()
+        control = ControlServer(host, record, token, remote=remote)
+        if remote.enabled:
+            logger.warning(
+                "Remote access enabled for %s; the service still listens on "
+                "loopback only — reach it through your own tunnel.",
+                ", ".join((*remote.hosts, *remote.origins)),
+            )
         runner = web.AppRunner(
             control.application(), access_log=None, shutdown_timeout=10
         )
@@ -445,6 +476,9 @@ async def serve(files: ServiceFiles, port: int) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from core.harness.process_hardening import pre_main_hardening
+
+    pre_main_hardening()
     parser = argparse.ArgumentParser(
         description="Run the DeepCode service in the foreground"
     )

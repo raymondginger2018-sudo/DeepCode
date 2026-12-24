@@ -25,7 +25,9 @@ from typing import Any, Iterable, Type
 
 from loguru import logger
 
-from core.agent_runtime.runner import AgentRunner, AgentRunResult, AgentRunSpec
+from core.agent_runtime.compaction_policy import CompactionClock
+from core.agent_runtime.runner import AgentRunResult, AgentRunSpec
+from core.agent_runtime.runner_factory import new_agent_runner
 from core.agent_runtime.tools.mcp import connect_mcp_servers
 from core.agent_runtime.tools.registry import ToolRegistry
 from core.compat.request_params import RequestParams
@@ -227,7 +229,7 @@ class AugmentedLLM:
         self.provider = provider
         self.provider_name = provider_name
         self.phase = phase
-        self._runner = AgentRunner(provider)
+        self._runner = new_agent_runner(provider)
 
     async def generate_str(
         self,
@@ -310,6 +312,7 @@ class AugmentedLLM:
             checkpoint_callback=params.checkpoint_callback,
             llm_timeout_s=params.llm_timeout_s,
             concurrent_tools=bool(params.parallel_tool_calls),
+            compaction_clock=CompactionClock(),
         )
 
         return await self._runner.run(spec)

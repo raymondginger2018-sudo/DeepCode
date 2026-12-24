@@ -50,6 +50,7 @@ from core.agent_runtime.compaction import COMPACT_TRIGGER_FRACTION
 
 __all__ = [
     "PLAN_TOOL_NAME",
+    "PLAN_TOOL_NAMES",
     "REPEAT_LOOP_KIND",
     "BoundarySignal",
     "CompactionClock",
@@ -60,6 +61,9 @@ __all__ = [
 ]
 
 PLAN_TOOL_NAME = "update_plan"
+# Kept in sync with core.events.protocol.PLAN_TOOL_NAMES; this module stays
+# dependency-free (importing protocol here would cycle through core.config).
+PLAN_TOOL_NAMES = frozenset({PLAN_TOOL_NAME, "plan"})
 
 # Boundary kind for a measured repeat-call loop (``core.agent_runtime.repeat_guard``).
 # The plan boundary is read out of the history; this one is declared by the harness,
@@ -67,11 +71,14 @@ PLAN_TOOL_NAME = "update_plan"
 # agent's own plan describes its work better than an out-of-band signal does.
 REPEAT_LOOP_KIND = "repeat_call_loop"
 
-# ``- [x] do the thing`` / ``* [ ] later`` — the plan format ``update_plan``
-# accepts. Checked case-insensitively on the ``x`` because a model may write
-# either, and a miscounted plan would silently disable the clock.
+# Legacy markdown plan format (older histories and the ``plan`` alias used by
+# some clients): ``- [x] done`` / ``- [ ] todo``. The real ``update_plan``
+# tool contract is the structured list handled by ``_plan_counts_from_value``.
 _PLAN_DONE_RE = re.compile(r"(?m)^\s*[-*]\s*\[[xX]\]")
 _PLAN_TODO_RE = re.compile(r"(?m)^\s*[-*]\s*\[\s*\]")
+_COMPLETED_STATUSES = frozenset(
+    {"completed", "complete", "done", "finished", "closed", "resolved"}
+)
 
 
 # --------------------------------------------------------------------------
@@ -104,10 +111,37 @@ def _plan_counts(plan: str) -> tuple[int, int]:
     return len(_PLAN_DONE_RE.findall(plan)), len(_PLAN_TODO_RE.findall(plan))
 
 
+def _plan_counts_from_value(plan: Any) -> tuple[int, int] | None:
+    """``(completed, total)`` for either accepted plan representation.
+
+    The real tool contract is a list of ``{"step", "status"}`` objects; the
+    markdown string is kept for older histories and the ``plan`` alias.
+    """
+    if isinstance(plan, str):
+        completed, todo = _plan_counts(plan)
+        return (completed, completed + todo) if (completed or todo) else None
+    if isinstance(plan, list | tuple):
+        completed = 0
+        total = 0
+        for item in plan:
+            if not isinstance(item, Mapping):
+                continue
+            total += 1
+            status = item.get("status")
+            if (
+                isinstance(status, str)
+                and status.strip().lower() in _COMPLETED_STATUSES
+            ):
+                completed += 1
+        if total:
+            return completed, total
+    return None
+
+
 def _iter_plan_calls(
     messages: Sequence[Mapping[str, Any]],
 ) -> list[tuple[int, int]]:
-    """``(completed, total)`` for every ``update_plan`` call, in order."""
+    """``(completed, total)`` for every plan tool call, in order."""
     counts: list[tuple[int, int]] = []
     for message in messages:
         if message.get("role") != "assistant":
@@ -118,7 +152,8 @@ def _iter_plan_calls(
             function = call.get("function")
             if not isinstance(function, Mapping):
                 continue
-            if function.get("name") != PLAN_TOOL_NAME:
+            name = str(function.get("name") or "").strip().lower()
+            if name not in PLAN_TOOL_NAMES:
                 continue
             arguments = function.get("arguments")
             if isinstance(arguments, str):
@@ -128,12 +163,9 @@ def _iter_plan_calls(
                     continue
             if not isinstance(arguments, Mapping):
                 continue
-            plan = arguments.get("plan")
-            if not isinstance(plan, str):
-                continue
-            completed, todo = _plan_counts(plan)
-            if completed or todo:
-                counts.append((completed, completed + todo))
+            resolved = _plan_counts_from_value(arguments.get("plan"))
+            if resolved is not None:
+                counts.append(resolved)
     return counts
 
 

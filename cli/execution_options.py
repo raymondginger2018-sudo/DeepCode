@@ -15,6 +15,22 @@ from core.domain.execution_security import ExecutionAccessPreset
 _CONTEXT_WINDOW = re.compile(r"^(\d+(?:\.\d+)?)\s*([km]?)$", re.IGNORECASE)
 
 
+def add_profile_argument(parser: argparse.ArgumentParser) -> None:
+    """Add the built-in execution profile selector (env DEEPCODE_PROFILE)."""
+    from core.extension_api.profiles import available_profiles
+
+    parser.add_argument(
+        "--profile",
+        choices=available_profiles(),
+        default=None,
+        help=(
+            "Built-in execution profile: fast, balanced, deep, ci or low_noise. "
+            "Maps iterations, delegation parallelism, approval mode, retention, "
+            "telemetry and analysis defaults."
+        ),
+    )
+
+
 def add_reasoning_effort_argument(parser: argparse.ArgumentParser) -> None:
     """Add the model-aware reasoning override used by every CLI surface.
 
@@ -30,7 +46,9 @@ def add_reasoning_effort_argument(parser: argparse.ArgumentParser) -> None:
         metavar="LEVEL",
         help=(
             "Reasoning effort for this Session or command: auto, off, or a "
-            "level supported by the selected model."
+            "level supported by the selected model. With auto/unset, headless "
+            "runs route by task shape (low/medium/high); disable with "
+            "DEEPCODE_AUTO_EFFORT=0."
         ),
     )
 
@@ -118,6 +136,29 @@ def add_permission_mode_argument(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def add_autocompact_argument(parser: argparse.ArgumentParser) -> None:
+    """Add Claude Code's ``--autocompact <auto|tokens>`` flag."""
+    parser.add_argument(
+        "--autocompact",
+        dest="autocompact",
+        default=None,
+        metavar="auto|tokens",
+        help=(
+            "Auto-compact window size (auto, or at least 100k tokens; "
+            "200000 / 200 as shorthand). Overrides settings and the env var."
+        ),
+    )
+
+
+def parse_autocompact_argument(value: str | None) -> str | int | None:
+    """Validate ``--autocompact`` using the same rules as Claude Code 2.1.353."""
+    if value is None:
+        return None
+    from core.agent_runtime.auto_compact_window import parse_autocompact_cli_value
+
+    return parse_autocompact_cli_value(value)
+
+
 def parse_permission_mode(value: str | None) -> ExecutionPermissionMode | None:
     if value is None:
         return None
@@ -132,11 +173,14 @@ def parse_access_preset(value: str | None) -> ExecutionAccessPreset | None:
 
 __all__ = [
     "add_access_preset_argument",
+    "add_profile_argument",
     "add_additional_directory_argument",
+    "add_autocompact_argument",
     "add_permission_mode_argument",
     "add_reasoning_effort_argument",
     "add_workspace_trust_argument",
     "parse_access_preset",
+    "parse_autocompact_argument",
     "parse_context_window",
     "parse_permission_mode",
 ]

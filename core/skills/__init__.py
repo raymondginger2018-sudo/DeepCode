@@ -1,98 +1,71 @@
-"""Shared Skill catalog, policy, and per-Turn runtime."""
+"""Shared Skill catalog, policy, and per-Turn runtime.
 
-from core.skills.capabilities import (
-    SkillCapabilityIssue,
-    SkillCapabilityReport,
-    SkillCapabilityResolver,
-    SkillCapabilityStatus,
-)
-from core.skills.host import SkillCatalogHost, SkillWorkspaceRegistry
-from core.skills.models import (
-    LOCAL_SKILL_AUTHORITY,
-    MUTABLE_SKILL_SCOPES,
-    SKILL_MAIN_RESOURCE,
-    SkillAuthority,
-    SkillDependencies,
-    SkillError,
-    SkillInterface,
-    SkillInvocation,
-    SkillInvocationKind,
-    SkillKey,
-    SkillMetadata,
-    SkillOrigin,
-    SkillOriginKind,
-    SkillPackageId,
-    SkillProviderKind,
-    SkillRecord,
-    SkillReference,
-    SkillResolutionError,
-    SkillResourceId,
-    SkillScope,
-    SkillSelection,
-    SkillSourceRoot,
-    SkillStatus,
-    SkillTurnSnapshot,
-    SkillToolDependency,
-    SkillValidationError,
-)
-from core.skills.provider import (
-    InvalidatableSkillProvider,
-    SkillChangeTokenProvider,
-    SkillListQuery,
-    SkillProvider,
-    SkillProviderUnavailableError,
-    SkillProviders,
-    SkillProviderSource,
-    SkillReadRequest,
-    SkillReadResult,
-    SkillSearchRequest,
-    SkillSearchMatch,
-    SkillSearchResult,
-)
+Names resolve lazily so importing ``core.skills.models`` does not pull the
+capability resolver and config layer into CLI startup.
+"""
 
-__all__ = [
-    "LOCAL_SKILL_AUTHORITY",
-    "MUTABLE_SKILL_SCOPES",
-    "SKILL_MAIN_RESOURCE",
-    "InvalidatableSkillProvider",
-    "SkillAuthority",
-    "SkillCapabilityIssue",
-    "SkillCapabilityReport",
-    "SkillCapabilityResolver",
-    "SkillCapabilityStatus",
-    "SkillCatalogHost",
-    "SkillChangeTokenProvider",
-    "SkillDependencies",
-    "SkillError",
-    "SkillInterface",
-    "SkillInvocation",
-    "SkillInvocationKind",
-    "SkillKey",
-    "SkillListQuery",
-    "SkillMetadata",
-    "SkillOrigin",
-    "SkillOriginKind",
-    "SkillPackageId",
-    "SkillProvider",
-    "SkillProviderKind",
-    "SkillProviderSource",
-    "SkillProviderUnavailableError",
-    "SkillProviders",
-    "SkillReadRequest",
-    "SkillReadResult",
-    "SkillRecord",
-    "SkillReference",
-    "SkillResolutionError",
-    "SkillResourceId",
-    "SkillScope",
-    "SkillSearchRequest",
-    "SkillSearchMatch",
-    "SkillSearchResult",
-    "SkillSelection",
-    "SkillSourceRoot",
-    "SkillStatus",
-    "SkillTurnSnapshot",
-    "SkillToolDependency",
-    "SkillValidationError",
-    "SkillWorkspaceRegistry",
-]
+from __future__ import annotations
+
+import importlib
+
+_EXPORTS: dict[str, str] = {
+    "SkillCapabilityIssue": "capabilities",
+    "SkillCapabilityReport": "capabilities",
+    "SkillCapabilityResolver": "capabilities",
+    "SkillCapabilityStatus": "capabilities",
+    "SkillCatalogHost": "host",
+    "SkillWorkspaceRegistry": "host",
+    "LOCAL_SKILL_AUTHORITY": "models",
+    "MUTABLE_SKILL_SCOPES": "models",
+    "SKILL_MAIN_RESOURCE": "models",
+    "SkillAuthority": "models",
+    "SkillDependencies": "models",
+    "SkillError": "models",
+    "SkillInterface": "models",
+    "SkillInvocation": "models",
+    "SkillInvocationKind": "models",
+    "SkillKey": "models",
+    "SkillMetadata": "models",
+    "SkillOrigin": "models",
+    "SkillOriginKind": "models",
+    "SkillPackageId": "models",
+    "SkillProviderKind": "models",
+    "SkillRecord": "models",
+    "SkillReference": "models",
+    "SkillResolutionError": "models",
+    "SkillResourceId": "models",
+    "SkillScope": "models",
+    "SkillSelection": "models",
+    "SkillSourceRoot": "models",
+    "SkillStatus": "models",
+    "SkillTurnSnapshot": "models",
+    "SkillToolDependency": "models",
+    "SkillValidationError": "models",
+    "InvalidatableSkillProvider": "provider",
+    "SkillChangeTokenProvider": "provider",
+    "SkillListQuery": "provider",
+    "SkillProvider": "provider",
+    "SkillProviderUnavailableError": "provider",
+    "SkillProviders": "provider",
+    "SkillProviderSource": "provider",
+    "SkillReadRequest": "provider",
+    "SkillReadResult": "provider",
+    "SkillSearchRequest": "provider",
+    "SkillSearchMatch": "provider",
+    "SkillSearchResult": "provider",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(importlib.import_module(f"core.skills.{module}"), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})

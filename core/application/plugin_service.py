@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from loguru import logger
+
 from core.application.errors import (
     ConflictError,
     InvalidArgumentError,
@@ -16,9 +18,11 @@ from core.plugins.domain import (
     PluginDiagnostic,
     PluginLoadResult,
     PluginRegistrationNotFoundError,
+    PluginRegistryError,
     PluginSnapshot,
 )
 from core.plugins.host import LocalPluginHost
+from core.plugins.lockfile import PluginLockfile, PluginLockReport
 from core.plugins.marketplace import (
     LocalMarketplaceRegistry,
     Marketplace,
@@ -105,20 +109,53 @@ class PluginService:
         host: LocalPluginHost,
         *,
         marketplaces: LocalMarketplaceRegistry | None = None,
+        lockfile: PluginLockfile | None = None,
     ) -> None:
         self.host = host
         self.marketplaces_registry = marketplaces or LocalMarketplaceRegistry(
             host.registry.path.parent / "marketplaces.json"
         )
+        self.lockfile = lockfile or PluginLockfile(
+            host.registry.path.parent / "lock.json"
+        )
 
     def list(self) -> PluginDiscovery:
         return _discovery(self.host.snapshot())
+
+    def lock_status(self) -> PluginLockReport:
+        """Compare the live registry with the persisted pins (read-only)."""
+        return self.lockfile.check(self.list().plugins)
+
+    def write_lock(self) -> PluginLockReport:
+        """Pin the current resolved identity of every registered Plugin."""
+        discovery = self.list()
+        self.lockfile.write(discovery.plugins)
+        return self.lockfile.check(discovery.plugins)
+
+    def _sync_lock(self, discovery: PluginDiscovery) -> None:
+        """Keep pins fresh on install/remove; a failed pin must not undo them."""
+        try:
+            self.lockfile.write(discovery.plugins)
+        except (OSError, PluginRegistryError) as exc:
+            logger.warning("Plugin lockfile could not be updated: {}", exc)
+        self._mirror_state(discovery)
+
+    @staticmethod
+    def _mirror_state(discovery: PluginDiscovery) -> None:
+        try:
+            from core.extension_api.runtime_bridge import record_plugin_state
+
+            record_plugin_state(discovery.plugins)
+        except Exception:  # noqa: BLE001 - state mirroring is best effort
+            pass
 
     def add(self, path: str) -> PluginDiscovery:
         try:
             plugin = resolve_plugin(path)
             self.host.registry.add(plugin)
-            return _discovery(self.host.refresh())
+            discovery = _discovery(self.host.refresh())
+            self._sync_lock(discovery)
+            return discovery
         except PluginAlreadyRegisteredError as exc:
             raise ConflictError(str(exc)) from exc
         except ValueError as exc:
@@ -127,7 +164,9 @@ class PluginService:
     def set_enabled(self, plugin_id: str, *, enabled: bool) -> PluginDiscovery:
         try:
             self.host.registry.set_enabled(plugin_id, enabled)
-            return _discovery(self.host.refresh())
+            discovery = _discovery(self.host.refresh())
+            self._mirror_state(discovery)
+            return discovery
         except PluginRegistrationNotFoundError as exc:
             raise PluginNotFoundError(str(exc)) from exc
         except ValueError as exc:
@@ -146,7 +185,7 @@ class PluginService:
             raise PluginNotFoundError(f"Plugin is not registered: {plugin_id}")
         try:
             self.host.registry.remove(current.id)
-            self.host.refresh()
+            self._sync_lock(_discovery(self.host.refresh()))
         except PluginRegistrationNotFoundError as exc:
             raise PluginNotFoundError(str(exc)) from exc
         except ValueError as exc:
@@ -236,7 +275,9 @@ class PluginService:
         try:
             resolved = resolve_plugin(entry.path)
             self.host.registry.add(resolved)
-            return _discovery(self.host.refresh())
+            discovery = _discovery(self.host.refresh())
+            self._sync_lock(discovery)
+            return discovery
         except PluginAlreadyRegisteredError as exc:
             raise ConflictError(str(exc)) from exc
         except ValueError as exc:

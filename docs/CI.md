@@ -11,7 +11,11 @@ comparison history run checks.
 Pushes to `main` run the Python suite on 3.13 only; pull requests and manual
 runs cover 3.12–3.14. Desktop pushes and PRs run the quality gates; the four
 platform bundles build weekly and on demand (`workflow_dispatch`). The
-dependency and license audit consults live advisory databases, so it also runs
+container image builds from `docker/Dockerfile` and runs the App Server
+runtime verification probe when runtime inputs change. The same lint, Python
+test, and container image stages are also defined for GitLab CI in
+`.gitlab-ci.yml`. The dependency and license audit consults live advisory
+databases, so it also runs
 weekly and on demand rather than on every push; a failure opens or updates the
 issue "Dependency audit failed on main" instead of marking the push red. It
 audits only what ships to users (the installed package, the App Server
@@ -30,14 +34,14 @@ workflow that never started. Desktop bundle jobs retain their existing scope.
 | Formatting and lint | Ruff lint and formatting, workflow lint, and whitespace and file endings, through pre-commit |
 | Python 3.13 (push) / 3.12–3.14 (PR) | The full backend suite on Ubuntu 24.04 |
 | Windows lifecycle | Real file locks, ACLs, recovery, background service operations, and discovery races |
-| Browser | Chromium interactions with the real local service and a deterministic test Agent |
 | Python package | Distribution metadata, packaged resources, and installation in a clean environment |
 | Desktop quality | Frontend tests, types, protocol consistency, Rust formatting, lint, and tests |
 | Four platform bundles (weekly / manual) | Build artifacts, packaged runtime startup, resources, and platform package checks |
+| Container image | Docker build from `docker/Dockerfile` and App Server runtime verification |
 | Secret scan and dependency review | Secret history on every push and PR; dependency review on PRs |
 | Dependency audit (weekly / manual) | Dependency vulnerabilities and licenses; failures are reported as an issue |
 
-Browser CI does not call a paid model. Live-provider, native GUI, and actual
+CI does not call a paid model. Live-provider, native GUI, and actual
 OS login/reboot acceptance remain separate from these regression checks.
 Functional startup tests use the launcher's readiness policy. Their timeouts
 are test budgets, not published startup-performance guarantees.
@@ -73,7 +77,7 @@ the packaged runtime, not the CI-only tools. Package installation and the live
 package dependency audit still resolve supported dependency ranges, so the fixed
 test baseline does not replace installation compatibility checks.
 
-## Reproduce the secret, browser, and Windows lifecycle checks
+## Reproduce the secret and Windows lifecycle checks
 
 The secret history scan needs only the pinned Gitleaks binary; the release
 URL and checksum live in `.github/workflows/security-ci.yml`:
@@ -87,20 +91,6 @@ and the repository's `.gitleaksignore` exactly as CI does — the workflow
 passes no custom config. CI scans the full history; `--log-opts=-n 200`
 restricts a local pass to the latest 200 commits, and a clean subset does not
 replace the full scan before pushing.
-
-The browser check runs on Ubuntu 24.04 with Node 22. Create the Python test
-environment above, then run from `desktop/`:
-
-```sh
-npm ci
-npx playwright install --with-deps chromium
-DEEPCODE_TEST_PYTHON=python npm run test:web
-```
-
-`test:web` first rebuilds the web client (`check:protocol`, `tsc --noEmit`,
-and the web Vite build) and then runs the Playwright suite, which starts the
-local service itself. `DEEPCODE_TEST_PYTHON` names the Python that starts it
-and defaults to the repository's `.venv`.
 
 The Windows lifecycle job is the only check that executes the NTFS ACL and
 Job Object suites; the Ubuntu jobs can only skip them. On Windows, with the
@@ -120,7 +110,7 @@ they execute.
 ## Diagnose a failure
 
 Inspect the earliest failing step. Python and Windows jobs upload JUnit reports
-with test names and durations; browser jobs retain failure traces and screenshots.
+with test names and durations.
 Python logs name each test as it runs. If one test takes longer than 60 seconds,
 pytest prints all Python thread stacks; this is diagnostic output, not an extended
 deadline or a successful result. Unhandled background-thread exceptions and

@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from core.mcp.models import McpServerSource, ResolvedMcpServer
+from core.plugins.claude_mcp import load_claude_plugin_mcp
 from core.plugins.domain import (
     PluginComponentKind,
     PluginComponentStatus,
@@ -19,7 +20,6 @@ from core.plugins.domain import (
     PluginSnapshot,
     PluginValidationError,
 )
-from core.plugins.claude_mcp import load_claude_plugin_mcp
 from core.plugins.formats.agent_plugins_v1 import (
     MCP_RESOURCE,
     PLUGIN_MANIFEST_RESOURCE,
@@ -66,6 +66,7 @@ class LocalPluginHost:
         self._listeners: dict[int, PluginChangeListener] = {}
         self._next_listener = 1
         self._lock = threading.RLock()
+        self._skill_policy_stores: dict[Path, object] = {}
         self._stop = threading.Event()
         self._closed = False
         self._snapshot = self._build_snapshot()
@@ -87,7 +88,19 @@ class LocalPluginHost:
         with self._lock:
             return self._snapshot
 
+    def _skill_policy_store(self, workspace: Path):
+        from core.skills.config import SkillPolicyStore
+
+        key = Path(workspace).expanduser().resolve(strict=False)
+        with self._lock:
+            store = self._skill_policy_stores.get(key)
+            if store is None:
+                store = SkillPolicyStore(key)
+                self._skill_policy_stores[key] = store
+            return store
+
     def sources(self, workspace: Path) -> tuple[SkillProviderSource, ...]:
+        policy_store = self._skill_policy_store(workspace)
         sources: list[SkillProviderSource] = []
         for result in self.snapshot().plugins:
             plugin = result.plugin
@@ -104,6 +117,7 @@ class LocalPluginHost:
                 plugin,
                 installation_id=result.registration.installation_id,
                 workspace=workspace,
+                disabled_loader=policy_store.effective_disabled,
             )
             sources.append(
                 SkillProviderSource.for_authority(

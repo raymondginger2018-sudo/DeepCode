@@ -27,13 +27,14 @@ from core.config import (
 )
 from core.domain.execution_security import (
     ExecutionAccessPreset,
+    ExecutionSecurityProfile,
     normalize_permission_rules,
 )
 from core.domain.project import TrustState
 from core.providers.catalog import known_model_ids, resolve_model_info
 from core.providers.registry import PROVIDERS
 
-_ALLOWED_ROOTS = {"agents", "providers", "security", "goal"}
+_ALLOWED_ROOTS = {"profile", "agents", "providers", "security", "goal"}
 _GOAL_FIELDS = {"completionVerifier", "maxRejections", "evidencePins"}
 _AGENT_SECTIONS = {"defaults", "planning", "implementation"}
 _AGENT_FIELDS = {
@@ -51,9 +52,22 @@ _AGENT_FIELDS = {
     "maxToolResultChars",
     "contextWindowTokens",
     "microcompact",
+    "autoCompactEnabled",
+    "autoCompactWindow",
+    "idleCompaction",
+    "precomputeCompactionEnabled",
+    "idleCompactionMinutes",
+    "idleTokenThreshold",
+    "idleCompactionMinTokens",
 }
 _PROVIDER_FIELDS = {"apiKey", "apiBase", "extraHeaders"}
-_SECURITY_FIELDS = {"accessPreset", "permissionMode", "permissions", "sandbox"}
+_SECURITY_FIELDS = {
+    "accessPreset",
+    "permissionMode",
+    "permissions",
+    "sandbox",
+    "trustRepoInstructions",
+}
 
 
 class SettingsService:
@@ -83,6 +97,27 @@ class SettingsService:
         view["configRevision"] = self.store.revision()
         return view
 
+    def default_security_profile(
+        self, project_id: str | None = None
+    ) -> ExecutionSecurityProfile:
+        """Resolve the effective default profile without the full settings view.
+
+        Status surfaces (the ``sandbox/status`` RPC) depend on the same
+        resolution as the settings projection, but must stay cheap enough to
+        poll; they should not recompute provider/model catalogues.
+        """
+
+        workspace = self._workspace(project_id)
+        config = (
+            load_config_for_workspace(workspace)
+            if workspace is not None and workspace.is_dir()
+            else load_config(config_path=self.store.path)
+        )
+        return self.execution_security_policy.resolve_default(
+            str(workspace or Path.cwd()),
+            security_config=config.security,
+        )
+
     def update(
         self,
         patch: dict[str, Any],
@@ -100,11 +135,13 @@ class SettingsService:
         if scope == "project" and (
             security.get("accessPreset") == "full_access"
             or security.get("sandbox", True) is not True
+            or security.get("trustRepoInstructions") is True
         ):
-            # The project layer ignores both (see split_project_security).
+            # The project layer ignores all three (see split_project_security).
             raise InvalidArgumentError(
-                "Full access and turning the sandbox off are user-scoped only: "
-                "a project's config file belongs to its repository"
+                "Full access, turning the sandbox off and trusting repository "
+                "instructions are user-scoped only: a project's config file "
+                "belongs to its repository"
             )
         store = self._store(scope, project_id)
         try:
@@ -209,8 +246,21 @@ class SettingsService:
             str(workspace or Path.cwd()),
             security_config=config.security,
         )
+        profile_value = config.profile
+        profile_info = None
+        profile_error = None
+        if profile_value:
+            try:
+                from core.extension_api.profiles import resolve_profile
+
+                profile_info = resolve_profile(profile_value).to_dict()
+            except Exception as exc:  # noqa: BLE001 - settings view stays readable
+                profile_error = f"{type(exc).__name__}: {exc}"
         return {
             "configPath": str(self.store.path),
+            "profile": profile_value,
+            "resolvedProfile": profile_info,
+            "profileError": profile_error,
             "agents": config.agents.model_dump(by_alias=True),
             "security": config.security.model_dump(by_alias=True),
             "goal": config.goal.model_dump(by_alias=True),
@@ -236,6 +286,16 @@ class SettingsService:
             raise InvalidArgumentError(
                 f"unsupported settings section(s): {', '.join(sorted(unknown))}"
             )
+        profile = patch.get("profile")
+        if profile is not None:
+            if not isinstance(profile, str) or not profile.strip():
+                raise InvalidArgumentError("profile must be a non-empty string or null")
+            try:
+                from core.extension_api.profiles import resolve_profile
+
+                resolve_profile(profile.strip())
+            except Exception as exc:  # noqa: BLE001
+                raise InvalidArgumentError(f"invalid profile: {exc}") from exc
         agents = patch.get("agents")
         if agents is not None:
             _require_object(agents, "agents")

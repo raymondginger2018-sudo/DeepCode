@@ -99,7 +99,12 @@ class ExecutionSecurityPolicy:
         reconstruct environment/legacy security policy from partial fields.
         """
 
-        config = security_config or load_config_for_workspace(workspace).security
+        full_config = None
+        if security_config is None:
+            full_config = load_config_for_workspace(workspace)
+            config = full_config.security
+        else:
+            config = security_config
         preset = getattr(config, "access_preset", None)
         if preset is not None:
             return ExecutionSecurityProfile.for_preset(
@@ -126,6 +131,31 @@ class ExecutionSecurityPolicy:
         if _field_was_set(config, "permission_mode"):
             try:
                 mode = ExecutionPermissionMode(str(config.permission_mode))
+            except ValueError:
+                mode = ExecutionPermissionMode.DEFAULT
+            return self._legacy_profile(
+                workspace,
+                permission_mode=mode,
+                security_config=config,
+            )
+
+        # Built-in execution profile: approval_mode maps onto the permission
+        # ladder when no explicit access preset/env/config mode already won.
+        try:
+            from core.extension_api.runtime_bridge import (
+                profile_permission_mode,
+                resolve_active_profile,
+            )
+
+            if full_config is None:
+                full_config = load_config_for_workspace(workspace)
+            profile = resolve_active_profile(config=full_config)
+        except Exception:  # noqa: BLE001 - invalid profile is reported at startup
+            profile = None
+        if profile is not None:
+            mapped = profile_permission_mode(profile)
+            try:
+                mode = ExecutionPermissionMode(mapped)
             except ValueError:
                 mode = ExecutionPermissionMode.DEFAULT
             return self._legacy_profile(

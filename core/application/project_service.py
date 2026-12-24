@@ -140,14 +140,22 @@ class ProjectService:
             repository.update(updated)
         return updated
 
-    def approve_hooks(self, project_id: str, digest: str) -> Project:
+    def approve_hooks(
+        self,
+        project_id: str,
+        digest: str,
+        *,
+        workspace: str | None = None,
+    ) -> Project:
         """Approve the project hook declarations whose digest is ``digest``.
 
         ``digest`` is the one the user reviewed in the hooks list. If the
         declarations changed since, approving would run hooks nobody saw, so
         the call is refused and the list has to be read again. An untrusted
         project is refused too: its hooks cannot run until it is trusted, and
-        trusting it approves the hooks it declares then.
+        trusting it approves the hooks it declares then. ``workspace`` is the
+        Thread's workspace when listing/approving through a Thread (a subdir
+        or worktree); omitted, the project's canonical root is used.
         """
         with self.database.transaction() as connection:
             repository = ProjectRepository(connection)
@@ -164,7 +172,7 @@ class ProjectService:
                     ),
                     details={"projectId": project_id},
                 )
-            actual = declaration_digest(current.canonical_path)
+            actual = declaration_digest(workspace or current.canonical_path)
             if digest != actual:
                 raise ConflictError(
                     "project hook declarations changed since they were listed",
@@ -183,7 +191,9 @@ class ProjectService:
             repository.update(updated)
         return updated
 
-    def hook_approval(self, project_id: str) -> ProjectHookApproval:
+    def hook_approval(
+        self, project_id: str, *, workspace: str | None = None
+    ) -> ProjectHookApproval:
         """The project hook approval a Turn's agent runs under.
 
         A trusted Project with no stored digest adopts the hooks it declares
@@ -206,7 +216,7 @@ class ProjectService:
                 raise ProjectNotFoundError(f"project not found: {project_id}")
             stored = approved_hooks_digest(current)
             if stored is None and current.trust_state is TrustState.TRUSTED:
-                stored = declaration_digest(current.canonical_path)
+                stored = declaration_digest(workspace or current.canonical_path)
                 repository.update(
                     replace(
                         current,

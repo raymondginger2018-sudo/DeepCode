@@ -6,7 +6,36 @@ import asyncio
 import os
 import signal
 import subprocess
+import sys
 from typing import Any
+
+
+def parent_death_kwargs() -> dict[str, Any]:
+    """Opt-in Linux ``PR_SET_PDEATHSIG`` so a killed harness takes children.
+
+    Off by default: ``preexec_fn`` is unsafe in a multi-threaded parent (the
+    child may deadlock on a lock its forking thread held). Set
+    ``DEEPCODE_PARENT_DEATH_SIGNAL=1`` when the harness runs single-threaded
+    or the containment is worth that trade.
+    """
+    if os.name == "nt" or not sys.platform.startswith("linux"):
+        return {}
+    if os.environ.get("DEEPCODE_PARENT_DEATH_SIGNAL", "").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return {}
+
+    def _set_parent_death_signal() -> None:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        pr_set_pdeathsig = 1
+        libc.prctl(pr_set_pdeathsig, signal.SIGKILL)
+
+    return {"preexec_fn": _set_parent_death_signal}
 
 
 def hidden_console_kwargs() -> dict[str, Any]:
@@ -34,7 +63,7 @@ def subprocess_group_kwargs() -> dict[str, Any]:
                 subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
             )
         }
-    return {"start_new_session": True}
+    return {"start_new_session": True, **parent_death_kwargs()}
 
 
 async def start_process_group(*argv: str, **kwargs: Any) -> asyncio.subprocess.Process:

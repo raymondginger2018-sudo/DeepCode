@@ -27,6 +27,8 @@ import json
 import os
 import shutil
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 from core.agent_runtime.processes import run_captured
 
@@ -182,6 +184,119 @@ async def run_diagnostics(
     return out
 
 
+# ---- Language-server diagnostics -------------------------------------------
+#
+# The checkers above are grammar/lint passes that need no project context. A
+# language server knows types, imports and cross-file breakage, which is what
+# a real IDE shows in its Problems panel.
+#
+# Default ("auto"): use a language server the session already started (an LSP
+# tool call), which costs one ``publishDiagnostics`` wait and no process start.
+# ``DEEPCODE_LSP_DIAGNOSTICS=1`` also starts a server from an edit — opt-in
+# because cold-starting pyright/tsserver on every edit is slow.
+# ``DEEPCODE_LSP_DIAGNOSTICS=0`` disables the layer entirely.
+# Fail-open by design — a missing server, a slow start or a protocol error
+# must never block the edit that was written.
+
+DEFAULT_LSP_DIAGNOSTIC_TIMEOUT = 5.0
+_TRUTHY = {"1", "true", "yes", "on"}
+_FALSY = {"0", "false", "no", "off"}
+_LSP_SEVERITY = {1: "error", 2: "warning"}
+
+
+def _lsp_mode() -> str:
+    raw = os.environ.get("DEEPCODE_LSP_DIAGNOSTICS", "").strip().casefold()
+    if raw in _TRUTHY:
+        return "on"
+    if raw in _FALSY:
+        return "off"
+    return "auto"
+
+
+def _lsp_timeout() -> float:
+    raw = os.environ.get("DEEPCODE_LSP_DIAGNOSTIC_TIMEOUT", "").strip()
+    if not raw:
+        return DEFAULT_LSP_DIAGNOSTIC_TIMEOUT
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_LSP_DIAGNOSTIC_TIMEOUT
+    return value if value > 0 else DEFAULT_LSP_DIAGNOSTIC_TIMEOUT
+
+
+async def run_lsp_diagnostics(
+    path: str,
+    manager: Any,
+    *,
+    timeout: float | None = None,
+) -> list[Diagnostic]:
+    """Collect error/warning diagnostics from the workspace language server.
+
+    ``manager`` is an :class:`core.harness.lsp.LSPManager` (duck-typed so this
+    module does not import the LSP stack). In the default "auto" mode only an
+    already-running client is consulted; ``DEEPCODE_LSP_DIAGNOSTICS=1``
+    allows a cold start and ``=0`` disables the layer. Every failure returns
+    ``[]``.
+    """
+    mode = _lsp_mode()
+    if manager is None or mode == "off":
+        return []
+    target = Path(path)
+    budget = timeout if timeout is not None else _lsp_timeout()
+    try:
+        if mode == "auto":
+            active = getattr(manager, "active_client_for", None)
+            client = active(target) if callable(active) else None
+        else:
+            client = await asyncio.wait_for(
+                manager.client_for(target), timeout=budget
+            )
+        if client is None:
+            return []
+        raw = await asyncio.wait_for(client.diagnostics(target), timeout=budget)
+    except Exception:  # noqa: BLE001 - LSP is advisory; never break the edit
+        return []
+
+    server = getattr(getattr(client, "server", None), "name", "lsp")
+    out: list[Diagnostic] = []
+    for item in raw or ():
+        if not isinstance(item, dict):
+            continue
+        severity = _LSP_SEVERITY.get(item.get("severity"))
+        if severity is None:
+            continue  # information/hint noise does not belong in the fix loop
+        start = (item.get("range") or {}).get("start") or {}
+        line = start.get("line")
+        column = start.get("character")
+        message = str(item.get("message") or "").strip()
+        if not message:
+            continue
+        out.append(
+            Diagnostic(
+                line=int(line) + 1 if isinstance(line, int) else None,
+                column=int(column) + 1 if isinstance(column, int) else None,
+                severity=severity,
+                message=message[:1_000],
+                source=f"lsp:{server}",
+            )
+        )
+    return out
+
+
+def build_post_edit_diagnostics(
+    manager: Any,
+    checkers: tuple[Checker, ...] = DEFAULT_CHECKERS,
+):
+    """Return the post-edit hook: fast checkers, plus opt-in LSP diagnostics."""
+
+    async def _run(path: str) -> list[Diagnostic]:
+        out = await run_diagnostics(path, checkers)
+        out.extend(await run_lsp_diagnostics(path, manager))
+        return out
+
+    return _run
+
+
 # Bounded injection. 12 keeps the common case (a file that is genuinely broken
 # in a handful of places) fully visible while stopping a pathological checker
 # from eating the context window.
@@ -211,7 +326,30 @@ def _diagnostic_limit() -> int:
         return DEFAULT_DIAGNOSTIC_LIMIT
 
 
-def format_diagnostics(diagnostics: list[Diagnostic]) -> str:
+def _enclosing_context(source_path: str, ranked: list[Diagnostic]) -> str:
+    """R2 ast_context: name the enclosing function/block of the first error."""
+    if not source_path or not ranked:
+        return ""
+    first = next((d for d in ranked if d.line), None)
+    if first is None:
+        return ""
+    try:
+        from core.ast_context import expand_context, is_file_supported, pick_strategy
+
+        if not is_file_supported(source_path):
+            return ""
+        text = Path(source_path).read_text(encoding="utf-8", errors="replace")
+        span = expand_context(
+            text, int(first.line), strategy=pick_strategy(source_path)
+        )
+        if span.strategy == "full_file":
+            return ""
+        return f"  (context: {span.strategy} lines {span.start}-{span.end})"
+    except Exception:  # noqa: BLE001 - context is advisory only
+        return ""
+
+
+def format_diagnostics(diagnostics: list[Diagnostic], *, source_path: str = "") -> str:
     """Render diagnostics as a compact block appended to a tool result.
 
     Deduplicated, ranked (errors first, then by line), then capped at
@@ -248,6 +386,9 @@ def format_diagnostics(diagnostics: list[Diagnostic]) -> str:
         else "Lint warnings in this file:"
     )
     lines = [header]
+    context = _enclosing_context(source_path, ranked)
+    if context:
+        lines.append(context)
     for d in shown:
         loc = f"line {d.line}" if d.line else "?"
         lines.append(f"  [{d.severity}] {loc}: {d.message} ({d.source})")

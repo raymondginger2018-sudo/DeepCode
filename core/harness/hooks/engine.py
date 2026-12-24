@@ -33,6 +33,40 @@ from core.harness.hooks.execution import (
 )
 from core.harness.hooks.trust import ProjectHookApproval
 
+_TOOL_EVENT_NAMES = frozenset({"PreToolUse", "PostToolUse", "PermissionRequest"})
+# Claude-compatible hooks spell tool names in TitleCase while DEEPCODE's
+# registry uses lowercase ids (write/edit/apply_patch). Match both spellings
+# so existing .claude/settings.json hooks do not silently become dead rules.
+_TOOL_MATCHER_ALIASES: dict[str, tuple[str, ...]] = {
+    "bash": ("Bash",),
+    "powershell": ("PowerShell",),
+    "read": ("Read",),
+    "write": ("Write",),
+    "edit": ("Edit",),
+    "apply_patch": ("MultiEdit", "ApplyPatch"),
+    "notebook_edit": ("NotebookEdit",),
+    "hashline_edit": ("Edit", "HashlineEdit"),
+    "grep": ("Grep",),
+    "glob": ("Glob",),
+    "bash_output": ("BashOutput",),
+    "bash_kill": ("BashKill",),
+    "task_stop": ("TaskStop",),
+}
+
+
+def _tool_matcher_candidates(tool_name: str | None) -> tuple[str, ...]:
+    if tool_name is None:
+        return ()
+    raw = str(tool_name)
+    candidates = [raw]
+    lowered = raw.lower()
+    if lowered != raw:
+        candidates.append(lowered)
+    for alias in _TOOL_MATCHER_ALIASES.get(lowered, ()):
+        if alias not in candidates:
+            candidates.append(alias)
+    return tuple(candidates)
+
 
 @dataclass(slots=True)
 class _FoldedOutcome:
@@ -102,6 +136,7 @@ class HooksEngine:
         *,
         model: str = "",
         permission_mode: str = "default",
+        context_window_size: int = 0,
     ) -> None:
         # Blocked handlers exist for reporting only; the engine never dispatches
         # them, so it only ever holds runnable ones.
@@ -110,12 +145,89 @@ class HooksEngine:
         self._session_id = session_id
         self._model = model
         self._permission_mode = permission_mode
+        # 2.1.347: hooks receive the session's context window size alongside
+        # the model name. The session sets it once its window is resolved.
+        self._context_window_size = int(context_window_size or 0)
+        # Sub-agent identity (role name) for role-scoped guards. Only set for
+        # spawned sub-agents; main sessions leave these empty so role_guard is
+        # a no-op unless a role is explicitly known.
+        self._agent_id = ""
+        self._agent_type = ""
+        self._agent_role = ""
         # Set by the session once its provider is available: model-backed
         # ``prompt`` / ``agent`` handlers run through this callable.
         self._prompt_runner: Any | None = None
         # Fire-and-forget hook tasks (``"async": true``). Held so the event loop
         # never garbage-collects a running task; discarded on completion.
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        # CLAUDE_ENV_FILE (Claude Code 2.1.347): SessionStart hooks may append
+        # ``export KEY=VALUE`` lines to this file; the engine applies them and
+        # rewrites the baseline before every dispatch so a re-run on resume /
+        # compaction never duplicates previously appended lines.
+        self._hook_env_file: str | None = None
+        self._hook_env_values: dict[str, str] = {}
+
+    def _write_hook_env_file(self) -> None:
+        """Rewrite CLAUDE_ENV_FILE as the canonical, deduplicated baseline."""
+        if self._hook_env_file is None:
+            return
+        lines = [
+            f"export {key}={json.dumps(value)}"
+            for key, value in sorted(self._hook_env_values.items())
+        ]
+        with open(self._hook_env_file, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + ("\n" if lines else ""))
+
+    def _prepare_hook_env_file(self) -> dict[str, str]:
+        """Return the child env extras carrying ``CLAUDE_ENV_FILE``.
+
+        The file is rewritten from the currently applied values first, so an
+        append-only hook re-run on resume/compaction starts from a clean
+        baseline instead of stacking duplicate lines.
+        """
+        import tempfile
+
+        if self._hook_env_file is None:
+            fd, path = tempfile.mkstemp(
+                prefix="deepcode-claude-env-", suffix=".sh"
+            )
+            os.close(fd)
+            self._hook_env_file = path
+        self._write_hook_env_file()
+        return {"CLAUDE_ENV_FILE": self._hook_env_file}
+
+    def _absorb_hook_env_file(self) -> None:
+        """Apply KEY=VALUE lines a hook appended to ``$CLAUDE_ENV_FILE``."""
+        if not self._hook_env_file:
+            return
+        from pathlib import Path
+
+        try:
+            text = Path(self._hook_env_file).read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except OSError:
+            return
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if not key.isidentifier() or key.startswith("CLAUDE_ENV_FILE"):
+                continue
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            self._hook_env_values[key] = value
+            os.environ[key] = value
+        # Normalize: one line per key, so repeated SessionStart hooks never
+        # accumulate duplicate appends (changelog 2.1.347).
+        self._write_hook_env_file()
 
     @classmethod
     def discover(
@@ -164,7 +276,63 @@ class HooksEngine:
         """Attach the session's model callable for ``prompt``/``agent`` hooks."""
         self._prompt_runner = runner
 
+    def set_context_window_size(self, tokens: int | None) -> None:
+        """Expose the resolved context window to hook payloads."""
+        self._context_window_size = int(tokens or 0)
+
+    def set_agent_context(self, agent_id: str, agent_type: str = "subagent", role: str = "") -> None:
+        """Expose a sub-agent's id/type/role to hook payloads (role-scoped guards)."""
+        self._agent_id = str(agent_id or "")
+        self._agent_type = str(agent_type or "")
+        self._agent_role = str(role or "")
+
+    def _base_payload(self) -> dict[str, Any]:
+        """Fields every hook event carries (2.1.347: model + window size)."""
+        base = {
+            "session_id": self._session_id,
+            "cwd": self._cwd,
+            "model": self._model,
+            "permission_mode": self._permission_mode,
+            "context_window_size": self._context_window_size,
+        }
+        if self._agent_type or self._agent_role:
+            base["agent_id"] = self._agent_id
+            base["agent_type"] = self._agent_type or "subagent"
+            base["agent_role"] = self._agent_role
+        return base
+
+    def _role_guard_active(self) -> bool:
+        if not self._agent_role and not self._agent_type:
+            return False
+        try:
+            from core.harness.role_guard import classify_role
+
+            return classify_role(self._agent_role, self._agent_type) not in {
+                "lead",
+                "other",
+            }
+        except Exception:  # noqa: BLE001 - guard import must never break dispatch
+            return False
+
+    def _builtin_role_guard(self, tool_name: str, tool_input: Any) -> dict[str, Any] | None:
+        if not self._role_guard_active():
+            return None
+        try:
+            from core.harness.role_guard import evaluate_tool_call
+
+            return evaluate_tool_call(
+                tool_name,
+                tool_input,
+                role=self._agent_role,
+                agent_type=self._agent_type,
+                cwd=self._cwd,
+            )
+        except Exception:  # noqa: BLE001 - preserve fail-open hook contract
+            return None
+
     def has_event(self, event_name: str) -> bool:
+        if event_name == "PreToolUse" and self._role_guard_active():
+            return True
         return any(h.event_name == event_name for h in self._handlers)
 
     # -- per-event entry points ------------------------------------------------
@@ -179,6 +347,13 @@ class HooksEngine:
             "tool_use_id": tool_use_id,
         }
         folded = await self._dispatch("PreToolUse", tool_name, payload)
+        if not folded.block:
+            verdict = self._builtin_role_guard(tool_name, tool_input)
+            if verdict is not None and verdict.get("decision") == "deny":
+                folded.block = True
+                folded.block_reason = (
+                    f"[role_guard:{verdict.get('rule')}] {verdict.get('reason')}"
+                )
         return PreToolUseOutcome(
             block=folded.block,
             block_reason=folded.block_reason,
@@ -354,10 +529,16 @@ class HooksEngine:
     # -- dispatch core ---------------------------------------------------------
 
     def _select(self, event_name: str, matcher_input: str | None) -> list[Handler]:
+        candidates = (
+            _tool_matcher_candidates(matcher_input)
+            if event_name in _TOOL_EVENT_NAMES
+            else (matcher_input,)
+        )
         return [
             h
             for h in self._handlers
-            if h.event_name == event_name and matches_matcher(h.matcher, matcher_input)
+            if h.event_name == event_name
+            and any(matches_matcher(h.matcher, candidate) for candidate in candidates)
         ]
 
     async def _run_handlers(
@@ -374,13 +555,7 @@ class HooksEngine:
         if not selected:
             return []
 
-        payload = {
-            "session_id": self._session_id,
-            "cwd": self._cwd,
-            "model": self._model,
-            "permission_mode": self._permission_mode,
-            **payload_fields,
-        }
+        payload = {**self._base_payload(), **payload_fields}
         payload_json = json.dumps(payload)
         completions: list[tuple[tuple[int, int], HandlerDecision]] = []
 
@@ -389,13 +564,20 @@ class HooksEngine:
         # this is what keeps an observational hook (index writers, telemetry)
         # off the tool-call critical path.
         sync_selected = [h for h in selected if not h.async_]
+        hook_env_extra = (
+            self._prepare_hook_env_file()
+            if any(h.handler_type == "command" for h in selected)
+            else None
+        )
         for handler in selected:
             if handler.async_:
-                self._start_background(handler, payload_json)
+                self._start_background(handler, payload_json, hook_env_extra)
 
         async def _run_one(handler: Handler) -> None:
             if handler.handler_type == "command":
-                result = await run_command(handler, payload_json, self._cwd)
+                result = await run_command(
+                    handler, payload_json, self._cwd, extra_env=hook_env_extra
+                )
             elif self._prompt_runner is None:
                 completions.append(
                     (
@@ -442,6 +624,8 @@ class HooksEngine:
         }
         _t0 = time.monotonic() if _perf_enabled else 0.0
         await asyncio.gather(*(_run_one(h) for h in sync_selected))
+        if hook_env_extra is not None:
+            self._absorb_hook_env_file()
         if _perf_enabled:
             from loguru import logger as _perf_logger
 
@@ -453,16 +637,30 @@ class HooksEngine:
             )
         return completions
 
-    def _start_background(self, handler: Handler, payload_json: str) -> None:
-        task = asyncio.create_task(self._run_background(handler, payload_json))
+    def _start_background(
+        self,
+        handler: Handler,
+        payload_json: str,
+        hook_env_extra: dict[str, str] | None = None,
+    ) -> None:
+        task = asyncio.create_task(
+            self._run_background(handler, payload_json, hook_env_extra)
+        )
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
 
-    async def _run_background(self, handler: Handler, payload_json: str) -> None:
+    async def _run_background(
+        self,
+        handler: Handler,
+        payload_json: str,
+        hook_env_extra: dict[str, str] | None = None,
+    ) -> None:
         """Run one fire-and-forget hook; failures are logged, never raised."""
         try:
             if handler.handler_type == "command":
-                result = await run_command(handler, payload_json, self._cwd)
+                result = await run_command(
+                    handler, payload_json, self._cwd, extra_env=hook_env_extra
+                )
             elif self._prompt_runner is not None:
                 result = await self._prompt_runner(handler, payload_json)
             else:
@@ -479,6 +677,9 @@ class HooksEngine:
                 exc,
             )
             return
+        finally:
+            if hook_env_extra is not None:
+                self._absorb_hook_env_file()
         if os.environ.get("DEEPCODE_PERF_LOG", "").strip().lower() in {
             "1",
             "true",
@@ -509,7 +710,7 @@ class HooksEngine:
             return
         try:
             await asyncio.wait_for(pending, timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
     async def _dispatch(

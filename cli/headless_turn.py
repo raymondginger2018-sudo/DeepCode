@@ -111,6 +111,7 @@ def run_headless_turn(
                 workspace_path=requested_workspace,
                 agent_preset=options.agent_preset,
                 additional_directories=options.additional_directories,
+                auto_compact_window=options.auto_compact_window,
             )
         else:
             session_id = options.resume_id.strip()

@@ -16,6 +16,7 @@ from core.persistence.serde import (
 class ThreadRepository:
     def __init__(self, connection: sqlite3.Connection) -> None:
         self.connection = connection
+        self._context_window_column: bool | None = None
 
     def add(self, thread: Thread) -> None:
         columns = (
@@ -39,7 +40,7 @@ class ThreadRepository:
             dump_datetime(thread.updated_at),
             dump_datetime(thread.archived_at),
         )
-        if self._has_context_window_column():
+        if self.has_context_window:
             columns += ", context_window"
             values += (thread.context_window,)
         if self._has_access_preset_column():
@@ -59,9 +60,7 @@ class ThreadRepository:
         access_assignment = (
             ", access_preset_override = ?" if self._has_access_preset_column() else ""
         )
-        context_assignment = (
-            ", context_window = ?" if self._has_context_window_column() else ""
-        )
+        context_assignment = ", context_window = ?" if self.has_context_window else ""
         values: tuple[object, ...] = (
             thread.project_id,
             thread.parent_thread_id,
@@ -118,6 +117,13 @@ class ThreadRepository:
         ).fetchall()
         return [self._from_row(row) for row in rows]
 
+    def list_all_for_project(self, project_id: str) -> list[Thread]:
+        rows = self.connection.execute(
+            "SELECT * FROM threads WHERE project_id = ? ORDER BY created_at, id",
+            (project_id,),
+        ).fetchall()
+        return [self._from_row(row) for row in rows]
+
     def list_all(
         self,
         *,
@@ -167,6 +173,19 @@ class ThreadRepository:
             updated_at=load_required_datetime(row["updated_at"]),
             archived_at=load_datetime(row["archived_at"]),
         )
+
+    @property
+    def has_context_window(self) -> bool:
+        """Whether this schema can store a Thread's context window.
+
+        Legacy databases may predate the column; callers that compare a
+        Session-derived projection against the stored row must not treat the
+        absent column as a change on every pass.
+        """
+
+        if self._context_window_column is None:
+            self._context_window_column = self._has_context_window_column()
+        return self._context_window_column
 
     def _has_access_preset_column(self) -> bool:
         return any(

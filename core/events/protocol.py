@@ -192,6 +192,48 @@ class PlanStepStatus(str, Enum):
     COMPLETED = "completed"
 
 
+# Tool names that carry plan state. ``plan`` is the legacy alias some clients
+# and prompts use; every layer (projection, progress nudge, compaction, TUI)
+# must treat both names the same.
+PLAN_TOOL_NAMES = frozenset({"update_plan", "plan"})
+
+# Bounds so a verbose model cannot fill the context window or the UI with a
+# single plan call; the parser is shared by the tool and the event bridge.
+MAX_PLAN_STEPS = 50
+MAX_PLAN_STEP_CHARS = 500
+MAX_PLAN_EXPLANATION_CHARS = 500
+
+_PLAN_STATUS_ALIASES: dict[str, PlanStepStatus] = {
+    "pending": PlanStepStatus.PENDING,
+    "todo": PlanStepStatus.PENDING,
+    "to_do": PlanStepStatus.PENDING,
+    "not_started": PlanStepStatus.PENDING,
+    "waiting": PlanStepStatus.PENDING,
+    "queued": PlanStepStatus.PENDING,
+    "open": PlanStepStatus.PENDING,
+    "backlog": PlanStepStatus.PENDING,
+    "in_progress": PlanStepStatus.IN_PROGRESS,
+    "inprogress": PlanStepStatus.IN_PROGRESS,
+    "active": PlanStepStatus.IN_PROGRESS,
+    "started": PlanStepStatus.IN_PROGRESS,
+    "working": PlanStepStatus.IN_PROGRESS,
+    "current": PlanStepStatus.IN_PROGRESS,
+    "completed": PlanStepStatus.COMPLETED,
+    "complete": PlanStepStatus.COMPLETED,
+    "done": PlanStepStatus.COMPLETED,
+    "finished": PlanStepStatus.COMPLETED,
+    "closed": PlanStepStatus.COMPLETED,
+    "resolved": PlanStepStatus.COMPLETED,
+}
+
+
+def normalize_plan_status(value: Any) -> PlanStepStatus | None:
+    """Map common status spellings (case, hyphens, spaces, aliases) to enum."""
+
+    key = "_".join(str(value or "").strip().lower().replace("-", " ").split())
+    return _PLAN_STATUS_ALIASES.get(key)
+
+
 @dataclass(frozen=True)
 class PlanStep:
     step: str
@@ -211,12 +253,19 @@ def parse_plan_update(arguments: Mapping[str, Any]) -> PlanUpdated:
     """Validate and normalize one ``update_plan`` argument object.
 
     The tool and event bridge share this parser so validation and UI state can
-    never drift apart.
+    never drift apart. An empty list clears the plan; a single call is bounded
+    to ``MAX_PLAN_STEPS`` steps of at most ``MAX_PLAN_STEP_CHARS`` characters.
     """
 
     raw = arguments.get("plan")
-    if not isinstance(raw, list) or not raw:
-        raise ValueError("'plan' must be a non-empty list of {step, status} items.")
+    if not isinstance(raw, list):
+        raise ValueError(
+            "'plan' must be a list of {step, status} items (pass [] to clear the plan)."
+        )
+    if len(raw) > MAX_PLAN_STEPS:
+        raise ValueError(
+            f"'plan' has {len(raw)} steps; at most {MAX_PLAN_STEPS} are allowed."
+        )
 
     steps: list[PlanStep] = []
     in_progress = 0
@@ -229,13 +278,17 @@ def parse_plan_update(arguments: Mapping[str, Any]) -> PlanUpdated:
         status_value = str(item.get("status", "")).strip()
         if not step:
             raise ValueError(f"plan[{index}].step is required.")
-        try:
-            status = PlanStepStatus(status_value)
-        except ValueError as exc:
+        if len(step) > MAX_PLAN_STEP_CHARS:
+            raise ValueError(
+                f"plan[{index}].step is too long ({len(step)} chars; "
+                f"max {MAX_PLAN_STEP_CHARS})."
+            )
+        status = normalize_plan_status(status_value)
+        if status is None:
             allowed = ", ".join(status.value for status in PlanStepStatus)
             raise ValueError(
                 f"plan[{index}].status must be one of {allowed} (got {status_value!r})."
-            ) from exc
+            )
         if status is PlanStepStatus.IN_PROGRESS:
             in_progress += 1
         steps.append(PlanStep(step=step, status=status))
@@ -243,8 +296,10 @@ def parse_plan_update(arguments: Mapping[str, Any]) -> PlanUpdated:
     if in_progress > 1:
         raise ValueError("at most one step may be in_progress at a time.")
 
-    explanation = str(arguments.get("explanation") or "").strip() or None
-    return PlanUpdated(plan=tuple(steps), explanation=explanation)
+    explanation = str(arguments.get("explanation") or "").strip()
+    if len(explanation) > MAX_PLAN_EXPLANATION_CHARS:
+        explanation = explanation[:MAX_PLAN_EXPLANATION_CHARS].rstrip()
+    return PlanUpdated(plan=tuple(steps), explanation=explanation or None)
 
 
 class ToolActivityKind(str, Enum):

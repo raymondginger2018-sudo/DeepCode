@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 
-from core.domain.skill_selection import SkillSelection
+from core.domain.skill_selection import MAX_SELECTED_SKILLS, SkillSelection
 
 _MAX_PROVIDER_HANDLE_BYTES = 2_048
 
@@ -413,6 +413,7 @@ class SkillResolutionError(SkillError):
 
 
 __all__ = [
+    "MAX_SELECTED_SKILLS",
     "LOCAL_SKILL_AUTHORITY",
     "MUTABLE_SKILL_SCOPES",
     "SKILL_MAIN_RESOURCE",

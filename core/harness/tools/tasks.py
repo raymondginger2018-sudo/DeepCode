@@ -118,7 +118,12 @@ class TaskGetTool(Tool):
 
     @property
     def description(self) -> str:
-        return "Retrieve one task from the workspace task board by id."
+        return (
+            "Retrieve one task from the workspace task board by id. Use when "
+            "you need the full description, owner, status or blockers for a "
+            "task you already found via task_list or task_create; call "
+            "task_list first if you do not know the id."
+        )
 
     @property
     def read_only(self) -> bool:

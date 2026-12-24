@@ -85,6 +85,13 @@ class McpToolAdapter(Tool):
         return self._parameters
 
     @property
+    def deferred(self) -> bool:
+        # MCP schemas are workflow-specific and often numerous; announcing the
+        # names only keeps the fixed prompt small. ``tool_search`` loads a
+        # schema on demand and keeps it visible for the rest of the session.
+        return True
+
+    @property
     def read_only(self) -> bool:
         # MCP annotations are hints, not grants. Unknown is deliberately
         # mutating so default/writes policies fail toward confirmation.
@@ -150,24 +157,58 @@ class McpToolAdapter(Tool):
         )
 
 
+def _render_content_block(block: Any) -> str:
+    """Serialize one MCP content block to plain text for framing."""
+    if isinstance(block, str):
+        return block
+    text = getattr(block, "text", None)
+    if isinstance(text, str):
+        return text
+    dump = getattr(block, "model_dump", None)
+    if callable(dump):
+        value = dump(mode="json", by_alias=True)
+    elif isinstance(block, dict):
+        value = block
+    else:
+        value = str(block)
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+
+
+def _frame_untrusted_payload(payload: Any) -> str:
+    """Wrap an untrusted MCP payload (already serialized or raw) once."""
+    # Imported here, not at module scope: ``core.mcp.tools`` is imported while
+    # ``core.config`` is still initializing, and importing the harness package
+    # at that point re-enters it before ``core.skills`` can resolve.
+    from core.harness.untrusted import frame_untrusted
+
+    if isinstance(payload, str):
+        body = payload
+    else:
+        body = json.dumps(payload, ensure_ascii=False, indent=2)
+    return frame_untrusted(body)
+
+
 def _result_text(result: Any) -> str:
+    """Render MCP content behind the untrusted-data boundary.
+
+    A tool result is text a remote server produced, so it must not be able to
+    forge instructions or close the boundary it sits in. Every content block
+    and any structured payload are serialized uniformly and the whole payload
+    is escaped and framed once, with the restrict clause stated outside it.
+    """
     parts: list[str] = []
     for block in getattr(result, "content", ()):
-        text = getattr(block, "text", None)
-        if isinstance(text, str):
-            parts.append(text)
-            continue
-        dump = getattr(block, "model_dump", None)
-        value = dump(mode="json", by_alias=True) if callable(dump) else str(block)
-        parts.append(
-            json.dumps(value, ensure_ascii=False)
-            if not isinstance(value, str)
-            else value
-        )
+        rendered = _render_content_block(block)
+        if rendered:
+            parts.append(rendered)
     structured = getattr(result, "structuredContent", None)
-    if structured is not None and not parts:
+    if structured is not None:
         parts.append(json.dumps(structured, ensure_ascii=False, sort_keys=True))
-    return "\n".join(part for part in parts if part) or "(no output)"
+    payload = "\n".join(part for part in parts if part)
+    if not payload.strip():
+        return "(no output)"
+    framed = _frame_untrusted_payload(payload)
+    return framed or "(no output)"
 
 
 def _log_call(
@@ -244,7 +285,9 @@ class McpListResourcesTool(Tool):
                 metadata={"resources": []},
             )
         return ToolResult(
-            json.dumps(resources, ensure_ascii=False, indent=2),
+            _frame_untrusted_payload(
+                json.dumps(resources, ensure_ascii=False, indent=2)
+            ),
             metadata={"resources": resources},
         )
 
@@ -310,7 +353,9 @@ class McpReadResourceTool(Tool):
                 metadata=result,
             )
         return ToolResult(
-            json.dumps(result, ensure_ascii=False, indent=2),
+            _frame_untrusted_payload(
+                json.dumps(result, ensure_ascii=False, indent=2)
+            ),
             metadata=result if isinstance(result, dict) else {},
         )
 

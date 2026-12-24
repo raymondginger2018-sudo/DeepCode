@@ -196,9 +196,7 @@ def main() -> int:
     command.append(str(REPOSITORY_ROOT / "app_server" / "__main__.py"))
     DIST_ROOT.mkdir(parents=True, exist_ok=True)
     subprocess.run(command, cwd=REPOSITORY_ROOT, check=True)
-    binary = APP_SERVER_ROOT / (
-        f"{name}.exe" if target.endswith("windows-msvc") else name
-    )
+    binary = APP_SERVER_ROOT / (f"{name}.exe" if os.name == "nt" else name)
     if not binary.is_file():
         raise RuntimeError(f"PyInstaller did not produce {binary}")
     _verify_bundle(binary)

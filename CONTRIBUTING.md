@@ -75,10 +75,9 @@ npm run typecheck
 npm run check:protocol
 ```
 
-`npm run test:web` runs the browser tests against a real local service; see
-[Working with CI](docs/CI.md) for that and for the Windows-only checks. A pull
-request that changes only Markdown, `docs/`, `assets/` or `website/` skips the
-runtime tests.
+See [Working with CI](docs/CI.md) for the Windows-only checks. A pull request
+that changes only Markdown, `docs/`, `assets/` or `website/` skips the runtime
+tests.
 
 ## Pull request guidelines
 

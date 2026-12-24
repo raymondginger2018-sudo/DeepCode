@@ -51,10 +51,16 @@ from pathlib import Path
 __all__ = [
     "FULL_ENV_ENV_VAR",
     "SCRUB_ENV_VAR",
+    "SECRET_VALUE_PATTERNS",
     "SENSITIVE_ENV_PATTERN",
     "child_env",
+    "credential_paths_from_env",
     "env_scrub_requested",
     "full_env_requested",
+    "is_secret_env",
+    "is_secret_env_value",
+    "keep_target_env_names",
+    "log_scrubbed_env",
     "scrubbed_parent_env",
 ]
 
@@ -64,6 +70,111 @@ __all__ = [
 SENSITIVE_ENV_PATTERN = re.compile(
     r"KEY|PASSWORD|SECRET|TOKEN|CREDENTIAL|(?<!SSH_)AUTH(?!OR(?:_|$))", re.IGNORECASE
 )
+
+# Value shapes that are credentials regardless of the variable's name. A
+# secret pasted into a harmless-looking name (``FOO=sk-...``) must not leak
+# into child environments or logs (CodeMender ``IsSecretEnvValue``).
+SECRET_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"^[a-z][a-z0-9+.-]*://[^/\s:@]+:[^/\s@]+@", re.IGNORECASE),
+    re.compile(r"^(?:AKIA|ASIA)[0-9A-Z]{16}$"),
+    re.compile(r"^AIza[0-9A-Za-z_-]{35}$"),
+    re.compile(r"^sk-[A-Za-z0-9_-]{16,}$"),
+    re.compile(r"^gh[pousr]_[A-Za-z0-9_]{20,}$"),
+    re.compile(r"^xox[baprs]-[A-Za-z0-9-]{10,}$"),
+    re.compile(r"^eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\."),
+)
+
+# Explicit opt-in to forward a credential-shaped variable anyway, matching
+# CodeMender's CM_KEEP_TARGET_ENV escape hatch: a comma-separated allow list.
+_KEEP_ENV_VAR = "DEEPCODE_KEEP_TARGET_ENV"
+
+# Variables that name credential files/directories rather than holding a
+# secret in their value (CodeMender appendEnvCredentialPathDenies).
+_CREDENTIAL_PATH_ENV_NAMES = frozenset(
+    {
+        "KUBECONFIG",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AWS_CONFIG_FILE",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "CLOUDSDK_CONFIG",
+        "DOCKER_CONFIG",
+        "REGISTRY_AUTH_FILE",
+        "NETRC",
+        "PIP_CONFIG_FILE",
+        "NPM_CONFIG_USERCONFIG",
+        "CARGO_HOME",
+        "SBT_CREDENTIALS",
+        "MAVEN_USER_HOME",
+        "HISTFILE",
+        "PGPASSFILE",
+        "GNUPGHOME",
+    }
+)
+
+
+def keep_target_env_names() -> frozenset[str]:
+    raw = os.environ.get(_KEEP_ENV_VAR, "")
+    return frozenset(name.strip() for name in raw.split(",") if name.strip())
+
+
+def is_secret_env_value(value: str) -> bool:
+    """True when ``value`` looks like a credential regardless of its name."""
+
+    text = str(value or "").strip()
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in SECRET_VALUE_PATTERNS)
+
+
+def is_secret_env(name: str, value: str | None = None) -> bool:
+    """True when a variable is credential-shaped by name or by value."""
+
+    if SENSITIVE_ENV_PATTERN.search(str(name)):
+        return True
+    return value is not None and is_secret_env_value(value)
+
+
+def credential_paths_from_env(env: dict[str, str] | None = None) -> tuple[str, ...]:
+    """Directories named by credential-bearing environment variables.
+
+    ``AWS_SHARED_CREDENTIALS_FILE``, ``GOOGLE_APPLICATION_CREDENTIALS``,
+    ``DOCKER_CONFIG``, ``KUBECONFIG`` ... point at credential files or folders.
+    A sandboxed child should be denied them along with the fixed home stores.
+    Returns the containing directory of each existing file, or the directory
+    itself when the variable names one.
+    """
+
+    source = env if env is not None else os.environ
+    found: list[str] = []
+    for name, value in source.items():
+        if name.upper() not in _CREDENTIAL_PATH_ENV_NAMES and not SENSITIVE_ENV_PATTERN.search(name):
+            continue
+        raw = str(value or "").strip()
+        if not raw or "://" in raw:
+            continue
+        candidate = Path(raw).expanduser()
+        try:
+            if candidate.is_dir():
+                found.append(os.path.abspath(str(candidate)))
+            elif candidate.is_file():
+                found.append(os.path.abspath(str(candidate.parent)))
+        except OSError:
+            continue
+    return tuple(dict.fromkeys(found))
+
+
+def log_scrubbed_env(env: dict[str, str]) -> dict[str, str]:
+    """A key-only summary of an environment, safe to log.
+
+    Secret-named or secret-valued entries are replaced by ``<redacted>`` so a
+    debug log cannot become a credential dump.
+    """
+
+    summary: dict[str, str] = {}
+    for name, value in env.items():
+        summary[name] = "<redacted>" if is_secret_env(name, value) else value
+    return summary
 
 # Opt-out: give a child the untouched parent environment.
 FULL_ENV_ENV_VAR = "DEEPCODE_BASH_FULL_ENV"
@@ -123,16 +234,19 @@ def scrubbed_parent_env(
     ambient environment unchanged and merges ``extra_env`` on top.
     """
 
+    keep = keep_target_env_names()
     if force_full or full_env_requested():
         env: dict[str, str] = dict(os.environ)
     else:
         env = {
             key: value
             for key, value in os.environ.items()
-            if not SENSITIVE_ENV_PATTERN.search(key)
+            if key in keep or not is_secret_env(key, value)
         }
         _drop_deepcode_own(env)
     if extra_env:
+        # An explicit forward through ``extra_env`` is deliberate (the caller
+        # names the variable it needs), so it merges after the scrub.
         env.update(extra_env)
     return env
 

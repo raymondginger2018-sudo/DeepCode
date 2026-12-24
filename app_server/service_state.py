@@ -61,6 +61,31 @@ def identity_proof(token: str, instance_id: str, challenge: str) -> str:
     ).hexdigest()
 
 
+def recorded_session_store(files: ServiceFiles) -> Path | None:
+    """The Session directory the running service recorded at startup, if any.
+
+    Clients need the canonical store path to attach; reading the small layout
+    record avoids forcing a full ``diagnostics/read`` snapshot (and its SQLite
+    integrity scan) onto every CLI connection.
+    """
+    layout = files.directory / "state-layout.json"
+    try:
+        value = json.loads(_read(layout))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(value, dict)
+        or value.get("schemaVersion") != 1
+        or value.get("database") != str(files.database)
+    ):
+        return None
+    sessions = value.get("sessions")
+    if not isinstance(sessions, str) or not sessions:
+        return None
+    path = Path(sessions)
+    return path if path.is_absolute() else None
+
+
 @dataclass(frozen=True)
 class ServiceRecord:
     instance_id: str

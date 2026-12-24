@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import tempfile
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -23,6 +25,23 @@ _TASKS_SUBDIR = ".deepcode"
 _TASKS_FILE = "tasks.json"
 _STATUSES = ("pending", "in_progress", "completed")
 _DELETED = "deleted"
+
+# One lock per workspace file, shared by every TaskStore instance in the
+# process so concurrent stores never overwrite each other's board. A plain
+# threading lock keeps the short reload/apply/save section atomic without
+# binding to one event loop.
+_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _workspace_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve())
+    with _LOCKS_GUARD:
+        lock = _LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LOCKS[key] = lock
+        return lock
 
 
 @dataclass(slots=True)
@@ -53,14 +72,17 @@ class TaskStore:
         return self._path
 
     def _load(self) -> None:
-        if self._loaded:
-            return
+        """Reload the board from disk (caller holds the workspace lock)."""
         self._loaded = True
+        self._tasks = {}
+        self._next_id = 1
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
+            self._next_id = self._max_numeric_id() + 1
             return
         if not isinstance(raw, dict):
+            self._next_id = self._max_numeric_id() + 1
             return
         tasks = raw.get("tasks")
         if isinstance(tasks, list):
@@ -127,11 +149,23 @@ class TaskStore:
                 )
             ],
         }
-        temporary = self._path.with_name(self._path.name + ".tmp")
-        temporary.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+        # Unique temp per write: two stores/tasks writing concurrently must
+        # not clobber a shared "tasks.json.tmp" before the atomic replace.
+        fd, temporary = tempfile.mkstemp(
+            prefix=self._path.name + ".",
+            suffix=".tmp",
+            dir=str(self._path.parent),
         )
-        os.replace(temporary, self._path)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps(payload, ensure_ascii=False, indent=2))
+            os.replace(temporary, self._path)
+        except BaseException:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            raise
 
     async def create(
         self,
@@ -142,27 +176,40 @@ class TaskStore:
         metadata: dict[str, Any] | None = None,
     ) -> Task:
         async with self._lock:
-            self._load()
-            task_id = str(self._next_id)
-            self._next_id += 1
-            task = Task(
-                id=task_id,
-                subject=subject.strip(),
-                description=description.strip(),
-                active_form=active_form.strip(),
-                metadata=dict(metadata or {}),
-            )
-            self._tasks[task_id] = task
-            self._save()
-            return task
+            with _workspace_lock(self._path):
+                self._load()
+                task_id = str(self._next_id)
+                self._next_id += 1
+                task = Task(
+                    id=task_id,
+                    subject=subject.strip(),
+                    description=description.strip(),
+                    active_form=active_form.strip(),
+                    metadata=dict(metadata or {}),
+                )
+                self._tasks[task_id] = task
+                self._save()
+                return task
 
     async def get(self, task_id: str) -> Task | None:
         async with self._lock:
-            self._load()
-            return self._tasks.get(str(task_id))
+            with _workspace_lock(self._path):
+                self._load()
+                return self._tasks.get(str(task_id))
 
     async def list(self) -> list[Task]:
         async with self._lock:
+            with _workspace_lock(self._path):
+                self._load()
+                return sorted(
+                    self._tasks.values(),
+                    key=lambda value: (len(value.id), value.id),
+                )
+
+    def list_nowait(self) -> list[Task]:
+        """Read the board without the async lock (for read-only RPC views)."""
+
+        with _workspace_lock(self._path):
             self._load()
             return sorted(
                 self._tasks.values(),
@@ -173,72 +220,73 @@ class TaskStore:
         self, task_id: str, **changes: Any
     ) -> tuple[Task | None, list[str]]:
         async with self._lock:
-            self._load()
-            task = self._tasks.get(str(task_id))
-            if task is None:
-                return None, []
+            with _workspace_lock(self._path):
+                self._load()
+                task = self._tasks.get(str(task_id))
+                if task is None:
+                    return None, []
 
-            updated: list[str] = []
-            status = changes.get("status")
-            if status is not None:
-                status = str(status)
-                if status == _DELETED:
-                    del self._tasks[task.id]
-                    for other in self._tasks.values():
-                        other.blocks = [
-                            value for value in other.blocks if value != task.id
-                        ]
-                        other.blocked_by = [
-                            value for value in other.blocked_by if value != task.id
-                        ]
-                    self._save()
-                    return None, ["deleted"]
-                if status not in _STATUSES:
-                    raise ValueError(f"invalid task status: {status!r}")
-                if task.status != status:
-                    task.status = status
-                    updated.append("status")
+                updated: list[str] = []
+                status = changes.get("status")
+                if status is not None:
+                    status = str(status)
+                    if status == _DELETED:
+                        del self._tasks[task.id]
+                        for other in self._tasks.values():
+                            other.blocks = [
+                                value for value in other.blocks if value != task.id
+                            ]
+                            other.blocked_by = [
+                                value for value in other.blocked_by if value != task.id
+                            ]
+                        self._save()
+                        return None, ["deleted"]
+                    if status not in _STATUSES:
+                        raise ValueError(f"invalid task status: {status!r}")
+                    if task.status != status:
+                        task.status = status
+                        updated.append("status")
 
-            for field_name in ("subject", "description", "active_form", "owner"):
-                value = changes.get(field_name)
-                if value is None:
-                    continue
-                text = str(value).strip()
-                if getattr(task, field_name) != text:
-                    setattr(task, field_name, text)
-                    updated.append(field_name)
-
-            metadata = changes.get("metadata")
-            if isinstance(metadata, dict):
-                for key, value in metadata.items():
+                for field_name in ("subject", "description", "active_form", "owner"):
+                    value = changes.get(field_name)
                     if value is None:
-                        if key in task.metadata:
-                            del task.metadata[key]
+                        continue
+                    text = str(value).strip()
+                    if getattr(task, field_name) != text:
+                        setattr(task, field_name, text)
+                        updated.append(field_name)
+
+                metadata = changes.get("metadata")
+                if isinstance(metadata, dict):
+                    for key, value in metadata.items():
+                        if value is None:
+                            if key in task.metadata:
+                                del task.metadata[key]
+                                if "metadata" not in updated:
+                                    updated.append("metadata")
+                        elif task.metadata.get(key) != value:
+                            task.metadata[key] = value
                             if "metadata" not in updated:
                                 updated.append("metadata")
-                    elif task.metadata.get(key) != value:
-                        task.metadata[key] = value
-                        if "metadata" not in updated:
-                            updated.append("metadata")
 
-            for field_name, target in (
-                ("add_blocks", "blocks"),
-                ("add_blocked_by", "blocked_by"),
-            ):
-                values = changes.get(field_name)
-                if not isinstance(values, list):
-                    continue
-                current = getattr(task, target)
-                for value in values:
-                    value = str(value)
-                    if value and value not in current:
-                        current.append(value)
-                        if field_name not in updated:
-                            updated.append(field_name)
+                for field_name, target in (
+                    ("add_blocks", "blocks"),
+                    ("add_blocked_by", "blocked_by"),
+                ):
+                    values = changes.get(field_name)
+                    if not isinstance(values, list):
+                        continue
+                    current = getattr(task, target)
+                    for value in values:
+                        value = str(value)
+                        if value and value not in current:
+                            current.append(value)
+                            if field_name not in updated:
+                                updated.append(field_name)
 
-            if updated:
-                self._save()
-            return task, updated
+                if updated:
+                    self._save()
+                return task, updated
 
 
 __all__ = ["Task", "TaskStore"]

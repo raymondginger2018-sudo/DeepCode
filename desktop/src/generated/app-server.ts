@@ -128,6 +128,8 @@ export interface MethodParams {
   "plugins/marketplace/remove"?: MarketplaceRemoveParams;
   "hooks/list": ProjectReadParams;
   "hooks/approve": HookApproveParams;
+  "hooks/upsert": HooksUpsertParams;
+  "hooks/remove": HooksRemoveParams;
   "mcp/list": OptionalProjectParams;
   "mcp/upsert": McpUpsertParams;
   "mcp/remove": McpRemoveParams;
@@ -135,10 +137,14 @@ export interface MethodParams {
   "mcp/preset/add": McpPresetAddParams;
   "mcp/set-enabled": McpSetEnabledParams;
   "mcp/probe": McpIdentityParams;
+  "mcp/describe": McpIdentityParams;
+  "mcp/prompt/get": McpPromptGetParams;
+  "mcp/resource/read": McpResourceReadParams;
   "mcp/oauth/start": McpOAuthStartParams;
   "mcp/oauth/cancel": McpIdentityParams;
   "mcp/oauth/logout": McpIdentityParams;
   "diagnostics/read": OptionalProjectParams;
+  "sandbox/status": OptionalProjectParams;
   "automation/list": AutomationListParams;
   "automation/create": AutomationCreateParams;
   "automation/update": AutomationUpdateParams;
@@ -216,6 +222,14 @@ export interface MethodParams {
   "process/adjust-timeout": ProcessAdjustTimeoutParams;
   "process/background"?: ProcessBackgroundParams;
   "permission/grant": PermissionGrantParams;
+  "tasks/list": ThreadReadParams;
+  "agents/list": ThreadReadParams;
+  "memory/list": ThreadReadParams;
+  "memory/read": MemoryReadParams;
+  "memory/write": MemoryWriteParams;
+  "workflow/runs/list": WorkflowRunsListParams;
+  "process/background-list": ThreadReadParams;
+  "thread/additional-directories/add": ThreadAdditionalDirectoriesParams;
 }
 export interface InitializeParams {
   protocolVersion: "1.0";
@@ -389,6 +403,55 @@ export interface HookApproveParams {
   projectId: string;
   digest: string;
 }
+export interface HooksUpsertParams {
+  projectId?: string;
+  threadId?: string;
+  scope?: "user" | "project";
+  event:
+    | "PreToolUse"
+    | "PermissionRequest"
+    | "PostToolUse"
+    | "PreCompact"
+    | "PostCompact"
+    | "SessionStart"
+    | "SessionEnd"
+    | "UserPromptSubmit"
+    | "SubagentStart"
+    | "SubagentStop"
+    | "Notification"
+    | "Stop";
+  matcher?: string;
+  handler: HookHandlerDefinition;
+  index?: number;
+}
+export interface HookHandlerDefinition {
+  type?: "command" | "prompt" | "agent";
+  command?: string;
+  prompt?: string;
+  timeout?: number;
+  async?: boolean;
+  priority?: number;
+  statusMessage?: string;
+}
+export interface HooksRemoveParams {
+  projectId?: string;
+  threadId?: string;
+  scope?: "user" | "project";
+  event:
+    | "PreToolUse"
+    | "PermissionRequest"
+    | "PostToolUse"
+    | "PreCompact"
+    | "PostCompact"
+    | "SessionStart"
+    | "SessionEnd"
+    | "UserPromptSubmit"
+    | "SubagentStart"
+    | "SubagentStop"
+    | "Notification"
+    | "Stop";
+  index: number;
+}
 export interface McpUpsertParams {
   projectId?: string;
   scope: ConfigScope;
@@ -413,6 +476,19 @@ export interface McpSetEnabledParams {
 export interface McpIdentityParams {
   projectId?: string;
   name: string;
+}
+export interface McpPromptGetParams {
+  projectId?: string;
+  name: string;
+  prompt: string;
+  arguments?: {
+    [k: string]: string;
+  };
+}
+export interface McpResourceReadParams {
+  projectId?: string;
+  name: string;
+  uri: string;
 }
 export interface McpOAuthStartParams {
   projectId?: string;
@@ -470,6 +546,10 @@ export interface ThreadStartParams {
   workspacePath?: string;
   parentThreadId?: string;
   agentPreset?: string;
+  /**
+   * Optional model-sampling cap for every Turn in this Session.
+   */
+  maxIterations?: number | null;
 }
 export interface ThreadListParams {
   projectId?: string;
@@ -920,6 +1000,24 @@ export interface PermissionGrantParams {
   pattern: string;
   action?: "allow" | "ask" | "deny";
 }
+export interface MemoryReadParams {
+  threadId: string;
+  name: string;
+}
+export interface MemoryWriteParams {
+  threadId: string;
+  name: string;
+  text: string;
+  append?: boolean;
+}
+export interface WorkflowRunsListParams {
+  threadId: string;
+  limit?: number;
+}
+export interface ThreadAdditionalDirectoriesParams {
+  threadId: string;
+  directory: string;
+}
 export interface MethodResults {
   initialize: InitializeResult;
   shutdown: {
@@ -995,6 +1093,8 @@ export interface MethodResults {
   };
   "hooks/list": HookCatalogResult;
   "hooks/approve": HookCatalogResult;
+  "hooks/upsert": HookCatalogResult;
+  "hooks/remove": HookCatalogResult;
   "mcp/list": McpInventory;
   "mcp/upsert": McpInventory;
   "mcp/remove": McpInventory;
@@ -1002,6 +1102,9 @@ export interface MethodResults {
   "mcp/preset/add": McpInventory;
   "mcp/set-enabled": McpInventory;
   "mcp/probe": McpProbeResult;
+  "mcp/describe": McpDescribeResult;
+  "mcp/prompt/get": McpPromptResult;
+  "mcp/resource/read": McpResourceResult;
   "mcp/oauth/start": McpOAuthFlow;
   "mcp/oauth/cancel": {
     cancelled: boolean;
@@ -1011,6 +1114,9 @@ export interface MethodResults {
   };
   "diagnostics/read": {
     diagnostics: DiagnosticsSnapshot;
+  };
+  "sandbox/status": {
+    sandbox: SandboxStatus;
   };
   "automation/list": {
     automations: Automation[];
@@ -1182,6 +1288,42 @@ export interface MethodResults {
   "provider/logout": ProviderLogoutResult;
   "dictation/status": DictationStatusResult;
   "dictation/transcribe": DictationTranscribeResult;
+  "tasks/list": {
+    tasks: JsonObject[];
+    path: string;
+  };
+  "agents/list": {
+    definitions: JsonObject[];
+    runs: JsonObject[];
+  };
+  "memory/list": {
+    index: string;
+    files: {
+      name: string;
+      size: number;
+    }[];
+    path: string;
+  };
+  "memory/read": {
+    name: string;
+    status: string;
+    text: string;
+    reason: string;
+  };
+  "memory/write": {
+    name: string;
+    size: number;
+  };
+  "workflow/runs/list": {
+    runs: JsonObject[];
+  };
+  "process/background-list": {
+    shells: JsonObject[];
+  };
+  "thread/additional-directories/add": {
+    thread: Thread;
+    additionalDirectories: string[];
+  };
 }
 export interface InitializeResult {
   protocolVersion: "1.0";
@@ -1599,6 +1741,7 @@ export interface HookInfo {
   sourcePath: string;
   displayOrder: number;
   statusMessage: string | null;
+  groupIndex: number;
 }
 /**
  * Whether the project's own hooks run on the next Turn. status is none when the project declares no runnable hooks, approved when digest is the approved one, else unapproved (new or changed since approval).
@@ -1687,6 +1830,49 @@ export interface McpProbeResult {
   elapsedSeconds: number;
   error: string | null;
 }
+export interface McpDescribeResult {
+  serverId: string;
+  name: string;
+  ok: boolean;
+  prompts: {
+    name?: string;
+    description?: string | null;
+    arguments?: {
+      name?: string;
+      description?: string | null;
+      required?: boolean;
+    }[];
+  }[];
+  resources: {
+    uri?: string;
+    name?: string | null;
+    description?: string | null;
+    mimeType?: string | null;
+  }[];
+  truncated: boolean;
+  error: string | null;
+}
+export interface McpPromptResult {
+  serverId: string;
+  name: string;
+  prompt: string;
+  ok: boolean;
+  description: string | null;
+  messages: {
+    [k: string]: unknown;
+  }[];
+  error: string | null;
+}
+export interface McpResourceResult {
+  serverId: string;
+  name: string;
+  uri: string;
+  ok: boolean;
+  contents: {
+    [k: string]: unknown;
+  }[];
+  error: string | null;
+}
 export interface McpOAuthFlow {
   flowId: string;
   serverId: string;
@@ -1724,6 +1910,18 @@ export interface DiagnosticsCheck {
   id: string;
   label: string;
   status: "ok" | "warning" | "error";
+  detail: string;
+}
+/**
+ * Live health of the command sandbox for status surfaces.
+ */
+export interface SandboxStatus {
+  state: "ok" | "limited" | "degraded" | "off";
+  enabled: boolean;
+  backend: string;
+  backendDescription: string;
+  writeFence: boolean;
+  strictWriteFence: boolean;
   detail: string;
 }
 export interface Automation {

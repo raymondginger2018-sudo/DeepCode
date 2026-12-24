@@ -70,9 +70,25 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 from core.agent_runtime.runtime import empty_tool_result_message
+
+# Tool results reach the runner wrapped in the untrusted frame
+# (core.harness.untrusted.frame_tool_result); the predicates below classify the
+# payload, so strip that frame before looking at the first word.
+_TOOL_RESULT_FRAME_OPEN = re.compile(
+    r"^<<<BEGIN_TOOL_RESULT>>>(?: \[[^\n]*\])?\n"
+)
+_TOOL_RESULT_FRAME_CLOSE = re.compile(r"\n<<<END_TOOL_RESULT>>>$")
+
+
+def _unframed_result(text: str) -> str:
+    value = str(text or "").strip()
+    value = _TOOL_RESULT_FRAME_OPEN.sub("", value, count=1)
+    value = _TOOL_RESULT_FRAME_CLOSE.sub("", value, count=1)
+    return value
 
 DEFAULT_NO_PROGRESS_THRESHOLD = 3
 # The enforced layer trips at five consecutive results that added nothing —
@@ -313,10 +329,11 @@ class UselessStreakTracker:
         text = result if isinstance(result, str) else _canonicalize(result)
         fingerprint = _fingerprint(text)
         key = (tool_name, fingerprint)
+        inner = _unframed_result(text)
         useless = (
-            text.startswith("Error")
-            or not text.strip()
-            or text.strip() == empty_tool_result_message(tool_name)
+            inner.startswith("Error")
+            or not inner.strip()
+            or inner.strip() == empty_tool_result_message(tool_name)
             or key in self._seen
         )
         self._seen.add(key)

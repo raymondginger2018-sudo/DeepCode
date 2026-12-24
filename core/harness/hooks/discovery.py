@@ -88,6 +88,13 @@ class Handler:
     # Workspace-supplied config from an untrusted project: discovered so callers
     # can show what the workspace is asking for, never dispatched by the engine.
     blocked: bool = False
+    # Position of this handler's matcher-group inside its event array. Editing
+    # APIs (``hooks/upsert``/``hooks/remove``) address groups by this index.
+    group_index: int = 0
+    # Position of this handler inside its matcher-group's ``hooks`` array, so
+    # a Claude-style multi-handler group can be edited without dropping its
+    # sibling handlers.
+    handler_index: int = 0
 
 
 @dataclass(slots=True)
@@ -205,7 +212,7 @@ def discover_hooks(
                     f"{', '.join(HOOK_EVENT_NAMES)})"
                 )
                 continue
-            for group in groups:
+            for group_index, group in enumerate(groups):
                 before = len(handlers)
                 order = _append_group(
                     handlers,
@@ -216,6 +223,7 @@ def discover_hooks(
                     path,
                     order,
                     blocked=blocked,
+                    group_index=group_index,
                 )
                 if blocked and len(handlers) > before and not blocked_reported:
                     blocked_reported = True
@@ -288,6 +296,7 @@ def _append_group(
     path: Path,
     order: int,
     blocked: bool = False,
+    group_index: int = 0,
 ) -> int:
     """Append every command handler in one matcher-group; return the next order."""
     if not isinstance(group, dict):
@@ -302,11 +311,19 @@ def _append_group(
         if err is not None:
             warnings.append(f"invalid matcher {matcher!r} in {path}: {err}")
             return order
-    for handler in group.get("hooks", []) or []:
+    raw_handlers = group.get("hooks", []) or []
+    if not isinstance(raw_handlers, list):
+        warnings.append(f"skipping non-array hook handlers for {event_name} in {path}")
+        return order
+    for handler_index, handler in enumerate(raw_handlers):
         if not isinstance(handler, dict):
             continue
         htype = handler.get("type", "command")
-        if htype not in {"command", "prompt", "agent"}:
+        if not isinstance(htype, str) or htype not in {
+            "command",
+            "prompt",
+            "agent",
+        }:
             warnings.append(f"skipping {htype!r} hook in {path}: unsupported hook type")
             continue
         is_async = bool(handler.get("async"))
@@ -361,6 +378,8 @@ def _append_group(
                 else None,
                 async_=is_async,
                 blocked=blocked,
+                group_index=group_index,
+                handler_index=handler_index,
             )
         )
         order += 1

@@ -463,8 +463,15 @@ class RunStepsTool(Tool):
     between the two entry points.
     """
 
-    def __init__(self, bash: Any, *, fusion: StepFusion | None = None):
+    def __init__(
+        self,
+        bash: Any,
+        *,
+        fusion: StepFusion | None = None,
+        pre_step_hook: Callable[[str, dict[str, Any]], Awaitable[Any]] | None = None,
+    ):
         self._bash = bash
+        self._pre_step_hook = pre_step_hook
         self._fusion = fusion or StepFusion(self._dispatch)
 
     @property
@@ -475,11 +482,14 @@ class RunStepsTool(Tool):
     def description(self) -> str:
         return (
             "Run a fixed sequence of shell commands in one call, in order, and "
-            "return each step's exit code and output. Use it when the next few "
-            "commands are already known (build, then test, then lint) to avoid "
-            "a round trip per command. Every step is screened exactly like the "
-            "bash tool; a blocked step stops the sequence. Set stop_on_error to "
-            "false only to collect independent results."
+            "return each step's exit code and output. Use this instead of "
+            "emitting several bash calls in one message whenever the next few "
+            "commands are already known (build, then test, then lint) — one "
+            "call avoids a round trip per command. Use bash only for a single "
+            "command whose output you must see before choosing the next one. "
+            "Every step is screened exactly like the bash tool; a blocked step "
+            "stops the sequence. Set stop_on_error to false only to collect "
+            "independent results."
         )
 
     @property
@@ -519,6 +529,31 @@ class RunStepsTool(Tool):
         return bash is self._bash
 
     async def _dispatch(self, command: str, timeout_s: int | None) -> Any:
+        # Fused steps must pass the same PreToolUse gate as a direct bash call
+        # (Claude hooks with a ``Bash`` matcher and role_guard both key off it).
+        if self._pre_step_hook is not None:
+            pre = await self._pre_step_hook("bash", {"command": command})
+            if pre is not None:
+                if getattr(pre, "block", False):
+                    reason = getattr(pre, "block_reason", None) or "blocked by hook"
+                    return ToolResult(
+                        f"Error: blocked by PreToolUse hook: {reason}",
+                        is_error=True,
+                    )
+                if getattr(pre, "ask", False):
+                    reason = (
+                        getattr(pre, "ask_reason", None)
+                        or "approval required by PreToolUse hook"
+                    )
+                    return ToolResult(
+                        f"Error: blocked by PreToolUse hook: {reason}",
+                        is_error=True,
+                    )
+                updated = getattr(pre, "updated_input", None)
+                if isinstance(updated, dict) and isinstance(
+                    updated.get("command"), str
+                ):
+                    command = updated["command"]
         kwargs: dict[str, Any] = {"command": command}
         if timeout_s is not None:
             kwargs["timeout"] = timeout_s
@@ -547,6 +582,21 @@ class RunStepsTool(Tool):
                 "total_steps": len(outcome.steps),
                 "exit_codes": [
                     step.exit_code for step in outcome.steps if not step.skipped
+                ],
+                # Per-step evidence for the runner's missing-toolchain guard:
+                # a fused report hides which command produced the error and
+                # what that step's own exit status was.
+                "step_results": [
+                    {
+                        "index": step.index,
+                        "command": step.command,
+                        "label": step.label,
+                        "exit_code": step.exit_code,
+                        "is_error": step.is_error,
+                        "skipped": step.skipped,
+                        "output": step.output,
+                    }
+                    for step in outcome.steps
                 ],
             },
         )

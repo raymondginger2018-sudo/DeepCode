@@ -5,7 +5,11 @@ import os
 from contextlib import AsyncExitStack
 from typing import Any
 
-from core.agent_runtime.tools.base import Tool, format_invalid_input
+from core.agent_runtime.tools.base import (
+    Tool,
+    format_invalid_input,
+    sanitize_description,
+)
 from core.agent_runtime.tools.model_notes import ERROR_HINT
 from core.agent_runtime.tools.semantic_hint import build_miss_message
 
@@ -20,6 +24,9 @@ class ToolRegistry:
 
     def __init__(self):
         self._tools: dict[str, Tool] = {}
+        # Sanitized schema descriptions for built-in tools, computed once at
+        # registration. Remote MCP descriptions keep their own (wider) budget.
+        self._schema_descriptions: dict[str, str] = {}
         self._cached_definitions: list[dict[str, Any]] | None = None
         self._exit_stack: AsyncExitStack = AsyncExitStack()
         self._owned_server_stacks: dict[str, AsyncExitStack] = {}
@@ -32,11 +39,22 @@ class ToolRegistry:
 
     def register(self, tool: Tool) -> None:
         self._tools[tool.name] = tool
+        # Single choke point for built-in descriptions: bound the length,
+        # strip invisible instruction carriers, and never emit an empty
+        # description for the model to route on. MCP adapters sanitize their
+        # own (untrusted, wider-budget) descriptions before this point.
+        if tool.name.startswith("mcp_"):
+            self._schema_descriptions.pop(tool.name, None)
+        else:
+            self._schema_descriptions[tool.name] = sanitize_description(
+                tool.description, name=tool.name
+            )
         self._cached_definitions = None
         self._cached_visible = None
 
     def unregister(self, name: str) -> None:
         self._tools.pop(name, None)
+        self._schema_descriptions.pop(name, None)
         self._cached_definitions = None
         self._cached_visible = None
 
@@ -47,7 +65,11 @@ class ToolRegistry:
         return name in self._tools
 
     def deferred_tool_names(self) -> frozenset[str]:
-        return frozenset(name for name, tool in self._tools.items() if tool.deferred)
+        return frozenset(
+            name
+            for name, tool in self._tools.items()
+            if tool.deferred and not tool.hidden
+        )
 
     def discovered_deferred_names(self) -> frozenset[str]:
         return frozenset(self._discovered_deferred)
@@ -100,7 +122,15 @@ class ToolRegistry:
         if self._cached_definitions is not None:
             return self._cached_definitions
 
-        definitions = [tool.to_schema() for tool in self._tools.values()]
+        definitions: list[dict[str, Any]] = []
+        for tool in self._tools.values():
+            if tool.hidden:
+                continue
+            schema = tool.to_schema()
+            description = self._schema_descriptions.get(tool.name)
+            if description is not None:
+                schema["function"]["description"] = description
+            definitions.append(schema)
         builtins: list[dict[str, Any]] = []
         mcp_tools: list[dict[str, Any]] = []
         for schema in definitions:
@@ -140,8 +170,8 @@ class ToolRegistry:
                 None,
                 params,
                 (
-                    f"Error: {build_miss_message(name, self.tool_names)} "
-                    f"Available: {', '.join(self.tool_names)}"
+                    f"Error: {build_miss_message(name, self.visible_tool_names)} "
+                    f"Available: {', '.join(self.visible_tool_names)}"
                 ),
             )
 
@@ -181,9 +211,23 @@ class ToolRegistry:
         return list(self._tools.keys())
 
     @property
+    def visible_tool_names(self) -> list[str]:
+        """Registered names that appear in model-facing schemas."""
+        return [name for name, tool in self._tools.items() if not tool.hidden]
+
+    @property
     def read_only_tool_names(self) -> frozenset[str]:
         """Names whose tool implementation declares itself side-effect free."""
         return frozenset(name for name, tool in self._tools.items() if tool.read_only)
+
+    def tool_kind(self, name: str):
+        """Semantic kind for a registered tool name (``ToolKind.OTHER`` if unknown)."""
+        tool = self._tools.get(name)
+        if tool is not None:
+            return tool.kind
+        from core.harness.tool_kind import resolve_tool_kind
+
+        return resolve_tool_kind(name)
 
     def __len__(self) -> int:
         return len(self._tools)

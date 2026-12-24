@@ -21,9 +21,11 @@ from __future__ import annotations
 import argparse
 import asyncio
 import concurrent.futures
+import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -53,7 +55,7 @@ from cli.project_trust import (
     set_project_trusted,
 )
 from cli.thread_client import ThreadClient
-from cli.tui import approval_view, commands, custom_commands, mcp_view, theme
+from cli.tui import approval_view, commands, custom_commands, management, mcp_view, theme
 from cli.tui.goal_controller import TuiGoalController
 from cli.tui.input import InputInterrupted, InputReader, expand_file_refs
 from cli.tui.renderer import EventRenderer
@@ -84,6 +86,8 @@ _COMPLETION_WAIT_SECONDS = 0.15
 _RESUME_TAIL_MESSAGES = 4  # messages replayed on /resume
 _RESUME_TAIL_LINES = 3  # lines shown per replayed message
 _QUEUE_PROBE_SECONDS = 2.0  # how often a queued Turn's reason is re-read
+_BACKGROUND_POLL_SECONDS = 5.0  # how often background shells are checked
+_TERMINAL_TURN_STATUSES = frozenset({"completed", "failed", "interrupted"})
 
 
 # How a replayed Goal instruction reads, in place of its text.
@@ -157,6 +161,17 @@ class TuiApp:
         # The approvals shown here, by id, for the answer's wording.
         self._shown_approvals: dict[str, dict] = {}
         self._queue_probe_task: asyncio.Task | None = None
+        # Provider OAuth flow started from /login; polled in the background.
+        self._login_flow: dict[str, str] | None = None
+        self._login_task: asyncio.Task | None = None
+        # Background shells outlive their turn: poll and announce the edge.
+        self._background_poll_task: asyncio.Task | None = None
+        self._shell_running: dict[str, bool] = {}
+        # Completion bell: armed when a Turn is accepted, rung once idle.
+        self._bell_armed = False
+        self._turn_started: dict[str, float] = {}
+        self._notify_cache: str | None = None
+        self._notify_cache_key: object = None
         self._completion_cache: dict[str, tuple[float, object]] = {}
         self._completion_loads: dict[str, concurrent.futures.Future] = {}
         self._completion_cache_lock = threading.Lock()
@@ -899,9 +914,10 @@ class TuiApp:
         target = target.strip()
         project_id = self.thread_client.project.id
         usage = (
-            "usage: /mcp [presets | add <preset> | test <name> | "
-            "login <name> | logout <name> | cancel <name> | "
-            "enable <name> | disable <name> | remove <name>]"
+            "usage: /mcp [presets | add <preset> | "
+            "add <name> <command> [args...] | add-http <name> <url> [--oauth] | "
+            "test <name> | login <name> | logout <name> | cancel <name> | "
+            "enable <name> | disable <name> | remove <name>] [--user]"
         )
         if not action or action == "list":
             if self.reader.interactive:
@@ -926,15 +942,57 @@ class TuiApp:
                 return "\n".join(lines)
             if not target:
                 return usage
-            if action == "add":
+            if action in {"add", "add-http"}:
+                scope = "user" if "--user" in target.split() else "project"
+                tokens = [token for token in target.split() if token != "--user"]
+                if action == "add" and len(tokens) == 1:
+                    await asyncio.to_thread(
+                        self.thread_client.mcp.add_preset,
+                        tokens[0],
+                        project_id=project_id,
+                    )
+                    return (
+                        f"added MCP preset {tokens[0]} in disabled state; "
+                        f"run /mcp test {tokens[0]}, then /mcp enable {tokens[0]}"
+                    )
+                if action == "add":
+                    if len(tokens) < 2:
+                        return "usage: /mcp add <name> <command> [args...] [--user]"
+                    name, command, arguments = tokens[0], tokens[1], tokens[2:]
+                    patch = {
+                        "type": "stdio",
+                        "command": command,
+                        "args": arguments,
+                        "enabled": False,
+                    }
+                else:
+                    oauth = "--oauth" in tokens
+                    tokens = [token for token in tokens if token != "--oauth"]
+                    if len(tokens) < 2:
+                        return "usage: /mcp add-http <name> <url> [--oauth] [--user]"
+                    name, url = tokens[0], tokens[1]
+                    patch = {
+                        "type": "streamableHttp",
+                        "url": url,
+                        "enabled": False,
+                    }
+                    if oauth:
+                        patch["auth"] = "oauth"
                 await asyncio.to_thread(
-                    self.thread_client.mcp.add_preset,
-                    target,
+                    self.thread_client.mcp.upsert,
+                    name=name,
+                    patch=patch,
+                    scope=scope,
                     project_id=project_id,
                 )
+                note = (
+                    f"run /mcp login {name} first; then "
+                    if patch.get("auth") == "oauth"
+                    else ""
+                )
                 return (
-                    f"added MCP preset {target} in disabled state; "
-                    f"run /mcp test {target}, then /mcp enable {target}"
+                    f"added MCP server {name} ({scope} scope, disabled); "
+                    f"{note}/mcp test {name}, then /mcp enable {name}"
                 )
             if action == "test":
                 result = await asyncio.to_thread(
@@ -1076,6 +1134,8 @@ class TuiApp:
             self._last_send_delivered = False
             return exc.user_message
         self._last_send_delivered = True
+        if delivery.kind in {"started", "queued"}:
+            self._bell_armed = True
         if delivery.kind == "started":
             self.selected_skill_ids.clear()
             return ""
@@ -1099,6 +1159,7 @@ class TuiApp:
             skill_ids=tuple(self.selected_skill_ids),
         )
         self.selected_skill_ids.clear()
+        self._bell_armed = True
         return (
             "Queued — runs after the active Turn." if busy else "Queued — starting now."
         )
@@ -1277,10 +1338,25 @@ class TuiApp:
                 self.renderer.turn_queued(event.turn_id)
                 self._explain_queue()
         elif status in {"running", "waiting_approval"}:
+            if event.turn_id is not None:
+                starts = getattr(self, "_turn_started", None)
+                if starts is None:
+                    starts = self._turn_started = {}
+                starts.setdefault(event.turn_id, time.monotonic())
             self.renderer.turn_running(event.turn_id)
         else:
             self.renderer.turn_finished(event.turn_id)
             self._explain_queue()
+            starts = getattr(self, "_turn_started", None) or {}
+            started = starts.pop(event.turn_id, None)
+            if (
+                status in _TERMINAL_TURN_STATUSES
+                and getattr(self, "_bell_armed", False)
+                and not self.renderer.has_queued
+                and not self.renderer.is_working()
+            ):
+                self._bell_armed = False
+                self._ring_completion(started, status=status)
 
     def _explain_queue(self) -> None:
         """Find out what a queued Turn waits for, while it waits."""
@@ -1304,6 +1380,143 @@ class TuiApp:
             self._queue_probe_task = asyncio.get_running_loop().create_task(probe())
         except RuntimeError:  # no running loop (tests driving the app directly)
             self._queue_probe_task = None
+
+    # -- completion bell / notify script / background shell watch ----------
+
+    def _ring_completion(
+        self,
+        started: float | None,
+        *,
+        status: str = "completed",
+        body: str | None = None,
+        title: str = "DEEPCODE",
+    ) -> None:
+        """BEL plus the optional ``notify`` hook, the same signal the TUI uses."""
+        if not self.reader.interactive:
+            return
+        try:
+            sys.stdout.write("\a")
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
+        context = {
+            "DURATION": str(
+                int(max(0.0, time.monotonic() - started)) if started else 0
+            ),
+            "STATUS": status,
+            "SESSION_ID": str(getattr(self.thread_client, "session_id", "")),
+            "TITLE": title,
+        }
+        if body:
+            context["BODY"] = body
+        self._launch_notify(context)
+
+    def _notify_setting(self) -> str:
+        """``notify`` command: env NOTIFY, then trusted project, then user.
+
+        The project settings file can name a shell command, so it is only
+        honoured after the workspace is trusted. The cache key includes the
+        effective trust state and each candidate file's mtime/size, so editing
+        settings invalidates it without keeping a stale command around.
+        """
+        env_value = os.environ.get("NOTIFY", "").strip()
+        trusted = bool(
+            getattr(getattr(self, "thread_client", None), "project_trusted", False)
+        )
+        project = Path(self.workspace) / ".deepcode" / "settings.json"
+        user = Path.home() / ".deepcode" / "settings.json"
+        candidates = ((project, True), (user, False))
+        file_states = []
+        for path, _is_project in candidates:
+            try:
+                stat = path.stat()
+            except OSError:
+                file_states.append((str(path), None, None))
+            else:
+                file_states.append((str(path), stat.st_mtime_ns, stat.st_size))
+        cache_key = (env_value, trusted, tuple(file_states))
+        cached = getattr(self, "_notify_cache", None)
+        cached_key = getattr(self, "_notify_cache_key", None)
+        if cached is not None and (
+            cached_key == cache_key or not hasattr(self, "_notify_cache_key")
+        ):
+            return cached
+        value = env_value
+        if not value:
+            for path, is_project in candidates:
+                if is_project and not trusted:
+                    continue
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                candidate = data.get("notify") if isinstance(data, dict) else None
+                if isinstance(candidate, str) and candidate.strip():
+                    value = candidate.strip()
+                    break
+        self._notify_cache = value
+        self._notify_cache_key = cache_key
+        return value
+
+    def _launch_notify(self, context: dict[str, str]) -> None:
+        script = self._notify_setting()
+        if not script:
+            return
+        env = dict(os.environ)
+        for key in ("DURATION", "STATUS", "FAIL_REASON", "BODY", "TITLE", "SESSION_ID"):
+            env.pop(key, None)
+        env.update(context)
+        options: dict[str, object] = {
+            "shell": True,
+            "cwd": self.workspace,
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            # A detached hook must never flash a console window.
+            options["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            options["start_new_session"] = True
+        try:
+            subprocess.Popen(script, **options)
+        except (OSError, ValueError):
+            pass
+
+    def _start_background_poll(self) -> None:
+        if getattr(self, "_background_poll_task", None) is not None:
+            return
+
+        async def poll() -> None:
+            while True:
+                try:
+                    await self._poll_background_shells()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - the watcher must not die
+                    logger.debug("background shell poll failed: %s", exc)
+                await asyncio.sleep(_BACKGROUND_POLL_SECONDS)
+
+        self._background_poll_task = asyncio.create_task(poll())
+
+    async def _poll_background_shells(self) -> None:
+        """Announce a running → exited edge for shells that outlived a Turn."""
+        rows = await management.background_shell_rows(self)
+        seen = getattr(self, "_shell_running", None)
+        if seen is None:
+            seen = self._shell_running = {}
+        for shell_id, _status, running, command, exit_code in rows:
+            was = seen.get(shell_id)
+            seen[shell_id] = running
+            if was is not True or running:
+                continue
+            self._ring_completion(
+                None,
+                status="completed" if exit_code == 0 else "failed",
+                body=f"Background shell finished: {command}",
+                title="DEEPCODE background shell",
+            )
 
     def _queue_reason(self) -> str | None:
         """What holds this Session's queued Turn, from the service's state.
@@ -1550,6 +1763,8 @@ class TuiApp:
         return restore
 
     async def _handle_line(self, text: str) -> None:
+        # A leading "#" is ordinary prompt text (issue titles, headings); it is
+        # deliberately not an implicit MEMORY.md write. Use /memory add <note>.
         if text.startswith("/"):
             name = text[1:].split(None, 1)[0] if text[1:].strip() else ""
             expanded = None
@@ -1592,6 +1807,7 @@ class TuiApp:
         loop = asyncio.get_running_loop()
         self.thread_client.set_event_loop(loop)
         await self.thread_client.start_domain_events(self._on_domain_event)
+        self._start_background_poll()
         if self.reader.interactive:
             self._banner()
             self._print_setup_problem()
@@ -1632,6 +1848,14 @@ class TuiApp:
                 await asyncio.gather(
                     self._external_refresh_task, return_exceptions=True
                 )
+            login_task = getattr(self, "_login_task", None)
+            if login_task is not None:
+                login_task.cancel()
+                await asyncio.gather(login_task, return_exceptions=True)
+            poll_task = getattr(self, "_background_poll_task", None)
+            if poll_task is not None:
+                poll_task.cancel()
+                await asyncio.gather(poll_task, return_exceptions=True)
             self.goal_controller.close()
             await self.thread_client.close()
             if self._session_activity is not None:
@@ -1642,10 +1866,10 @@ class TuiApp:
 
 def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
     parser = argparse.ArgumentParser(
-        prog="deepcode tui",
+        prog="deepcode classic-tui",
         description=(
             "Interactive DeepCode coding agent (multi-turn TUI). "
-            "Bare `deepcode` opens the INK client; this is the classic surface."
+            "Bare `deepcode` opens the TUI; this is the classic surface."
         ),
     )
     parser.add_argument("--workspace", "-w", default=os.getcwd())
@@ -1655,13 +1879,25 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
     add_access_preset_argument(parser)
     add_workspace_trust_argument(parser)
     add_additional_directory_argument(parser)
+    from cli.execution_options import add_profile_argument
+
+    add_profile_argument(parser)
     parser.add_argument("--resume", "-r", default=None, help="Session ID to resume.")
     parser.set_defaults(max_iterations=None)
-    if not shared_service:
-        parser.add_argument(
-            "--max-iterations", type=int, help="Optional model-sampling limit."
-        )
+    parser.add_argument(
+        "--max-iterations", type=int, help="Optional model-sampling limit."
+    )
     args = parser.parse_args(argv)
+    profile = None
+    raw_profile = (args.profile or os.environ.get("DEEPCODE_PROFILE", "")).strip()
+    if raw_profile:
+        from core.extension_api.profiles import resolve_profile
+
+        profile = resolve_profile(raw_profile)
+        if args.profile:
+            os.environ["DEEPCODE_PROFILE"] = raw_profile
+        if args.max_iterations is None:
+            args.max_iterations = profile.max_iterations
     _bootstrap_quiet_logging()
     if sys.stdin.isatty():
         # Before connecting: opening the service client logs every HTTP

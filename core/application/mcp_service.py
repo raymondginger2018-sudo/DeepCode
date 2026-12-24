@@ -38,6 +38,14 @@ from core.mcp.oauth import (
     McpOAuthManager,
     create_mcp_oauth_provider,
 )
+from core.mcp.invoke import (
+    McpDescribeResult,
+    McpPromptResult,
+    McpResourceResult,
+    describe_mcp_server,
+    get_mcp_prompt,
+    read_mcp_resource,
+)
 from core.mcp.presets import McpPreset, McpPresetCatalog
 from core.mcp.probe import McpProbeResult, probe_mcp_server
 from core.mcp.resolver import McpConfigResolver, resolve_plugin_servers
@@ -383,6 +391,62 @@ class McpService:
             ),
         )
         return result
+
+    def describe(
+        self,
+        name: str,
+        *,
+        project_id: str | None = None,
+    ) -> McpDescribeResult:
+        """List the prompts and resources a server exposes (one-shot)."""
+        server, _workspace = self._resolve_server(name, project_id)
+        return asyncio.run(
+            describe_mcp_server(server, **self._one_shot_kwargs(project_id))
+        )
+
+    def prompt_get(
+        self,
+        name: str,
+        prompt: str,
+        *,
+        arguments: dict[str, str] | None = None,
+        project_id: str | None = None,
+    ) -> McpPromptResult:
+        """Render one MCP prompt template (one-shot)."""
+        server, _workspace = self._resolve_server(name, project_id)
+        return asyncio.run(
+            get_mcp_prompt(
+                server,
+                prompt,
+                arguments,
+                **self._one_shot_kwargs(project_id),
+            )
+        )
+
+    def resource_read(
+        self,
+        name: str,
+        uri: str,
+        *,
+        project_id: str | None = None,
+    ) -> McpResourceResult:
+        """Read one MCP resource by URI (one-shot)."""
+        server, _workspace = self._resolve_server(name, project_id)
+        return asyncio.run(
+            read_mcp_resource(server, uri, **self._one_shot_kwargs(project_id))
+        )
+
+    def _one_shot_kwargs(self, project_id: str | None) -> dict[str, Any]:
+        resolver = None
+        if self._credential_resolver is not None:
+            resolver = lambda connection_id: self._credential_resolver(  # noqa: E731
+                connection_id,
+                project_id,
+            )
+        return {
+            "credential_resolver": resolver,
+            "oauth_provider_factory": create_mcp_oauth_provider,
+        }
 
     def oauth_start(
         self,

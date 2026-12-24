@@ -18,6 +18,7 @@ READ_METHODS = frozenset(
         "mcp/list",
         "mcp/presets",
         "diagnostics/read",
+        "sandbox/status",
         # Status is a pure config read; transcription is deliberately absent —
         # it is a long, expensive call that must be re-issued by the user.
         "dictation/status",

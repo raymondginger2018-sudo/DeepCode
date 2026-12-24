@@ -70,6 +70,14 @@ class StructuredResultCapture:
         """The captured result as the JSON payload the parent receives."""
         if self._captured is None:
             return None
+        # R2 structured_output: re-validate the final payload against the
+        # schema before handing it to the parent (belt-and-braces over the
+        # registry's prepare_call check, which only sees declared params).
+        from core.structured_output import validate_payload, validation_error_message
+
+        errors = validate_payload(self._captured, self._schema)
+        if errors:
+            raise SchemaError(validation_error_message(errors))
         return json.dumps(self._captured, ensure_ascii=False, sort_keys=True)
 
     def make_tool(self) -> Tool:

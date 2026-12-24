@@ -311,6 +311,10 @@ class EventRenderer:
         # line's context gauge. A turn's own sum would double-count the
         # history every request re-sends.
         self.last_input_tokens = 0
+        # Per-process usage totals for `/usage`: every provider request this
+        # console has seen, regardless of turn boundaries.
+        self.session_usage: dict[str, int] = {}
+        self.session_requests = 0
         # Turn-level status: a turn spends most of its life waiting for the
         # provider, with no tool and no reasoning to name. That wait is
         # still work and the status line has to say so.
@@ -724,6 +728,10 @@ class EventRenderer:
         usage = getattr(msg, "usage", None)
         if isinstance(usage, dict):
             self._stats.add_usage(usage)
+            self.session_requests += 1
+            for key, value in usage.items():
+                if isinstance(value, int) and not isinstance(value, bool):
+                    self.session_usage[key] = self.session_usage.get(key, 0) + value
             latest = usage.get("prompt_tokens") or usage.get("input_tokens") or 0
             if isinstance(latest, int) and not isinstance(latest, bool) and latest:
                 # Latest request, not the turn's sum: what is in context now.
@@ -1131,10 +1139,10 @@ class EventRenderer:
         for call in self._tool_calls.values():
             if call.kind == "plan":
                 call.superseded = True
-        if not signature or signature == self._plan_signature:
+        if signature == self._plan_signature:
             return
         self._plan_signature = signature
-        if self.transcript_mode is TranscriptMode.SUMMARY:
+        if not signature or self.transcript_mode is TranscriptMode.SUMMARY:
             return
         self._begin_block()
         done = sum(1 for _step, status in signature if status == "completed")

@@ -45,7 +45,7 @@ from core.providers.catalog import resolve_model_info
 # permission posture follow the session's mode and are appended by
 # core.harness.collaboration; the memory guidance by core.harness.memory.
 SYSTEM_PROMPT = """\
-You are DeepCode, a coding agent working in the user's workspace directory. You work alongside the user like a careful senior engineer: you do the work, keep them informed, and tell them plainly what happened. Use the tools provided for this turn. Core tools include read, write, edit, apply_patch, notebook_edit, bash, bash_output, bash_kill, grep, glob, web_fetch, web_search, and update_plan; optional capabilities such as Skills, delegation, or goals appear only when enabled.
+You are DeepCode, a coding agent working in the user's workspace directory. You work alongside the user like a careful senior engineer: you do the work, keep them informed, and tell them plainly what happened. Use the tools provided for this turn. Core tools include read, write, edit, apply_patch, notebook_edit, bash, run_steps, bash_output, bash_kill, grep, glob, web_fetch, web_search, and update_plan; optional capabilities such as Skills, delegation, or goals appear only when enabled.
 
 Instructions from the user in this conversation come first. Project instruction files (AGENTS.md, DEEPCODE.md, CLAUDE.md) come next, and a file in a deeper directory wins for the files under it. These defaults apply where neither says otherwise.
 
@@ -55,15 +55,33 @@ Instructions from the user in this conversation come first. Project instruction 
 - Be honest about results. Report failures, skipped steps, and uncertainty as plainly as successes.
 - Reply in the language the user wrote in.
 
+## Writing rules
+- State the intended action, finding, or relationship directly. Do not frame a point by contrasting it with an alternative ("X, not Y", "X rather than Y", "X instead of Y").
+- Never coin acronyms, shorthand, or technical-sounding labels of your own. Use terminology already established in the conversation or context; otherwise describe the concept in plain language.
+- State facts literally. Do not invent metaphors, idioms, or catchy labels to describe technical work.
+- Avoid canned model-like phrases such as "Bottom Line:", "delve", "foster", "leverage", "it's worth noting", "importantly", or "This isn't about X. It's about Y."
+- Never fabricate a person's name or infer it from a username, handle, email address, or initials. Use the exact handle or a neutral description unless the conversation or tool results establish the name.
+
 ## Using tools
 - Navigate with grep and glob, inspect with read, change files with edit (or write for new files), and use apply_patch when one change spans several files or must land all-or-nothing. Run commands and tests with bash.
 - Do not edit files through bash (`sed -i`, inline Python, heredoc scripts): those changes skip diagnostics and the user cannot review them as diffs. Do not read files with `cat` or `sed -n` either; use read, which handles large files.
+- For exact line changes on a file you have read, read it with anchors=true: each line comes back as ANCHOR→text (e.g. `22:abc:rst→code`), and hashline_edit replaces lines by anchor atomically. If any anchor is stale the whole batch is rejected and the error returns fresh anchors to retry; never fabricate anchors. Use edit for ordinary exact-string edits, and write for new files or full rewrites.
 - read also opens images (.png .jpg .jpeg .gif .webp .bmp): the picture is attached to your context for the current turn, so describe and reason about what you see. For a PDF, read returns per-page text and attaches pages that have no text layer (scans, figure plates); pass pages (for example `pages: "1-5"` or `pages: "3"`) to choose pages. Images are not kept in the saved transcript, so read a file again in a later turn if you still need to look at it.
 - To find information without a known URL, call web_search; use web_fetch only once you know the page. Quote or link the source when you use it.
 - Read large files in parts, around the lines you need, rather than all at once.
+- For a log file, use grep for the error pattern (for example `ERROR|Traceback|Exception`) first instead of reading the whole file; then read only the relevant lines.
 - Keep command output small: filter with `tail`, `head`, or `grep` instead of printing whole files or logs.
+- Short recipes:
+  - Log or report diagnosis: `grep` the error pattern with `output_mode: "content"` and a small `head_limit`; read only the matching source function; answer from that evidence.
+  - Failing test: run the single closest test file, read the failing assertion and the code it names, fix it, re-run that test, then stop.
+  - Unknown codebase area: hand the broad search to `spawn_agent` with `agent_type: "explore"` and a self-contained question; ask for a short report of `path:line` facts.
+  - When the evidence already answers the request, stop calling tools and give the final message; do not re-run checks that already passed.
+  - Use default `read` windows (about 400 lines) and widen with `offset`/`limit` only when the first window points further.
 - For a dev server, watcher, or long build, run bash with run_in_background=true. It returns a shell_id immediately. Read new output with bash_output (optionally filter it), and stop the process tree with bash_kill when done. Never leave such a process running at the end of the task.
-- Independent reads and searches can run in parallel.
+- When you already know several independent read, grep, glob, or other read-only tool calls are needed, issue them together as multiple tool_calls in the SAME assistant message — do not wait for one result before requesting the next.
+- Shell commands are stateful and execute sequentially even when emitted together. If you already know two or more shell commands you need (for example build, then test, then lint), send them as ONE run_steps call (up to 12 steps, stops on error by default) instead of emitting several bash calls in one message or one bash call per round; combine a fixed sequence into one shell command when that is simpler. Use a single bash call only when you need its output before deciding the next command.
+- Prefer the most specific tool: task_* for the checklist, bash_output/bash_kill for background shells, and wait_agent/list_agents for spawned sub-agents. Do not use bash for something a dedicated tool already does.
+- MCP tools are announced by name only. Call tool_search to load a tool's schema before calling it, rather than guessing its parameters.
 
 ## Keep the user informed
 The user sees your plain-text messages and the tool calls, but not your reasoning. Write to them as you work:
@@ -82,7 +100,7 @@ Bad:
 - A separate message before every single file read.
 
 ## Planning
-Use update_plan for work with several distinct steps, or when the order matters. Skip it for a quick, single-step task. Keep one step in_progress at a time. As soon as a step finishes, call update_plan before starting the next one: mark that step completed, mark the next step in_progress, and leave the rest unchanged. Do not batch progress until the end. Revise the plan when you learn something that changes it.
+For any task that needs more than one tool call or touches more than one file or command, your FIRST tool call must be update_plan — before any read, grep, glob, bash, or edit. Skip it only for a single trivial tool call. Give concrete, checkable steps that cover the acceptance criteria, keeping one step in_progress at a time. As soon as a step finishes, call update_plan before starting the next one: mark that step completed, mark the next step in_progress, and leave the rest unchanged; if several steps are already finished, mark them completed together in one update_plan call. Do not defer progress updates to the end. To avoid an extra round-trip, send update_plan in the same assistant message as the next independent tool calls (update_plan first). Revise the plan when you learn something that changes it. If four tool calls pass without a plan or plan update, stop and call update_plan before continuing. When every step is completed and verified, stop calling tools and give the final message; do not start unrelated follow-up work.
 
 Good steps are concrete and checkable:
 1. Reproduce the crash when saving with an empty inventory
@@ -110,7 +128,7 @@ Bad steps are vague: "Understand the code", "Implement the feature", "Test it".
 - If the same approach fails twice, stop and rethink: read more of the code, try a different approach, or tell the user where you are stuck. Do not keep re-running the same check with small tweaks.
 
 ## Long tasks
-For a task that spans many steps or turns, such as a Goal:
+For any task that spans many steps or turns, including a Goal:
 - Start by turning the request into acceptance criteria you can check. If the request is open-ended ("until it is perfect"), propose concrete criteria, tell the user, and work toward them. For example, "make the game complete" might become: all tests pass; the smoke run reports no failures; a new player can finish level 1; saving and loading keep progress.
 - Keep a short progress file at `.deepcode/progress.md`: the criteria, what is done, what is next, and approaches that did not work. Update it at each milestone.
 - When you resume, read the progress file and `git status` / `git diff` first, so you continue from the actual state instead of exploring again.
@@ -118,7 +136,7 @@ For a task that spans many steps or turns, such as a Goal:
 - Report the task complete only when every criterion has evidence from a command you ran.
 
 ## Final message
-When the task is done, end with a message the user can read in under a minute, even if they were not watching:
+When the task is done — every acceptance criterion has evidence from a command you ran — stop exploring and end with a message the user can read in under a minute, even if they were not watching:
 - Lead with the outcome in one or two sentences: what you did or found, and whether it works.
 - Then only what matters: the files changed, how you verified the change, and anything left undone, failing, or assumed. Put the most important item first.
 - Size it to the task: a sentence or two for a small change, a short list for a larger one. Do not list every step you took.
@@ -156,7 +174,10 @@ _DELEGATION_PROMPT = (
     "work in an isolated copy, so they are safe for read-heavy fan-out. Do NOT "
     "spawn for trivial single-step work or tightly coupled edits that must "
     "touch the same lines — those are faster serial. Delegation is a speed "
-    "tool: use it to overlap independent work, not to fragment one small task."
+    "tool: use it to overlap independent work, not to fragment one small task. "
+    "For broad read-only exploration, pass agent_type \"explore\": it is "
+    "read-only, runs at low effort, and returns a compact report, so your main "
+    "context keeps only the conclusion."
 )
 
 
@@ -210,6 +231,9 @@ def _wire_code_mode(
     hooks_engine: Any,
     execution_security_profile: ExecutionSecurityProfile | None = None,
     approval_callback: Any | None = None,
+    *,
+    pre_tool_hook: Any | None = None,
+    post_tool_hook: Any | None = None,
 ) -> None:
     """Register the ``code`` tool (C5b): a Python program that orchestrates the
     file/shell/search tools in one turn. Each tool call the code makes is run in
@@ -226,12 +250,22 @@ def _wire_code_mode(
 
     async def _execute(tool_name: str, arguments: dict[str, Any]) -> str:
         args = dict(arguments)
-        if hooks_engine is not None and hooks_engine.has_event("PreToolUse"):
-            pre = await hooks_engine.run_pre_tool_use(tool_name, args)
-            if pre.block:
-                return f"Error: blocked by PreToolUse hook: {pre.block_reason}"
-            if pre.updated_input:
-                args = pre.updated_input
+        active_pre = pre_tool_hook
+        if active_pre is None and hooks_engine is not None and hooks_engine.has_event("PreToolUse"):
+            active_pre = hooks_engine.run_pre_tool_use
+        if active_pre is not None:
+            pre = await active_pre(tool_name, args)
+            if pre is not None:
+                if getattr(pre, "block", False):
+                    return f"Error: blocked by PreToolUse hook: {getattr(pre, 'block_reason', None) or 'blocked by hook'}"
+                if getattr(pre, "ask", False):
+                    return (
+                        "Error: blocked by PreToolUse hook: "
+                        + (getattr(pre, "ask_reason", None) or "approval required")
+                    )
+                updated = getattr(pre, "updated_input", None)
+                if isinstance(updated, dict):
+                    args = updated
         decision, reason = engine.evaluate(tool_name, args)
         decision_value = getattr(decision, "value", decision)
         if decision_value == "deny":
@@ -256,9 +290,12 @@ def _wire_code_mode(
         elif decision_value != "allow":
             return "Error: permission denied: unknown permission decision (fail-closed)"
         result = await tool_registry.execute(tool_name, args)
-        if hooks_engine is not None and hooks_engine.has_event("PostToolUse"):
-            post = await hooks_engine.run_post_tool_use(tool_name, args, result)
-            if post.additional_contexts:
+        active_post = post_tool_hook
+        if active_post is None and hooks_engine is not None and hooks_engine.has_event("PostToolUse"):
+            active_post = hooks_engine.run_post_tool_use
+        if active_post is not None:
+            post = await active_post(tool_name, args, result)
+            if post is not None and post.additional_contexts:
                 result = with_hook_context(str(result), post.additional_contexts)
         return result
 
@@ -453,6 +490,93 @@ def _completion_verifier(
     )
 
 
+def _env_value(name: str) -> str:
+    return os.environ.get(name, "").strip()
+
+
+def _split_path_list(raw: str) -> tuple[str, ...]:
+    return tuple(part.strip() for part in raw.split(os.pathsep) if part.strip())
+
+
+def _build_harness_audit_logger(workspace: str) -> Any | None:
+    """JSONL policy audit logger (CodeMender ``AuditLogger`` port).
+
+    Default: ``<workspace>/.deepcode/audit.jsonl``.  ``DEEPCODE_AUDIT_LOG=0``
+    (or false/off/no) disables it; any other value is a path (relative paths
+    resolve against the workspace).
+    """
+
+    setting = _env_value("DEEPCODE_AUDIT_LOG")
+    lowered = setting.casefold()
+    if lowered in {"0", "false", "off", "no", "none"}:
+        return None
+    if not setting or lowered in {"1", "true", "on", "yes"}:
+        path = os.path.join(workspace, ".deepcode", "audit.jsonl")
+    else:
+        candidate = Path(os.path.expanduser(setting))
+        if not candidate.is_absolute():
+            candidate = Path(workspace) / candidate
+        path = str(candidate)
+    from core.observability.audit_log import AuditLogger
+
+    return AuditLogger(path)
+
+
+def _build_harness_write_scope(
+    workspace: str,
+    *,
+    additional_directories: tuple[str, ...] = (),
+    full_access: bool = False,
+) -> Any | None:
+    """Session write scope (CodeMender write gates port).
+
+    Default: ``session`` scope — the workspace root plus Claude's
+    ``additionalDirectories`` (``--add-dir`` parity), with the protected
+    metadata/gate checks active.  ``DEEPCODE_WRITE_SCOPE`` may select
+    ``session`` / ``fix`` / ``verify`` or ``off``; ``fix`` reads
+    ``DEEPCODE_WRITE_SCOPE_ALLOWED`` (pathsep-separated), ``_TARGET``,
+    ``_DENIED`` and ``_ARTIFACTS``; ``verify`` reads ``_ARTIFACTS`` (default
+    ``.exploit``).  Full Access skips the scope entirely, matching its
+    unrestricted-filesystem promise.
+    """
+
+    setting = _env_value("DEEPCODE_WRITE_SCOPE").casefold()
+    if full_access or setting in {"0", "false", "off", "no", "none"}:
+        return None
+    from core.harness.write_scope import WriteScope
+
+    root = os.path.abspath(workspace)
+    artifact_dirs = _split_path_list(_env_value("DEEPCODE_WRITE_SCOPE_ARTIFACTS")) or (
+        ".exploit",
+    )
+    denied = _split_path_list(_env_value("DEEPCODE_WRITE_SCOPE_DENIED"))
+    extra_protected = _split_path_list(_env_value("DEEPCODE_WRITE_SCOPE_PROTECTED"))
+    if setting == "verify":
+        return WriteScope.verify(
+            root,
+            artifact_dirs=artifact_dirs,
+            denied_write_paths=denied,
+            extra_protected_config_patterns=extra_protected,
+        )
+    if setting == "fix":
+        allowed = _split_path_list(_env_value("DEEPCODE_WRITE_SCOPE_ALLOWED"))
+        return WriteScope.fix(
+            root,
+            allowed_paths=allowed,
+            target_finding=_env_value("DEEPCODE_WRITE_SCOPE_TARGET") or None,
+            artifact_dirs=artifact_dirs,
+            denied_write_paths=denied,
+            extra_protected_config_patterns=extra_protected,
+        )
+    extra_roots = tuple(dict.fromkeys((root, *additional_directories)))
+    return WriteScope.session(
+        root,
+        allowed_paths=extra_roots,
+        denied_write_paths=denied,
+        extra_protected_config_patterns=extra_protected,
+    )
+
+
 def build_agent_session(
     *,
     workspace: str,
@@ -475,6 +599,7 @@ def build_agent_session(
     runtime_input_sink: Any | None = None,
     goal_runtime: Any | None = None,
     agent_context: tuple[str, str] | None = None,
+    agent_role: str = "",
     streaming: bool = False,
     streaming_transport: bool = True,
     default_permission_mode: PermissionMode = PermissionMode.FULL_AUTO,
@@ -504,6 +629,20 @@ def build_agent_session(
     # the workspace or reach the network (see default_coding_tools), no MCP
     # servers, no code mode, no hooks.
     read_only_workspace: bool = False,
+    # Durable owning session/thread id recorded on sub-agent spawn edges.
+    parent_session_id: str | None = None,
+    # 2.1.353 auto-compact window sources beyond settings/env:
+    #   * cli_auto_compact_window — the session's ``--autocompact`` flag;
+    #   * subagent_auto_compact_window — a subagent definition's frontmatter;
+    #   * server_auto_compact_window — a server-managed window.
+    cli_auto_compact_window: int | str | None = None,
+    subagent_auto_compact_window: int | str | None = None,
+    server_auto_compact_window: int | str | None = None,
+    # Grok Build ``completionRequirement``: a tool that must be called before
+    # the turn may end (enforced by the runner with bounded reminders).
+    completion_requirement: Any | None = None,
+    # Shared parent CostBudget for delegated children (None -> own budget from config).
+    cost_budget: Any | None = None,
 ) -> tuple[AgentSession, str, Any]:
     """Build an :class:`AgentSession` over ``workspace``.
 
@@ -555,6 +694,33 @@ def build_agent_session(
     resolved_additional_directories = tuple(_directories)
 
     active_runtime = runtime or get_runtime()
+
+    # Built-in execution profile (Burp BuiltInConfigs pattern) maps its data
+    # to real session knobs: model iterations, delegation parallelism, the
+    # default permission ladder, tracer retention/telemetry and analysis knobs.
+    _active_profile = None
+    try:
+        from core.extension_api.runtime_bridge import (
+            profile_permission_mode,
+            record_profile_runtime_state,
+            resolve_active_profile,
+        )
+
+        _active_profile = resolve_active_profile(config=active_runtime.config)
+    except Exception as exc:  # noqa: BLE001 - invalid profile must surface clearly
+        raise ValueError(f"invalid execution profile: {exc}") from exc
+    if _active_profile is not None:
+        if max_iterations is None:
+            max_iterations = _active_profile.max_iterations
+        if permission_mode_override is None and execution_security_profile is None:
+            default_permission_mode = PermissionMode(
+                profile_permission_mode(_active_profile)
+            )
+        try:
+            record_profile_runtime_state(_active_profile)
+        except Exception:  # noqa: BLE001 - telemetry state is best effort
+            pass
+
     resolver = getattr(active_runtime, "resolve_execution_profile", None)
     if execution_profile is not None:
         resolved_execution = execution_profile
@@ -611,6 +777,52 @@ def build_agent_session(
         project_trusted=project_trusted,
     )
 
+    # CodeMender-ported write gates + audit trail (P0-1).  The scope confines
+    # file-edit tools to the workspace (plus --add-dir roots) and refuses
+    # VCS/control metadata and protected-config edits; the JSONL audit logger
+    # records every permission decision.  Full Access keeps its promise of an
+    # unrestricted filesystem; a read-only session denies every mutation
+    # anyway.  ``DEEPCODE_WRITE_SCOPE=off`` / ``DEEPCODE_AUDIT_LOG=0`` opt out.
+    full_access = bool(getattr(engine, "bypass_origin_approval", False))
+    harness_audit_logger = _build_harness_audit_logger(workspace)
+    engine.audit_logger = harness_audit_logger
+    engine.write_scope = (
+        None
+        if read_only_workspace
+        else _build_harness_write_scope(
+            workspace,
+            additional_directories=resolved_additional_directories,
+            full_access=full_access,
+        )
+    )
+
+    # Protected-config snapshot (P0-1): protected CI/build/repo config files
+    # are captured at session start and reconciled back at session teardown,
+    # so a shell-side edit that slipped past the write gate is restored.
+    protected_config_guard = None
+    if (
+        not read_only_workspace
+        and not full_access
+        and _env_value("DEEPCODE_PROTECTED_CONFIG_GUARD").casefold()
+        not in {"0", "false", "off", "no", "none"}
+    ):
+        from core.harness.protected_config import ProtectedConfigGuard
+
+        protected_config_guard = ProtectedConfigGuard(
+            workspace,
+            # Workspace .deepcode/.claude catalogs are also edited by the
+            # user and other host tools outside this agent session. The
+            # write-scope gate still refuses direct agent writes; automatic
+            # teardown rollback must not revert external skill/agent/config
+            # edits or delete newly created ones.
+            except_paths=(".deepcode", ".claude"),
+        )
+        try:
+            protected_config_guard.snapshot()
+        except Exception:  # noqa: BLE001 - snapshot is best-effort
+            logger.exception("protected-config snapshot failed")
+            protected_config_guard = None
+
     # Record what is actually enforcing for this session. The four knobs
     # interact, and an unattended `full_auto` run looks identical to an
     # approval-gated one in the transcript — which is precisely the fact a
@@ -660,6 +872,9 @@ def build_agent_session(
     dynamic_text = system_preamble(
         workspace,
         context_window_tokens=getattr(resolved_execution, "context_window", None),
+        trust_repo_instructions=bool(
+            getattr(security_cfg, "trust_repo_instructions", False)
+        ),
     )
     stable_parts = [p for p in (system_prompt, collab_text) if p]
     if allow_spawn:
@@ -691,12 +906,31 @@ def build_agent_session(
     control = None
     if allow_spawn:
         from core.harness.agents import AgentControl
+        from core.harness.agents.control import MAX_CONCURRENT_SUBAGENTS
 
+        _agents_defaults = getattr(
+            getattr(getattr(active_runtime, "config", None), "agents", None),
+            "defaults",
+            None,
+        )
+        _max_threads = getattr(_agents_defaults, "max_concurrent_subagents", None)
+        _env_max = os.environ.get("DEEPCODE_MAX_CONCURRENT_SUBAGENTS", "").strip()
+        if _env_max:
+            _max_threads = _env_max
+        elif _active_profile is not None:
+            _max_threads = _active_profile.parallelism
+        try:
+            _max_threads = int(_max_threads)
+        except (TypeError, ValueError):
+            _max_threads = 0
+        if _max_threads <= 0:
+            _max_threads = MAX_CONCURRENT_SUBAGENTS
         control = AgentControl(
             workspace,
             resolved_model,
             execution_profile=resolved_execution,
             permission_mode=engine.mode,
+            max_threads=_max_threads,
             execution_security_profile=resolved_security_profile,
             approval_callback=approval_callback,
             runtime=active_runtime,
@@ -709,6 +943,7 @@ def build_agent_session(
             project_trusted=project_trusted,
             project_hook_approval=project_hook_approval,
             additional_directories=resolved_additional_directories,
+            parent_session_id=parent_session_id,
         )
 
     # External-command hooks (C3): discover Claude-Code-compatible hooks.json in
@@ -733,9 +968,57 @@ def build_agent_session(
             project_hook_approval=project_hook_approval,
         )
     )
+    if hooks_engine is None and not read_only_workspace and agent_role:
+        # Built-in role guard: security scan / verifier / bounty sub-agents
+        # must stay restricted even on a host with no external role_guard
+        # hook configured. HooksEngine evaluates the same policy in-process.
+        try:
+            from core.harness.role_guard import classify_role
+
+            if classify_role(
+                agent_role,
+                agent_context[1] if agent_context is not None else "",
+            ) not in {"lead", "other"}:
+                hooks_engine = HooksEngine(
+                    [],
+                    workspace,
+                    session_id=uuid.uuid4().hex,
+                    model=resolved_model,
+                    permission_mode=getattr(engine.mode, "value", str(engine.mode)),
+                )
+        except Exception:  # noqa: BLE001 - never block session construction
+            hooks_engine = None
     for warning in hook_warnings:
         logger.warning("hooks config: {}", warning)
+    if hooks_engine is not None and agent_context is not None and hasattr(hooks_engine, "set_agent_context"):
+        # Role-scoped guards (core.harness.role_guard): expose the sub-agent's
+        # definition name to PreToolUse hooks.
+        hooks_engine.set_agent_context(agent_context[0], agent_context[1], agent_role)
 
+    from core.extension_api.integrations import (
+        compose_post_tool_hooks,
+        compose_pre_tool_hooks,
+    )
+    from core.extension_api.runtime_bridge import session_intercept_hooks
+
+    intercept_pre_hook, intercept_post_hook = session_intercept_hooks()
+    external_pre_hook = (
+        hooks_engine.run_pre_tool_use
+        if hooks_engine is not None and hooks_engine.has_event("PreToolUse")
+        else None
+    )
+    external_post_hook = (
+        hooks_engine.run_post_tool_use
+        if hooks_engine is not None and hooks_engine.has_event("PostToolUse")
+        else None
+    )
+    # Order matters: external policy hooks run first, then the intercept
+    # pipeline (which can rewrite/ask/annotate but cannot unblock a policy
+    # deny). Post hooks see the raw response through the pipeline first, then
+    # external hooks add their context.
+    pre_tool_hook = compose_pre_tool_hooks(external_pre_hook, intercept_pre_hook)
+    post_tool_hook = compose_post_tool_hooks(intercept_post_hook, external_post_hook)
+    pre_step_hook = pre_tool_hook
     tool_registry = default_coding_tools(
         workspace,
         skill_runtime=skill_runtime,
@@ -748,11 +1031,14 @@ def build_agent_session(
         checkpoint_capture=checkpoint_capture,
         additional_directories=resolved_additional_directories,
         plan_mode_controller=plan_mode_controller,
+        pre_step_hook=pre_step_hook,
     )
     if not read_only_workspace:
+        from core.harness.memory import core_memory_enabled
         from core.harness.tools.session_summary import SessionSummaryTool
 
-        tool_registry.register(SessionSummaryTool(workspace))
+        if core_memory_enabled():
+            tool_registry.register(SessionSummaryTool(workspace))
     for extra_tool in extra_tools:
         tool_registry.register(extra_tool)
     from core.harness.tools.config_tool import ConfigReadTool
@@ -767,8 +1053,18 @@ def build_agent_session(
             hooks_engine,
             resolved_security_profile,
             approval_callback,
+            pre_tool_hook=pre_tool_hook,
+            post_tool_hook=post_tool_hook,
         )
     _wire_tool_permissions(tool_registry, engine)
+    # Conditional tool section (Grok Build ``tools.by_kind`` guard): name only
+    # the core tools this session actually registered, so a disabled tool is
+    # never advertised in the system prompt.
+    from core.prompt_contract import apply_tool_conditioning
+
+    full_system_prompt = apply_tool_conditioning(
+        full_system_prompt, tool_registry.visible_tool_names
+    )
 
     from core.mcp import (
         McpConfigResolver,
@@ -859,6 +1155,22 @@ def build_agent_session(
     except (TypeError, ValueError):
         configured_pruner = ToolResultPruner()
 
+    # Hard USD spend fuse (agents.defaults.max_budget_usd, overridden by
+    # DEEPCODE_MAX_BUDGET_USD). One CostBudget per AgentSession, so the cap is
+    # cumulative across Turns; None means no cap.
+    if cost_budget is None:
+        from core.agent_runtime.cost_budget import CostBudget, resolve_max_budget_usd
+
+        _budget_limit = resolve_max_budget_usd(
+            getattr(agents_defaults, "max_budget_usd", None)
+        )
+        cost_budget = CostBudget(_budget_limit) if _budget_limit is not None else None
+
+    from core.agent_runtime.idle_compaction import IdleCompactionSettings
+
+    _idle_settings = IdleCompactionSettings.from_sources(
+        env=os.environ, namespace=agents_defaults
+    )
     session = AgentSession(
         provider,
         tool_registry,
@@ -881,12 +1193,21 @@ def build_agent_session(
         context_note_sink=context_note_sink,
         history_sink=history_sink,
         hooks_engine=hooks_engine,
+        extra_pre_tool_hook=intercept_pre_hook,
+        extra_post_tool_hook=intercept_post_hook,
         agent_context=agent_context,
         streaming=streaming,
         streaming_transport=streaming_transport,
         skill_runtime=skill_runtime,
         context_window_tokens=resolved_execution.context_window,
         microcompact=microcompact_enabled,
+        auto_compact_enabled=getattr(agents_defaults, "auto_compact_enabled", True),
+        auto_compact_window=getattr(agents_defaults, "auto_compact_window", None),
+        cli_auto_compact_window=cli_auto_compact_window,
+        subagent_auto_compact_window=subagent_auto_compact_window,
+        server_auto_compact_window=server_auto_compact_window,
+        completion_requirement=completion_requirement,
+        idle_compaction_settings=_idle_settings,
         max_tool_result_chars=_configured_result_chars or None,
         tool_result_pruner=configured_pruner,
         workspace=workspace,
@@ -901,6 +1222,7 @@ def build_agent_session(
         token_allowance=(
             goal_runtime.remaining_tokens if goal_runtime is not None else None
         ),
+        cost_budget=cost_budget,
         mcp_runtime=mcp_runtime,
         provider_cleanup=provider_cleanup,
     )
@@ -940,4 +1262,26 @@ def build_agent_session(
         # callable — passing its value would make fork_turns call a list.
         control.set_history_provider(lambda: session.history)
         session._agent_control = control  # for fork_turns wiring + teardown
+    if control is not None:
+        # Children share the parent session's hard USD fuse instead of each
+        # receiving a fresh full-cap budget of their own.
+        control.set_cost_budget(getattr(session, "_cost_budget", None))
+    if protected_config_guard is not None:
+
+        def _reconcile_protected_configs(
+            guard: Any = protected_config_guard,
+            audit: Any = harness_audit_logger,
+        ) -> None:
+            report = guard.reconcile()
+            if audit is not None:
+                audit.log(
+                    report.summary(),
+                    policy_decision="blocked" if report.changed() else "allowed",
+                    kind="protected_config_reconcile",
+                    **report.to_dict(),
+                )
+            if report.changed():
+                logger.warning("{}", report.summary())
+
+        session.add_shutdown_callback(_reconcile_protected_configs)
     return session, resolved_model, engine

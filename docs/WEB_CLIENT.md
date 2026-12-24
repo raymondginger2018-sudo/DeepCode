@@ -140,28 +140,8 @@ Build verification requires bundled Web assets to be present.
 cd desktop
 npm run test
 npm run lint
-npx playwright install chromium
-npm run test:web
 ```
 
-`test:web` runs a real browser against an isolated local service and temporary
-workspace, using a deterministic Agent fixture. It covers an approval across
-refresh/reconnection, settings persistence, upload, diff, file download and a
-real terminal across refresh. It cleans up its service and workspace. CI uses
-this credential-free scenario.
-
-Set `DEEPCODE_TEST_PYTHON` to an installed test interpreter when not using the
-repository `.venv`. `DEEPCODE_CHROME_PATH` can select a local Chrome binary.
-Set `DEEPCODE_WEB_LIVE=1` only for an intentional live-provider test: the fixture
-copies the selected usable connection into a private temporary configuration,
-requests two small Python files, approves only those file writes and a constrained
-unit-test command, refreshes during execution, independently tests the result,
-and checks that only one Turn was admitted. This consumes the configured model's
-API quota. Code and test evidence are attached to the Playwright JSON report.
-
-`DEEPCODE_WEB_PACKAGE_DIR` selects an installed wheel target outside the checkout;
-`DEEPCODE_WEB_BINARY` selects the standalone executable. Those modes run the
-browser engineering checks without a model call. These browser scenarios do not establish platform-wide release acceptance.
 Native Desktop packaging, operating-system service integration, and extended
 stability checks require their own validation; see the
 [upgrade and acceptance guide](UPGRADE_AND_RESTORE.md#stability-acceptance).

@@ -206,6 +206,8 @@ def build_permission_engine(
     mode_override: str | PermissionMode | None = None,
     execution_security_profile: ExecutionSecurityProfile | None = None,
     project_trusted: bool = False,
+    write_scope: Any | None = None,
+    audit_logger: Any | None = None,
 ) -> PermissionEngine:
     """Construct a :class:`PermissionEngine` from a ``SecurityConfig``.
 
@@ -219,6 +221,12 @@ def build_permission_engine(
     ``<workspace>/.claude/settings.json`` and ``settings.local.json`` load only
     for a trusted project — an untrusted checkout must not be able to grant
     itself permissions.
+
+    ``write_scope`` / ``audit_logger`` are optional pass-throughs for the
+    CodeMender-ported write-scope gates and the JSONL policy audit log
+    (see :mod:`core.harness.write_scope` and
+    :mod:`core.observability.audit_log`). ``None`` keeps the engine's
+    historical behaviour.
     """
 
     profile = resolve_execution_security_profile(
@@ -254,4 +262,6 @@ def build_permission_engine(
             else None
         ),
         claude_rules=(loaded if not loaded.empty else None),
+        write_scope=write_scope,
+        audit_logger=audit_logger,
     )

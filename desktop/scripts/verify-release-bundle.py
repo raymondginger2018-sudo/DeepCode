@@ -225,32 +225,77 @@ def _verify_authenticode(path: Path) -> None:
     )
 
 
+def _shortcut_directories() -> list[Path]:
+    candidates = (
+        Path(os.environ.get("USERPROFILE") or str(Path.home())) / "Desktop",
+        Path(os.environ.get("PUBLIC") or "C:/Users/Public") / "Desktop",
+        Path(os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming"))
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs",
+        Path(os.environ.get("PROGRAMDATA") or "C:/ProgramData")
+        / "Microsoft"
+        / "Windows"
+        / "Start Menu"
+        / "Programs",
+    )
+    return [path for path in candidates if path.is_dir()]
+
+
+def _snapshot_shortcuts() -> dict[Path, bytes]:
+    snapshot: dict[Path, bytes] = {}
+    for directory in _shortcut_directories():
+        for path in directory.glob("*.lnk"):
+            if path.is_file():
+                snapshot[path] = path.read_bytes()
+    return snapshot
+
+
+def _restore_shortcuts(snapshot: dict[Path, bytes]) -> None:
+    # The installer creates/overwrites DeepCode shortcuts by name in the real
+    # Desktop and Start Menu folders; restore the user's files and remove any
+    # new DeepCode shortcut left behind by the smoke install/uninstall.
+    for directory in _shortcut_directories():
+        for path in directory.glob("*.lnk"):
+            if path in snapshot or "deepcode" not in path.name.lower():
+                continue
+            path.unlink(missing_ok=True)
+    for path, content in snapshot.items():
+        if not path.is_file() or path.read_bytes() != content:
+            path.write_bytes(content)
+
+
 def _verify_nsis(*, signed: bool) -> list[Path]:
     installer = _single("nsis/*-setup.exe")
     if signed:
         _verify_authenticode(installer)
+    shortcuts = _snapshot_shortcuts()
     with tempfile.TemporaryDirectory(prefix="deepcode-nsis-") as temporary:
         install_root = Path(temporary) / "DeepCode"
-        subprocess.run(
-            [str(installer.resolve()), "/S", f"/D={install_root}"],
-            check=True,
-            timeout=180,
-        )
         try:
-            _verify_resource_tree(install_root)
+            subprocess.run(
+                [str(installer.resolve()), "/S", f"/D={install_root}"],
+                check=True,
+                timeout=180,
+            )
+            try:
+                _verify_resource_tree(install_root)
+            finally:
+                uninstallers = sorted(install_root.rglob("uninstall.exe"))
+                if uninstallers:
+                    subprocess.run(
+                        [str(uninstallers[0]), "/S"],
+                        check=True,
+                        timeout=120,
+                    )
+                    deadline = time.monotonic() + 30
+                    while uninstallers[0].exists() and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    if uninstallers[0].exists():
+                        raise RuntimeError("NSIS uninstaller did not finish cleanup")
         finally:
-            uninstallers = sorted(install_root.rglob("uninstall.exe"))
-            if uninstallers:
-                subprocess.run(
-                    [str(uninstallers[0]), "/S"],
-                    check=True,
-                    timeout=120,
-                )
-                deadline = time.monotonic() + 30
-                while uninstallers[0].exists() and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                if uninstallers[0].exists():
-                    raise RuntimeError("NSIS uninstaller did not finish cleanup")
+            _restore_shortcuts(shortcuts)
     return [installer]
 
 

@@ -21,7 +21,7 @@ from typing import Any
 
 from cli.execution_options import parse_context_window
 from cli.transcript import TranscriptMode
-from cli.tui import theme
+from cli.tui import management, theme
 from cli.tui.picker import Picker, PickerItem, PickerScope, PickerVariant
 from cli.tui.text import effort_label, fit_head, short_path
 
@@ -947,10 +947,38 @@ async def _cmd_skill(app, args: str) -> str | None:
     return app.select_skill(args.strip())
 
 
+async def _cmd_memory(app, args: str) -> str | None:
+    return await management.memory_command(app, args)
+
+
+async def _cmd_hooks(app, args: str) -> str | None:
+    return await management.hooks_command(app, args)
+
+
+async def _cmd_tasks(app, args: str) -> str | None:
+    return await management.tasks_command(app, args)
+
+
+async def _cmd_usage(app, args: str) -> str | None:
+    return await management.usage_command(app, args)
+
+
+async def _cmd_plugin(app, args: str) -> str | None:
+    return await management.plugin_command(app, args)
+
+
 async def _cmd_plugins(app, args: str) -> str | None:
     if args.strip():
-        return "usage: /plugins"
+        return "usage: /plugins (use /plugin for installs and toggles)"
     return app.list_plugins()
+
+
+async def _cmd_login(app, args: str) -> str | None:
+    return await management.login_command(app, args)
+
+
+async def _cmd_logout(app, args: str) -> str | None:
+    return await management.logout_command(app, args)
 
 
 async def _cmd_mcp(app, args: str) -> str | None:
@@ -1065,7 +1093,47 @@ REGISTRY: dict[str, Command] = {
             "select a Skill for the next Turn",
             _cmd_skill,
         ),
+        Command(
+            "memory",
+            "/memory [list|read <name>|add <note>]",
+            "show or update workspace memory (#<note> appends a bullet)",
+            _cmd_memory,
+        ),
+        Command(
+            "hooks",
+            "/hooks [list|approve|add|remove]",
+            "list, approve, add, or remove hooks",
+            _cmd_hooks,
+        ),
+        Command(
+            "tasks",
+            "/tasks",
+            "show the task board and background shells",
+            _cmd_tasks,
+        ),
+        Command("todos", "/todos", "alias for /tasks", _cmd_tasks),
+        Command("t", "/t", "alias for /tasks", _cmd_tasks),
+        Command("bashes", "/bashes", "alias for /tasks (background shells)", _cmd_tasks),
+        Command("usage", "/usage", "show this console's token usage", _cmd_usage),
         Command("plugins", "/plugins", "list installed Plugins", _cmd_plugins),
+        Command(
+            "plugin",
+            "/plugin [action]",
+            "list, install, enable, disable, or remove Plugins",
+            _cmd_plugin,
+        ),
+        Command(
+            "login",
+            "/login [connection id|status|cancel]",
+            "sign in to an OAuth provider",
+            _cmd_login,
+        ),
+        Command(
+            "logout",
+            "/logout [connection id]",
+            "sign out of an OAuth provider",
+            _cmd_logout,
+        ),
         Command(
             "mcp",
             "/mcp [action]",

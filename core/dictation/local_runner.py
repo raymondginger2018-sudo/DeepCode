@@ -108,7 +108,7 @@ class LocalParakeetClient:
                     timeout=self._timeout_seconds,
                     check=False,
                     **hidden_console_kwargs(),
-                )
+                stdin=subprocess.DEVNULL)
             except subprocess.TimeoutExpired as exc:
                 raise TranscriptionFailed(
                     f"Local dictation did not finish within {self._timeout_seconds:g}s",

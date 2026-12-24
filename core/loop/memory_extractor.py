@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from core.harness.memory import memory_dir
+from core.harness.memory_lifecycle import normalized_signature, split_frontmatter
 
 __all__ = [
     "ExtractedMemory",
@@ -57,9 +58,9 @@ _SYSTEM = (
 
 def _schema_hint(limit: int) -> str:
     return (
-        'Reply with JSON: {"memories": [{"title": "...", "body": "...", '
-        '"tags": ["..."]}]}. At most %d entries, each body under %d characters.'
-        % (max(1, limit), _MAX_BODY_CHARS)
+        f'Reply with JSON: {{"memories": [{{"title": "...", "body": "...", '
+        f'"tags": ["..."]}}]}}. At most {max(1, limit)} entries, each body '
+        f"under {_MAX_BODY_CHARS} characters."
     )
 
 
@@ -160,6 +161,40 @@ def _slug(title: str) -> str:
     return cleaned[:48] or "memory"
 
 
+def _existing_fact_signatures(root: Path) -> set[str]:
+    """Normalized fact bodies already on disk (title/tags/session ignored).
+
+    Title dedupe handles "the same note was offered again". This handles "the
+    same fact was offered under a different title" — an automatic capturer
+    derives titles from the body, and the model extractor paraphrases them,
+    so neither can rely on titles alone to notice a repeat.
+    """
+    signatures: set[str] = set()
+    try:
+        paths = sorted(root.glob("*.md"))
+    except OSError:
+        return signatures
+    for path in paths:
+        if path.name == "MEMORY.md":
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        _fields, body = split_frontmatter(text)
+        facts: list[str] = []
+        for line in body.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith(("Tags:", "Session:")):
+                continue
+            facts.append(stripped)
+        if facts:
+            signatures.add(normalized_signature("\n".join(facts)))
+    return signatures
+
+
 def _existing_pointer_targets(index: Path) -> set[str]:
     try:
         text = index.read_text(encoding="utf-8", errors="replace")
@@ -194,11 +229,15 @@ def write_extracted(
     existing_titles = {
         Path(target).stem.casefold() for target in existing if target.endswith(".md")
     }
+    existing_facts = _existing_fact_signatures(root)
     written: list[Path] = []
     pointers: list[str] = []
     for memory in memories:
         slug = _slug(memory.title)
         if slug.casefold() in existing_titles:
+            continue
+        signature = normalized_signature(memory.body)
+        if signature in existing_facts:
             continue
         target = root / f"{slug}.md"
         counter = 2
@@ -222,6 +261,7 @@ def write_extracted(
         )
         pointers.append(f"- [{memory.title}]({target.name}) — {hook}")
         existing_titles.add(slug.casefold())
+        existing_facts.add(signature)
     if pointers:
         try:
             current = index.read_text(encoding="utf-8", errors="replace")

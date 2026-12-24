@@ -206,6 +206,7 @@ class SessionRuntimeRegistry:
             permission_mode_override=permission_mode_override,
             agent_preset=agent_preset,
             project_hook_approval=project_hook_approval,
+            additional_directories=self._stored_directories(canonical),
         )
         runtime = self._runtimes.pop(session_id, None)
         if runtime is not None and runtime.active:
@@ -534,6 +535,19 @@ class SessionRuntimeRegistry:
         }
         if _accepts_keyword(create, "session_id"):
             create_kwargs["session_id"] = canonical.session_id
+        if _accepts_keyword(create, "auto_compact_window_override"):
+            # Persisted on the canonical Session so a resumed Session keeps the
+            # ``--autocompact`` window it was started with (service-side builds
+            # see it exactly like --add-dir roots).
+            stored_window = canonical.metadata.get("auto_compact_window")
+            if stored_window is not None:
+                create_kwargs["auto_compact_window_override"] = stored_window
+        if _accepts_keyword(create, "max_iterations_override"):
+            # Persisted ``--max-iterations`` cap: embedded and service-built
+            # sessions both honor it from canonical Session metadata.
+            stored_cap = canonical.metadata.get("max_iterations")
+            if isinstance(stored_cap, int) and not isinstance(stored_cap, bool) and stored_cap > 0:
+                create_kwargs["max_iterations_override"] = stored_cap
         if _accepts_keyword(create, "additional_directories"):
             # ``--add-dir`` roots are persisted on the canonical Session so a
             # resumed Session keeps the fence it was started with.
@@ -637,6 +651,7 @@ class SessionRuntimeRegistry:
             permission_mode_override=runtime.permission_mode_override,
             agent_preset=agent_preset,
             project_hook_approval=runtime.project_hook_approval,
+            additional_directories=self._stored_directories(canonical),
         )
         if runtime_key == runtime.runtime_key:
             return runtime
@@ -686,6 +701,7 @@ class SessionRuntimeRegistry:
         permission_mode_override: ExecutionPermissionMode | None,
         agent_preset: AgentPresetSnapshot | None = None,
         project_hook_approval: ProjectHookApproval | None = None,
+        additional_directories: tuple[str, ...] = (),
     ) -> object:
         resolver = getattr(self.factory, "runtime_key", None)
         if callable(resolver):
@@ -736,6 +752,19 @@ class SessionRuntimeRegistry:
                 if project_hook_approval is not None
                 else None
             ),
+            # ``/add-dir`` widens the write fence on an existing Session; a
+            # changed set must rebuild the resident agent, not keep the old
+            # roots until the process restarts.
+            tuple(additional_directories),
+        )
+
+    @staticmethod
+    def _stored_directories(canonical: Session) -> tuple[str, ...]:
+        stored = canonical.metadata.get("additional_directories")
+        if not isinstance(stored, (list, tuple)):
+            return ()
+        return tuple(
+            str(value) for value in stored if isinstance(value, str) and value.strip()
         )
 
     async def _evict_idle(self) -> None:

@@ -229,9 +229,46 @@ class LSPClient:
         self._last_text: dict[str, str] = {}
         self._closed = False
 
+    @property
+    def alive(self) -> bool:
+        """Whether the server process/reader are still usable."""
+        if self._closed or self._process is None:
+            return False
+        if self._process.returncode is not None:
+            return False
+        reader = self._reader_task
+        return not (reader is not None and reader.done())
+
+    async def _reset_process(self) -> None:
+        """Tear down cached state before starting a fresh server process."""
+        process = self._process
+        self._process = None
+        self._closed = False
+        if process is not None and process.returncode is None:
+            await terminate_process_tree(process)
+        reader = self._reader_task
+        self._reader_task = None
+        if reader is not None and not reader.done():
+            reader.cancel()
+            try:
+                await reader
+            except (asyncio.CancelledError, Exception):
+                pass
+        for future in list(self._pending.values()):
+            if not future.done():
+                future.cancel()
+        self._pending.clear()
+        self._diagnostic_events.clear()
+        self._diagnostics.clear()
+        self._opened.clear()
+        self._versions.clear()
+        self._last_text.clear()
+
     async def start(self) -> None:
-        if self._process is not None:
+        if self.alive:
             return
+        if self._process is not None or self._closed:
+            await self._reset_process()
         command = list(self.server.command)
         resolved = _which(command[0])
         if resolved is None:
@@ -433,6 +470,12 @@ class LSPClient:
         self._last_text[uri] = text
         version = self._versions.get(uri, 0) + 1
         self._versions[uri] = version
+        # A new open/change starts a fresh diagnostics cycle; drop any set
+        # event from the previous version so diagnostics() waits for the
+        # publish this request triggers instead of returning cached results.
+        event = self._diagnostic_events.get(_uri_key(uri))
+        if event is not None:
+            event.clear()
         if uri not in self._opened:
             await self._notify(
                 "textDocument/didOpen",
@@ -462,8 +505,13 @@ class LSPClient:
         try:
             await asyncio.wait_for(event.wait(), timeout=_DIAGNOSTIC_WAIT_S)
         except asyncio.TimeoutError:
+            # Clear on timeout so a late set cannot make the next call return
+            # stale diagnostics immediately.
+            event.clear()
             return []
-        event.clear()
+        except asyncio.CancelledError:
+            event.clear()
+            raise
         return list(self._diagnostics.get(uri, []))
 
     async def hover(self, path: Path, line: int, character: int) -> Any:
@@ -560,6 +608,18 @@ class LSPManager:
         )
         return matches[0]
 
+    def active_client_for(self, path: Path) -> LSPClient | None:
+        """The already-running client for ``path``, or None (no cold start).
+
+        Used by post-edit diagnostics: consulting a server the session has
+        already paid for is cheap, while starting one from a routine write is
+        not. Callers that want a server started use :meth:`client_for`.
+        """
+        server = self.server_for(path)
+        if server is None:
+            return None
+        return self._clients.get(server.name)
+
     async def client_for(self, path: Path) -> LSPClient | None:
         server = self.server_for(path)
         if server is None:
@@ -568,6 +628,15 @@ class LSPManager:
             return None
         async with self._lock:
             client = self._clients.get(server.name)
+            if client is not None and not client.alive:
+                # The cached server died; do not keep handing out a dead
+                # client whose start() used to no-op on a stale _process.
+                self._clients.pop(server.name, None)
+                try:
+                    await client.close()
+                except Exception:  # noqa: BLE001 - best-effort cleanup
+                    pass
+                client = None
             if client is None:
                 client = LSPClient(server, self.workspace)
                 await client.start()

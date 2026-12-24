@@ -28,9 +28,8 @@ from core.persistence.event_repository import EventRepository
 from core.persistence.execution_repository import TurnRepository
 from core.persistence.project_repository import ProjectRepository
 from core.persistence.thread_repository import ThreadRepository
-from core.safe_git import safe_git_options
+from core.safe_git import safe_git_env, safe_git_options
 from core.sessions import SessionStore
-
 
 MANIFEST_VERSION = 1
 
@@ -42,6 +41,26 @@ class WorktreeResult:
     branch: str
     disposition: str
     dirty: bool
+
+
+@dataclass(frozen=True, slots=True)
+class WorktreeOrphan:
+    """One managed worktree directory or manifest no Thread owns."""
+
+    thread_id: str
+    path: str
+    branch: str | None
+    reason: str
+    directory_exists: bool
+    manifest_exists: bool
+    manifest_valid: bool
+    dirty: bool
+
+
+@dataclass(frozen=True, slots=True)
+class WorktreePruneResult:
+    pruned: tuple[WorktreeOrphan, ...]
+    skipped: tuple[WorktreeOrphan, ...]
 
 
 class WorktreeService:
@@ -248,6 +267,185 @@ class WorktreeService:
             self._git(base, "branch", delete_flag, branch)
         return WorktreeResult(updated, str(path), branch, "cleaned", dirty)
 
+    def scan_orphans(self, project_id: str) -> list[WorktreeOrphan]:
+        """List managed worktree entries that no Thread of ``project_id`` owns.
+
+        Compares every directory under ``.<repo>.deepcode-worktrees`` and every
+        manifest under its ``.deepcode-manifests`` directory with the project's
+        Threads. A directory or manifest is an orphan when its Thread no longer
+        exists, no longer records a worktree, or points somewhere else. Only
+        entries whose manifest matches the managed location exactly are
+        considered safely prunable (``manifest_valid``).
+        """
+        project = self._load_project(project_id)
+        project_root = Path(project.canonical_path).resolve(strict=True)
+        base = self.git.repository_root(project_root)
+        if base != project_root:
+            raise ConflictError(
+                "worktree isolation requires the opened Project to be the Git root",
+                details={"projectPath": str(project_root), "gitRoot": str(base)},
+            )
+        worktrees_root = base.parent / f".{base.name}.deepcode-worktrees"
+        if not worktrees_root.is_dir():
+            return []
+        manifests_root = worktrees_root / ".deepcode-manifests"
+        with self.database.read() as connection:
+            threads = {
+                thread.id: thread
+                for thread in ThreadRepository(connection).list_all_for_project(
+                    project_id
+                )
+            }
+
+        candidates: set[str] = set()
+        try:
+            for entry in worktrees_root.iterdir():
+                if entry.name.startswith(".") or not entry.is_dir():
+                    continue
+                candidates.add(entry.name)
+        except OSError:
+            pass
+        if manifests_root.is_dir():
+            try:
+                for entry in manifests_root.glob("*.json"):
+                    if entry.is_file():
+                        candidates.add(entry.stem)
+            except OSError:
+                pass
+
+        base_resolved = base.resolve(strict=True)
+        orphans: list[WorktreeOrphan] = []
+        for thread_id in sorted(candidates):
+            expected_path = (worktrees_root / thread_id).resolve(strict=False)
+            expected_branch = f"deepcode/{thread_id}"
+            manifest = manifests_root / f"{thread_id}.json"
+            manifest_exists = manifest.is_file()
+            payload, payload_ok = self._read_manifest(manifest)
+            manifest_valid = payload_ok and payload == {
+                "version": MANIFEST_VERSION,
+                "threadId": thread_id,
+                "projectId": project_id,
+                "repositoryRoot": str(base_resolved),
+                "worktreePath": str(expected_path),
+                "branch": expected_branch,
+            }
+            thread = threads.get(thread_id)
+            if thread is None:
+                reason = "thread not found"
+            elif thread.worktree_path is None:
+                reason = "thread no longer owns a worktree"
+            elif Path(thread.worktree_path).resolve(strict=False) != expected_path:
+                reason = "thread points at another worktree path"
+            else:
+                continue
+
+            directory_exists = expected_path.is_dir()
+            branch = (
+                payload.get("branch")
+                if isinstance(payload, dict) and isinstance(payload.get("branch"), str)
+                else None
+            )
+            dirty = False
+            if directory_exists and (expected_path / ".git").exists():
+                try:
+                    dirty = self._dirty(expected_path)
+                except GitUnavailableError:
+                    dirty = False
+            orphans.append(
+                WorktreeOrphan(
+                    thread_id=thread_id,
+                    path=str(expected_path),
+                    branch=branch or expected_branch,
+                    reason=reason,
+                    directory_exists=directory_exists,
+                    manifest_exists=manifest_exists,
+                    manifest_valid=manifest_valid,
+                    dirty=dirty,
+                )
+            )
+        return orphans
+
+    def prune_orphans(
+        self,
+        project_id: str,
+        *,
+        delete_branch: bool = False,
+        force: bool = False,
+    ) -> WorktreePruneResult:
+        """Remove manifest-backed orphan worktrees for ``project_id``.
+
+        Only orphans whose manifest still matches the managed location are
+        removed. A directory with uncommitted changes is skipped unless
+        ``force`` is set; an entry whose directory is not a Git worktree or
+        whose manifest is missing/mismatched is reported in ``skipped`` and
+        left untouched. Thread rows are never modified.
+        """
+        project = self._load_project(project_id)
+        if project.trust_state is not TrustState.TRUSTED:
+            raise ProjectNotTrustedError("project must be trusted for worktree changes")
+        project_root = Path(project.canonical_path).resolve(strict=True)
+        base = self.git.repository_root(project_root)
+        if base != project_root:
+            raise ConflictError(
+                "worktree isolation requires the opened Project to be the Git root",
+                details={"projectPath": str(project_root), "gitRoot": str(base)},
+            )
+        worktrees_root = base.parent / f".{base.name}.deepcode-worktrees"
+        manifests_root = worktrees_root / ".deepcode-manifests"
+        pruned: list[WorktreeOrphan] = []
+        skipped: list[WorktreeOrphan] = []
+        needs_prune = False
+        for orphan in self.scan_orphans(project_id):
+            if not orphan.manifest_valid:
+                skipped.append(orphan)
+                continue
+            path = Path(orphan.path)
+            if orphan.directory_exists:
+                if not (path / ".git").exists():
+                    skipped.append(orphan)
+                    continue
+                if orphan.dirty and not force:
+                    skipped.append(orphan)
+                    continue
+                arguments = ["worktree", "remove"]
+                if force:
+                    arguments.append("--force")
+                arguments.append(str(path))
+                try:
+                    self._git(base, *arguments)
+                except GitUnavailableError:
+                    skipped.append(orphan)
+                    continue
+            needs_prune = True
+            (manifests_root / f"{orphan.thread_id}.json").unlink(missing_ok=True)
+            if delete_branch:
+                delete_flag = "-D" if force else "-d"
+                self._git(
+                    base,
+                    "branch",
+                    delete_flag,
+                    orphan.branch or f"deepcode/{orphan.thread_id}",
+                    check=False,
+                )
+            pruned.append(orphan)
+        if needs_prune:
+            self._git(base, "worktree", "prune", "--expire", "now", check=False)
+        return WorktreePruneResult(tuple(pruned), tuple(skipped))
+
+    @staticmethod
+    def _read_manifest(manifest: Path) -> tuple[object | None, bool]:
+        try:
+            return json.loads(manifest.read_text(encoding="utf-8")), True
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None, False
+
+    def _load_project(self, project_id: str) -> Project:
+        with self.database.read() as connection:
+            project = ProjectRepository(connection).get(project_id)
+        if project is None:
+            raise ProjectNotFoundError(f"project not found: {project_id}")
+        return project
+
     @staticmethod
     def _manifest_path(base: Path, thread_id: str) -> Path:
         return (
@@ -420,9 +618,9 @@ class WorktreeService:
                 encoding="utf-8",
                 errors="replace",
                 timeout=60,
-                env={**os.environ, "LC_ALL": "C"},
+                env=safe_git_env(os.environ),
                 **hidden_console_kwargs(),
-            )
+            stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise GitUnavailableError(f"Git worktree command failed: {exc}") from exc
         if check and completed.returncode != 0:

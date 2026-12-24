@@ -252,6 +252,15 @@ class McpSessionRuntime:
         return dict(self._capabilities)
 
     @property
+    def handover_snapshots(self) -> dict[str, dict[str, Any]]:
+        """Lifecycle state/history per connection (no header values)."""
+        return {
+            server_id: connection.handover_snapshot
+            for server_id, connection in sorted(self._connections.items())
+            if hasattr(connection, "handover_snapshot")
+        }
+
+    @property
     def statuses(self) -> tuple[McpServerRuntimeStatus, ...]:
         return tuple(self._statuses[key] for key in sorted(self._statuses))
 
@@ -522,6 +531,11 @@ class McpSessionRuntime:
             existing = self._connections.get(server_id)
             if existing is not None and existing.ready:
                 return True
+            if existing is not None:
+                # A dead connection cannot be reused; close it so its
+                # handover state closes cleanly before the replacement opens.
+                self._connections.pop(server_id, None)
+                await existing.close()
             server = next(
                 (s for s in self.plan.servers if s.server_id == server_id),
                 None,
@@ -585,6 +599,82 @@ class McpSessionRuntime:
             self._registered_tools = (*self._registered_tools, *registered)
             self._publish_statuses()
             return True
+
+    async def refresh_tools_if_dirty(self) -> bool:
+        """Apply ``tools/list_changed`` before the next Turn builds its tools.
+
+        The runner calls this at a Turn boundary, so a request that is already
+        in flight keeps the catalog it started with. A failed re-list keeps the
+        previous set (and stays dirty, so the next boundary retries).
+        """
+        if not self._connections:
+            return False
+        async with self._lock:
+            if self._closed:
+                return False
+            dirty = [
+                connection
+                for connection in self._connections.values()
+                if connection.tools_dirty
+            ]
+        if not dirty:
+            return False
+        # Re-list outside the runtime lock: a hung or slow server must not
+        # block other MCP operations while its tools/list is in flight. The
+        # extension RequestExecutionEngine supplies bounded concurrency from
+        # the active profile while keeping every successful catalog.
+        from core.extension_api.runtime_bridge import run_request_batch
+
+        refreshed: list[tuple[McpConnection, tuple[Any, ...]]] = []
+        if dirty:
+            run = await run_request_batch(
+                lambda connection: connection.refresh_tools(),
+                [(connection, connection.server.server_id) for connection in dirty],
+                retention="keep_all",
+            )
+            for item in run.results:
+                if item.ok and item.response is not None:
+                    refreshed.append((item.item, item.response))
+        if not refreshed:
+            return False
+        changed = False
+        async with self._lock:
+            if self._closed:
+                return False
+            for connection, definitions in refreshed:
+                if (
+                    self._connections.get(connection.server.server_id)
+                    is not connection
+                ):
+                    continue
+                self._reconcile_server_tools(connection, definitions)
+                changed = True
+            if changed:
+                self._publish_statuses()
+        return changed
+
+    def _reconcile_server_tools(
+        self,
+        connection: McpConnection,
+        definitions: tuple[Any, ...],
+    ) -> None:
+        """Replace one server's visible tools with its fresh catalog."""
+        server = connection.server
+        previous = self._statuses.get(server.server_id)
+        old_names = set(previous.tool_names) if previous is not None else set()
+        for name in old_names:
+            self.registry.unregister(name)
+        self._identity_entries = [
+            entry for entry in self._identity_entries if entry[0] != server.server_id
+        ]
+        registered = self._register_server_tools(
+            connection,
+            definitions,
+            used=set(self.registry.tool_names),
+        )
+        self._registered_tools = tuple(
+            name for name in self._registered_tools if name not in old_names
+        ) + tuple(registered)
 
     def _register_server_tools(
         self,

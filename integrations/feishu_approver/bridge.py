@@ -353,8 +353,22 @@ class ApprovalBridge:
     async def _connect_rpc(self) -> None:
         """Connect (starting the service if needed); notify drives live events."""
         initialize = {"protocolVersion": PROTOCOL_VERSION, "clientInfo": _CLIENT_INFO}
-        self._rpc = self._client_factory(self._files, self._on_notify)
-        info = await self._rpc.connect(initialize, start=True)
+        candidate = self._client_factory(self._files, self._on_notify)
+        try:
+            info = await candidate.connect(initialize, start=True)
+        except BaseException:
+            self._rpc = None
+            close = getattr(candidate, "close", None)
+            if callable(close):
+                try:
+                    await close()
+                except Exception:
+                    logger.debug(
+                        "feishu-approver: failed candidate close raised",
+                        exc_info=True,
+                    )
+            raise
+        self._rpc = candidate
         logger.info(
             "feishu-approver: connected to app_server %s", info.get("serviceInfo")
         )
@@ -490,11 +504,17 @@ class ApprovalBridge:
             return
         self.diag.count("timeout_auto")
         self.diag.event(f"approval timeout -> {self.settings.timeout_action}")
-        message_id = str(entry.get("messageId") or "")
+        message_ids = [str(item) for item in entry.get("messageIds") or [] if item]
+        if not message_ids and entry.get("messageId"):
+            message_ids = [str(entry.get("messageId"))]
         decision = _TIMEOUT_DECISIONS[self.settings.timeout_action]
         self._schedule(
             self._finish(
-                approval_id, decision, "timeout", by="auto", message_id=message_id
+                approval_id,
+                decision,
+                "timeout",
+                by="auto",
+                message_ids=message_ids,
             )
         )
 
@@ -506,8 +526,9 @@ class ApprovalBridge:
         *,
         by: str,
         message_id: str = "",
+        message_ids: list[str] | None = None,
     ) -> bool:
-        """Record a decision and (best-effort) patch the card to show it."""
+        """Record a decision and (best-effort) patch the cards to show it."""
         ok = await self._respond(approval_id, decision, note)
         if ok:
             self.diag.count(f"decision_{decision}")
@@ -518,11 +539,15 @@ class ApprovalBridge:
             ok,
             by,
         )
-        if ok and message_id:
-            try:
-                await self._patch_card(message_id, approval_id, decision, by)
-            except Exception:
-                logger.debug("feishu-approver: card patch failed", exc_info=True)
+        if ok:
+            targets = message_ids or ([message_id] if message_id else [])
+            for target in targets:
+                try:
+                    await self._patch_card(target, approval_id, decision, by)
+                except Exception:
+                    logger.debug(
+                        "feishu-approver: card patch failed for %s", target, exc_info=True
+                    )
         return ok
 
     async def _send_card(self, approval: dict[str, Any]) -> None:
@@ -537,22 +562,27 @@ class ApprovalBridge:
         targets = self.settings.chat_ids or self.settings.open_ids
         if not targets:
             raise RuntimeError("no Feishu recipients configured")
-        body = {
-            "receive_id": targets[0],
-            "msg_type": "interactive",
-            "content": json.dumps(card, ensure_ascii=False),
-        }
-        message_id = await asyncio.to_thread(
-            self._create_message, receive_id_type, body
-        )
+        content = json.dumps(card, ensure_ascii=False)
+        message_ids: list[str] = []
+        for target in targets:
+            body = {
+                "receive_id": target,
+                "msg_type": "interactive",
+                "content": content,
+            }
+            message_id = await asyncio.to_thread(
+                self._create_message, receive_id_type, body
+            )
+            message_ids.append(message_id)
         with self._pending_lock:
             entry = self._pending.get(str(approval.get("id") or ""))
             if entry is not None:
-                entry["messageId"] = message_id
+                entry["messageId"] = message_ids[0] if message_ids else ""
+                entry["messageIds"] = message_ids
         logger.info(
-            "feishu-approver: prompt card sent approval=%s message=%s",
+            "feishu-approver: prompt card sent approval=%s messages=%s",
             approval.get("id"),
-            message_id,
+            message_ids,
         )
 
     def _create_message(self, receive_id_type: str, body: dict[str, Any]) -> str:
@@ -770,7 +800,9 @@ class ApprovalBridge:
         entry = self._take_pending(approval_id)
         if entry is None:
             return self._toast("warning", "Already resolved or unknown.")
-        message_id = str(entry.get("messageId") or "")
+        message_ids = [str(item) for item in entry.get("messageIds") or [] if item]
+        if not message_ids and entry.get("messageId"):
+            message_ids = [str(entry.get("messageId"))]
         logger.info(
             "feishu-approver: card click approval=%s action=%s by=%s",
             approval_id,
@@ -784,7 +816,7 @@ class ApprovalBridge:
                 decision,
                 f"feishu:{action_name}",
                 by=open_id,
-                message_id=message_id,
+                message_ids=message_ids,
             )
         )
         return self._toast("success", f"{_DECISION_LABELS[decision]}.")

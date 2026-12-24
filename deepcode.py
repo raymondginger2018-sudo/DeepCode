@@ -86,7 +86,43 @@ def _bootstrap_logging() -> None:
 
 def main():
     """Main function"""
+    from core.harness.process_hardening import pre_main_hardening
+
+    pre_main_hardening()
     _bootstrap_logging()
+
+    # Global --profile flag (fast|balanced|deep|ci|low_noise or a JSON profile
+    # path). It is accepted before or after the subcommand, validated once,
+    # exported through DEEPCODE_PROFILE, and removed before dispatch so every
+    # existing argument parser stays unchanged.
+    _profile_value: str | None = None
+    _filtered_args: list[str] = []
+    _index = 1
+    while _index < len(sys.argv):
+        _arg = sys.argv[_index]
+        if _arg == "--profile":
+            if _index + 1 >= len(sys.argv):
+                print("error: --profile requires a value", file=sys.stderr)
+                raise SystemExit(2)
+            _profile_value = sys.argv[_index + 1]
+            _index += 2
+            continue
+        if _arg.startswith("--profile="):
+            _profile_value = _arg.split("=", 1)[1]
+            _index += 1
+            continue
+        _filtered_args.append(_arg)
+        _index += 1
+    if _profile_value is not None:
+        from core.extension_api.profiles import ProfileError, resolve_profile
+
+        try:
+            _profile = resolve_profile(_profile_value)
+        except ProfileError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        os.environ["DEEPCODE_PROFILE"] = _profile_value.strip()
+        sys.argv = [sys.argv[0], *_filtered_args]
 
     # Parse command line arguments
     if len(sys.argv) > 1:
@@ -127,6 +163,16 @@ def main():
             from cli.hooks_cli import run as hooks_run
 
             raise SystemExit(hooks_run(sys.argv[2:]))
+        elif sys.argv[1] == "import":
+            # Import sessions, instructions and skills from Codex / Claude Code.
+            from cli.import_cli import run as import_run
+
+            raise SystemExit(import_run(sys.argv[2:]))
+        elif sys.argv[1] in {"import-api", "api-import"}:
+            # Normalize OpenAPI/Postman/HAR/Burp XML/WSDL/MCP/SARIF/SBOM.
+            from cli.import_api_cli import run as import_api_run
+
+            raise SystemExit(import_api_run(sys.argv[2:]))
         elif sys.argv[1] in {"provider", "providers"}:
             from cli.provider_cli import run as provider_run
 
@@ -135,6 +181,18 @@ def main():
             from cli.service_cli import run as service_run
 
             raise SystemExit(service_run(sys.argv[2:]))
+        elif sys.argv[1] == "doctor":
+            # Read-only report of configuration, database, service and the
+            # security posture actually in force (mode, sandbox, fence).
+            from cli.doctor_cli import run as doctor_run
+
+            raise SystemExit(doctor_run(sys.argv[2:]))
+        elif sys.argv[1] in {"sandbox-user", "sandbox_user"}:
+            # The one privileged step of the Windows write-fence backend, plus
+            # a read-only status view (see core/harness/sandbox_user.py).
+            from cli.sandbox_user_cli import run as sandbox_user_run
+
+            raise SystemExit(sandbox_user_run(sys.argv[2:]))
         elif sys.argv[1] == "desktop":
             from cli.desktop_cli import run as desktop_run
 
@@ -147,20 +205,37 @@ def main():
             from app_server.service import main as serve_main
 
             raise SystemExit(serve_main(sys.argv[2:]))
+        elif sys.argv[1] == "acp":
+            # Agent Client Protocol over stdio for Zed / JetBrains / Neovim /
+            # Emacs. Optional dependency; the CLI reports a missing install.
+            from cli.acp_cli import run as acp_run
+
+            raise SystemExit(acp_run(sys.argv[2:]))
+        elif sys.argv[1] in {"agents", "agent"}:
+            # Durable sub-agent run records (survive the parent process).
+            from cli.agents_cli import run as agents_run
+
+            raise SystemExit(agents_run(sys.argv[2:]))
         elif sys.argv[1] in {"session", "sessions"}:
             from cli.session_cli import run as session_run
 
             raise SystemExit(session_run(sys.argv[2:]))
-        elif sys.argv[1] == "ink":
-            # Explicit spelling of the default client (Node/Ink over the
-            # app-server). `deepcode` with no subcommand reaches it too.
-            from cli.ink_launcher import run_ink
+        elif sys.argv[1] in {"tui", "ink"}:
+            # Explicit spelling of the default TUI (Node client over the
+            # app-server). `deepcode` with no subcommand reaches it too;
+            # `ink` stays as a legacy alias.
+            from cli.tui_launcher import run_tui
 
-            raise SystemExit(run_ink(sys.argv[2:]))
-        elif sys.argv[1] in {"chat", "tui"}:
+            raise SystemExit(run_tui(sys.argv[2:]))
+        elif sys.argv[1] in {"chat", "classic-tui"}:
             from cli.tui.app import main as tui_main
 
             raise SystemExit(tui_main(sys.argv[2:]))
+        elif sys.argv[1] == "workflow":
+            # Deterministic JSON workflows: validate/inspect/run.
+            from cli.workflow_dsl_cli import run as workflow_run
+
+            raise SystemExit(workflow_run(sys.argv[2:]))
         elif sys.argv[1] == "exec":
             from cli.exec_cli import main as exec_main
 
@@ -196,10 +271,10 @@ def main():
                     [
                         "",
                         "Usage:",
-                        row("deepcode", "Open the INK terminal client (default)"),
-                        row("deepcode ink", "Open the INK terminal client"),
+                        row("deepcode", "Open the TUI (default)"),
+                        row("deepcode tui", "Open the TUI"),
                         row(
-                            "deepcode tui",
+                            "deepcode classic-tui",
                             "Open the classic Python TUI (alias: chat)",
                         ),
                         row("deepcode desktop", "Open the native desktop client"),
@@ -212,6 +287,14 @@ def main():
                         row(
                             "deepcode service <command>",
                             "Manage the background service",
+                        ),
+                        row(
+                            "deepcode doctor",
+                            "Report config, MCP, approvals, sessions, service and security posture",
+                        ),
+                        row(
+                            "deepcode sandbox-user status|setup|uninstall",
+                            "Set up the Windows write-fence sandbox user",
                         ),
                         row(
                             "deepcode serve --foreground",
@@ -229,6 +312,14 @@ def main():
                         row(
                             "deepcode hooks status|approve",
                             "Show and approve a project's hooks",
+                        ),
+                        row(
+                            "deepcode import --from codex|claude-code",
+                            "Import sessions, instructions and skills from another agent",
+                        ),
+                        row(
+                            "deepcode import-api <file>",
+                            "Normalize OpenAPI/Postman/HAR/Burp XML/WSDL/MCP/SARIF/SBOM artifacts",
                         ),
                         row(
                             "deepcode provider <command>",
@@ -270,43 +361,55 @@ def main():
                             "deepcode feishu start",
                             "Run the Feishu approval bridge / remote control",
                         ),
-                        "",
-                        "Examples:",
-                        row("deepcode --trust", "Start INK in a project you trust"),
                         row(
-                            "deepcode --resume <thread-id>",
-                            "Continue an INK conversation",
+                            "deepcode acp",
+                            "Serve ACP over stdio for Zed/JetBrains/Neovim/Emacs",
                         ),
                         row(
-                            "deepcode tui --resume <session-id>",
+                            "deepcode agents list|show|watch",
+                            "Inspect or live-monitor sub-agent runs on disk",
+                        ),
+                        row(
+                            "deepcode agents resume",
+                            "Continue a recorded sub-agent (needs --trust)",
+                        ),
+                        "",
+                        "Examples:",
+                        row("deepcode --trust", "Start the TUI in a project you trust"),
+                        row(
+                            "deepcode --resume <thread-id>",
+                            "Continue a TUI conversation",
+                        ),
+                        row(
+                            "deepcode classic-tui --resume <session-id>",
                             "Continue a classic TUI conversation",
                         ),
                         row("deepcode provider list", "Show model connections"),
                         row("deepcode service status", "Check the background service"),
                         "",
                         "Run 'deepcode <command> --help' for command options.",
-                        "Run 'deepcode ink --help' for INK options.",
-                        "Run 'deepcode tui --help' for classic TUI options.",
-                        "Set DEEPCODE_DEFAULT_TUI=1 to make bare 'deepcode' open the TUI.",
+                        "Run 'deepcode tui --help' for TUI options.",
+                        "Run 'deepcode classic-tui --help' for classic TUI options.",
+                        "Set DEEPCODE_CLASSIC_TUI=1 to make bare 'deepcode' open the classic TUI.",
                         "",
                     ]
                 )
             )
             return
         elif sys.argv[1].startswith("-"):
-            # DEEPCODE is one product with two interactive surfaces. INK is
+            # DEEPCODE is one product with two interactive surfaces. The TUI is
             # the default; flags it alone understands (--project, --prompt,
-            # --no-cold-start, ...) and an INK-format --resume route there.
+            # --no-cold-start, ...) and a TUI-format --resume route there.
             # Classic TUI flags (-w, -m, -c, --access, UUID --resume) keep the
-            # pre-integration path, and `deepcode tui` is always explicit.
-            from cli.ink_launcher import (
-                prefers_legacy_tui,
-                run_ink,
-                should_route_to_ink,
+            # pre-integration path, and `deepcode classic-tui` is always explicit.
+            from cli.tui_launcher import (
+                prefers_classic_tui,
+                run_tui,
+                should_route_to_tui,
             )
 
-            if not prefers_legacy_tui() and should_route_to_ink(sys.argv[1:]):
-                raise SystemExit(run_ink(sys.argv[1:]))
+            if not prefers_classic_tui() and should_route_to_tui(sys.argv[1:]):
+                raise SystemExit(run_tui(sys.argv[1:]))
             from cli.tui.app import main as tui_main
 
             raise SystemExit(tui_main(sys.argv[1:]))
@@ -316,21 +419,21 @@ def main():
             print("Run 'deepcode --help' for usage information.")
             sys.exit(1)
     else:
-        # Default (no arguments) -> INK, the product's integrated front door.
-        # `deepcode tui` opens the classic Python TUI, and
-        # `DEEPCODE_DEFAULT_TUI=1` restores the old bare-command behaviour.
+        # Default (no arguments) -> the TUI, the product's integrated front door.
+        # `deepcode classic-tui` opens the classic Python TUI, and
+        # `DEEPCODE_CLASSIC_TUI=1` restores the old bare-command behaviour.
         #
         # Piped stdin keeps the classic TUI: `echo task | deepcode` was a
-        # Python one-shot before integration, and INK's headless mode wants an
+        # Python one-shot before integration, and the TUI's headless mode wants an
         # explicit --prompt flag rather than reading a bare pipe.
-        from cli.ink_launcher import prefers_legacy_tui, run_ink
+        from cli.tui_launcher import prefers_classic_tui, run_tui
 
         interactive = getattr(sys.stdin, "isatty", lambda: False)()
-        if prefers_legacy_tui() or not interactive:
+        if prefers_classic_tui() or not interactive:
             from cli.tui.app import main as tui_main
 
             raise SystemExit(tui_main())
-        raise SystemExit(run_ink())
+        raise SystemExit(run_tui())
 
 
 if __name__ == "__main__":

@@ -26,8 +26,10 @@ class GetGoalTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Read the latest Thread Goal, status, usage, and whether this Turn "
-            "may update it."
+            "Read the latest Thread Goal: status, usage, and whether this Turn "
+            "may update it. Use at the start of a Turn or after a plan change "
+            "to confirm what you are working toward; change status via "
+            "update_goal, not this tool."
         )
 
     @property

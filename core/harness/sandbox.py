@@ -1,7 +1,7 @@
 """Platform sandbox command wrapping (mechanism only).
 
 Given a shell command and a :class:`SandboxPolicy`, produce an equivalent
-command that runs confined to a set of writable roots. Three backends:
+command that runs confined to a set of writable roots. Backends:
 
 * **macOS** — ``sandbox-exec`` (seatbelt) with a generated ``.sbpl`` policy
   that is **closed-by-default** (``(deny default)``, Chrome-inspired, C4b):
@@ -21,16 +21,24 @@ command that runs confined to a set of writable roots. Three backends:
   network (or filters it by domain) an :class:`~core.harness.network_sandbox.EgressProxy`
   is started in the parent and handed to the child through the proxy
   environment variables.
+* **Windows (opt-in)** — ``sandbox-user``: the command runs as a dedicated
+  local user whose NTFS grants cover the workspace only, so writes elsewhere
+  are denied by the OS. Setup is a one-time elevated step
+  (``deepcode sandbox-user setup``); the token is an ordinary user token, so
+  pipes, PowerShell, node and git behave normally. The launcher
+  (``core.harness.windows_sandbox_user``) fails closed when setup is
+  incomplete. The egress gate is the same loopback proxy as ``job``.
 
 Honest boundary: the reference agent adds seccomp-bpf + Landlock on Linux;
 those are kernel facilities Python cannot install from userspace, so DeepCode
 relies on bubblewrap's namespaces (a real, standard isolation primitive) rather
-than faking an equivalent. On Windows, a userspace write-fence (like seatbelt's
-or bubblewrap's) needs disk quotas or an AppContainer/SILO; the Job Object
-backend intentionally does not fake it — it provides process-tree isolation and
-leaves write restriction to explicit approval. The Windows network gate is a
-loopback filtering proxy: it confines clients that honour the proxy variables,
-not raw sockets (see :mod:`core.harness.network_sandbox`).
+than faking an equivalent. On Windows, the Job Object backend intentionally
+does not fake a write-fence — it provides process-tree isolation and leaves
+write restriction to explicit approval. The opt-in ``sandbox-user`` backend
+is the real fence there: NTFS grants on a separate local account (see
+:mod:`core.harness.sandbox_user`). The Windows network gate on either backend
+is a loopback filtering proxy: it confines clients that honour the proxy
+variables, not raw sockets (see :mod:`core.harness.network_sandbox`).
 
 If no backend is available :func:`sandbox_backend` returns ``"none"`` and
 :func:`wrap_shell_command` returns the command unchanged — callers must decide
@@ -57,13 +65,14 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from loguru import logger
 
-from core.harness.network_sandbox import EgressProxy, NetworkPolicy
+from core.harness.network_sandbox import EgressProxy, NetworkPolicy, SecretBinding
 from core.harness.permissions import (
     public_files_in_sensitive_locations,
-    sensitive_locations,
+    sensitive_locations_with_env,
 )
 from core.platform_compat import script_command
 
@@ -83,6 +92,9 @@ _SHELL_ENV_VAR = "DEEPCODE_SHELL"
 
 _WINDOWS_JOB_LAUNCHER = os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "windows_sandbox.py"
+)
+_WINDOWS_USER_LAUNCHER = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "windows_sandbox_user.py"
 )
 
 
@@ -140,6 +152,23 @@ def default_shell() -> str:
     return _probe_shell()
 
 
+def _shadow_denied_paths(workspace: str) -> tuple[str, ...]:
+    """P0-5 Python shadow files registered by :mod:`core.harness.sandbox_shadow`.
+
+    Merged into ``SandboxPolicy.unreadable`` so the path-gating backends
+    (seatbelt / bwrap) deny reads of extension modules that would run in
+    place of readable source; ``import`` of those modules fails inside the
+    sandbox.
+    """
+
+    try:
+        from core.harness.sandbox_shadow import load_denied_paths
+
+        return load_denied_paths(workspace)
+    except Exception:  # noqa: BLE001 - a broken deny store must not break policy builds
+        return ()
+
+
 @dataclass(frozen=True)
 class SandboxPolicy:
     """What a sandboxed command may write to and whether it has network.
@@ -162,6 +191,13 @@ class SandboxPolicy:
     unreadable: tuple[str, ...] = ()
     readable: tuple[str, ...] = ()
     read_only_roots: tuple[str, ...] = ()
+    #: Placeholder secret bindings handed to the Windows egress proxy; the
+    #: child receives placeholders and the proxy substitutes them only after
+    #: the destination passed the host policy.
+    proxy_secrets: tuple[SecretBinding, ...] = ()
+    #: Whether the Windows egress proxy inspects HTTPS ``CONNECT`` tunnels
+    #: through an ephemeral CA (off by default; needs ``cryptography``).
+    proxy_mitm: bool = False
 
     @classmethod
     def for_workspace(
@@ -171,6 +207,8 @@ class SandboxPolicy:
         allow_network: bool = False,
         allowed_domains: tuple[str, ...] = (),
         denied_domains: tuple[str, ...] = (),
+        proxy_secrets: tuple[SecretBinding, ...] = (),
+        proxy_mitm: bool = False,
     ) -> SandboxPolicy:
         root = os.path.abspath(str(workspace))
         return cls(
@@ -178,8 +216,10 @@ class SandboxPolicy:
             allow_network=allow_network,
             allowed_domains=tuple(allowed_domains),
             denied_domains=tuple(denied_domains),
-            unreadable=sensitive_locations(),
+            unreadable=sensitive_locations_with_env() + _shadow_denied_paths(root),
             readable=public_files_in_sensitive_locations(),
+            proxy_secrets=tuple(proxy_secrets),
+            proxy_mitm=bool(proxy_mitm),
         )
 
     @classmethod
@@ -190,19 +230,24 @@ class SandboxPolicy:
         allow_network: bool = False,
         allowed_domains: tuple[str, ...] = (),
         denied_domains: tuple[str, ...] = (),
+        proxy_secrets: tuple[SecretBinding, ...] = (),
+        proxy_mitm: bool = False,
     ) -> SandboxPolicy:
         """A command that may inspect ``workspace`` but not change it.
 
         Only the ephemeral areas stay writable, so test runners can still keep
         their caches and temporary files there.
         """
+        root = os.path.abspath(str(workspace))
         return cls(
             allow_network=allow_network,
             allowed_domains=tuple(allowed_domains),
             denied_domains=tuple(denied_domains),
-            unreadable=sensitive_locations(),
+            unreadable=sensitive_locations_with_env() + _shadow_denied_paths(root),
             readable=public_files_in_sensitive_locations(),
-            read_only_roots=(os.path.abspath(str(workspace)),),
+            read_only_roots=(root,),
+            proxy_secrets=tuple(proxy_secrets),
+            proxy_mitm=bool(proxy_mitm),
         )
 
     def normalized_roots(self) -> list[str]:
@@ -210,7 +255,25 @@ class SandboxPolicy:
 
 
 def sandbox_backend() -> str:
-    """Return the active backend: ``"seatbelt"`` | ``"bwrap"`` | ``"job"`` | ``"none"``."""
+    """Return the active backend.
+
+    ``"seatbelt"`` | ``"bwrap"`` | ``"job"`` | ``"sandbox-user"`` | ``"none"``.
+    """
+    forced = os.environ.get("DEEPCODE_SANDBOX_BACKEND", "").strip().lower()
+    if forced in {"none", "off", "disabled"}:
+        return "none"
+    if forced in {"sandbox-user", "sandbox_user", "sandboxuser", "user"}:
+        # Opt-in and only when the one-time setup actually completed and its
+        # smoke test passed. A requested-but-unready backend degrades to
+        # "none" (approval-first) rather than pretending a fence exists;
+        # ``deepcode doctor`` names the missing step.
+        from core.harness.sandbox_user import sandbox_user_ready
+
+        return "sandbox-user" if sandbox_user_ready() else "none"
+    if forced == "docker":
+        from core.harness.docker_sandbox import docker_available
+
+        return "docker" if docker_available() else "none"
     system = platform.system()
     if system == "Darwin" and os.path.exists(_MACOS_SANDBOX_EXEC):
         return "seatbelt"
@@ -605,12 +668,48 @@ def _windows_network_gate_needed(policy: SandboxPolicy) -> bool:
         not policy.allow_network
         or bool(policy.allowed_domains)
         or bool(policy.denied_domains)
+        or bool(policy.proxy_secrets)
+        or bool(policy.proxy_mitm)
     )
+
+
+def _windows_egress(
+    policy: SandboxPolicy,
+) -> tuple[dict[str, str], EgressProxy | None]:
+    """Start the loopback egress gate for a Windows backend when needed.
+
+    Windows has no in-kernel socket fence on either backend. When the policy
+    denies or filters egress, start the filtering proxy and hand it to the
+    child through the proxy variables; if it cannot start, fail closed rather
+    than run the command with the policy silently discarded.
+    """
+
+    if not _windows_network_gate_needed(policy):
+        return {}, None
+    proxy = EgressProxy(
+        NetworkPolicy(
+            allow_network=policy.allow_network,
+            allowed_domains=policy.allowed_domains,
+            denied_domains=policy.denied_domains,
+        ),
+        secrets=tuple(policy.proxy_secrets),
+        mitm=bool(policy.proxy_mitm),
+    )
+    try:
+        proxy.start()
+    except OSError as exc:
+        raise OSError(
+            "Windows network sandbox could not start its egress filter "
+            f"({exc}); refusing to run with the network unfenced"
+        ) from exc
+    return proxy.environment(), proxy
 
 
 def wrap_argv_command(
     inner_argv: list[str],
     policy: SandboxPolicy,
+    *,
+    read_only: bool | None = None,
 ) -> WrappedCommand:
     """Wrap an already-tokenized command (argv list) inside the sandbox.
 
@@ -620,6 +719,30 @@ def wrap_argv_command(
     ``backend="none"`` (caller degrades safely).
     """
     backend = sandbox_backend()
+
+    if backend == "docker":
+        from core.harness.docker_sandbox import build_docker_argv
+
+        workspace = next(
+            (root for root in policy.writable_roots if root),
+            policy.read_only_roots[0] if policy.read_only_roots else os.getcwd(),
+        )
+        writable = tuple(policy.writable_roots)
+        docker_read_only = tuple(policy.read_only_roots)
+        if not writable:
+            # A read-only profile must not mount its workspace writable just
+            # because the container needs a workdir.
+            docker_read_only = docker_read_only or (workspace,)
+        return WrappedCommand(
+            argv=build_docker_argv(
+                inner_argv,
+                workspace=workspace,
+                writable_roots=writable,
+                read_only_roots=docker_read_only,
+                allow_network=policy.allow_network,
+            ),
+            backend=backend,
+        )
 
     if backend == "seatbelt":
         # Inline, not a file: a profile file would sit in the temp directory,
@@ -693,30 +816,31 @@ def wrap_argv_command(
         # ``ModuleNotFoundError: No module named 'core'`` from any cwd outside
         # the checkout; the absolute path resolves from anywhere.
         #
-        # Windows has no in-kernel network fence here (a Job Object does not
-        # gate sockets). When the policy denies or filters egress, start the
-        # loopback filtering proxy and hand it to the child through the proxy
-        # variables. If it cannot start, fail closed: running the command
-        # unfenced would silently discard the policy.
-        proxy: EgressProxy | None = None
-        extra_env: dict[str, str] = {}
-        if _windows_network_gate_needed(policy):
-            proxy = EgressProxy(
-                NetworkPolicy(
-                    allow_network=policy.allow_network,
-                    allowed_domains=policy.allowed_domains,
-                    denied_domains=policy.denied_domains,
-                )
-            )
-            try:
-                proxy.start()
-            except OSError as exc:
-                raise OSError(
-                    "Windows network sandbox could not start its egress filter "
-                    f"({exc}); refusing to run with the network unfenced"
-                ) from exc
-            extra_env = proxy.environment()
+        # The Job Object does not gate sockets; the egress gate below does.
+        extra_env, proxy = _windows_egress(policy)
         argv = [*script_command(_WINDOWS_JOB_LAUNCHER), "--", *inner_argv]
+        return WrappedCommand(
+            argv=argv, backend=backend, extra_env=extra_env, proxy=proxy
+        )
+
+    if backend == "sandbox-user":
+        # Real NTFS write fence: the command runs as a dedicated local user
+        # whose grants cover the workspace only (see sandbox_user.py). When
+        # setup installed a profile capability SID the relay also mints a
+        # WRITE_RESTRICTED token (Codex-style): workspace-write carries the
+        # sandbox account SID + profile capability; read-only carries only the
+        # profile capability so the workspace stays denied without re-ACLing
+        # per command. The
+        # launcher fails closed when setup is incomplete; the egress gate is
+        # the same loopback proxy as the Job Object backend.
+        if read_only is None:
+            read_only = bool(policy.read_only_roots) and not policy.writable_roots
+        extra_env, proxy = _windows_egress(policy)
+        extra_env = dict(extra_env or {})
+        extra_env["DEEPCODE_SANDBOX_MODE"] = (
+            "readonly" if read_only else "workspace-write"
+        )
+        argv = [*script_command(_WINDOWS_USER_LAUNCHER), "--", *inner_argv]
         return WrappedCommand(
             argv=argv, backend=backend, extra_env=extra_env, proxy=proxy
         )
@@ -736,6 +860,7 @@ def wrap_shell_command(
     policy: SandboxPolicy,
     *,
     shell: str | None = None,
+    read_only: bool | None = None,
 ) -> WrappedCommand:
     """Wrap a shell ``command`` string so it runs inside the sandbox.
 
@@ -751,6 +876,7 @@ def wrap_shell_command(
     return wrap_argv_command(
         _shell_command_argv(command, shell or default_shell()),
         policy,
+        read_only=read_only,
     )
 
 
@@ -827,6 +953,8 @@ def build_exec_command(
     shell: str | None = None,
     enabled: bool | None = None,
     read_only: bool = False,
+    proxy_secrets: tuple[SecretBinding, ...] = (),
+    proxy_mitm: bool = False,
 ) -> WrappedCommand:
     """Build the (possibly sandboxed) command a tool executor should run.
 
@@ -875,17 +1003,45 @@ def build_exec_command(
     )
 
     if read_only:
-        if not fences_writes():
-            raise OSError("no sandbox here can keep the workspace read-only")
+        active_backend = sandbox_backend()
+        if not fences_writes(active_backend):
+            raise OSError(
+                "no active sandbox can keep the workspace read-only "
+                f"(backend: {describe_backend(active_backend)}). Use read/grep/"
+                "glob to inspect files, or enable a write-fencing backend "
+                "(macOS seatbelt, Linux bwrap/docker, Windows sandbox-user)."
+            )
+        if sandbox_backend() == "sandbox-user":
+            from core.harness.sandbox_user import read_state, restricted_token_sids
+
+            state = read_state()
+            if restricted_token_sids(state, read_only=True) is None:
+                raise OSError(
+                    "the Windows sandbox-user backend cannot enforce a read-only "
+                    "workspace until setup installs the profile capability SID "
+                    "and Low-integrity profile; re-run `deepcode sandbox-user "
+                    "setup` from an elevated terminal"
+                )
+            # A Low-integrity shell cannot share Cygwin's per-installation
+            # directory object with Medium shells (host tools included), so
+            # default Bash calls use the isolated mirror setup prepared.
+            if command is not None and shell is None:
+                isolated = str(state.get("read_only_bash") or "")
+                if isolated and os.path.isfile(isolated):
+                    resolved_shell = isolated
         policy = SandboxPolicy.read_only_workspace(
             workspace,
             allow_network=allow_network,
             allowed_domains=resolved_allowed,
             denied_domains=resolved_denied,
+            proxy_secrets=proxy_secrets,
+            proxy_mitm=proxy_mitm,
         )
         if command is not None:
-            return wrap_shell_command(command, policy, shell=resolved_shell)
-        return wrap_argv_command(list(argv or []), policy)
+            return wrap_shell_command(
+                command, policy, shell=resolved_shell, read_only=True
+            )
+        return wrap_argv_command(list(argv or []), policy, read_only=True)
 
     # ``enabled`` is the immutable per-execution value used by product access
     # presets.  ``None`` intentionally retains the legacy env/default behavior
@@ -909,6 +1065,8 @@ def build_exec_command(
         allow_network=effective_network,
         allowed_domains=resolved_allowed,
         denied_domains=resolved_denied,
+        proxy_secrets=proxy_secrets,
+        proxy_mitm=proxy_mitm,
     )
     if command is not None:
         return wrap_shell_command(command, policy, shell=resolved_shell)
@@ -918,8 +1076,9 @@ def build_exec_command(
 #: Backends that confine writes to the policy's writable roots. The Job Object
 #: backend deliberately does not (see the module docstring): it isolates the
 #: process tree but leaves the filesystem open, so callers must not advertise a
-#: write-fence on Windows.
-_WRITE_FENCING_BACKENDS = frozenset({"seatbelt", "bwrap"})
+#: write-fence on Windows. ``sandbox-user`` is a real NTFS fence: the command
+#: runs as a local user granted only the workspace (and its own profile).
+_WRITE_FENCING_BACKENDS = frozenset({"seatbelt", "bwrap", "docker", "sandbox-user"})
 
 
 def fences_writes(backend: str | None = None) -> bool:
@@ -933,13 +1092,72 @@ def fences_writes(backend: str | None = None) -> bool:
     return (backend or sandbox_backend()) in _WRITE_FENCING_BACKENDS
 
 
-def describe_backend() -> str:
+def describe_backend(backend: str | None = None) -> str:
     """Human-readable one-liner for logs/prompts."""
-    backend = sandbox_backend()
+    backend = backend or sandbox_backend()
     return {
         "seatbelt": "macOS seatbelt (sandbox-exec)",
         "bwrap": "Linux bubblewrap (bwrap)",
-        "job": "Windows Job Object (process-tree isolation; loopback egress "
-        "proxy when the network is off or filtered)",
+        "docker": "Docker container (writes bind-mounted to the selected roots)",
+        "job": "Windows Job Object (process-tree isolation only; filesystem "
+        "writes are NOT fenced)",
+        "sandbox-user": "Windows sandbox user (real NTFS write fence; commands "
+        "run as a separate local user)",
         "none": "no sandbox (degraded: approval-first)",
     }[backend]
+
+
+#: Opt-in fail-closed switch: when the active backend cannot fence writes,
+#: shell-like tools require approval instead of running unconfined.
+STRICT_WRITE_FENCE_ENV = "DEEPCODE_SANDBOX_WRITE_FENCE"
+
+
+def strict_write_fence_enabled() -> bool:
+    """Whether the operator asked for the fail-closed write-fence posture."""
+
+    return os.environ.get(STRICT_WRITE_FENCE_ENV, "").strip().lower() == "strict"
+
+
+def sandbox_status(configured: bool | None = None) -> dict[str, Any]:
+    """Live health summary of the command sandbox for status surfaces.
+
+    ``configured`` is the execution profile's ``command_sandbox`` flag; the
+    ``DEEPCODE_SANDBOX`` environment override still applies through
+    :func:`sandbox_enabled`.  ``state`` separates an intentional **off**
+    from **degraded** (enabled, but no backend is usable) so a status line
+    never equates "disabled on purpose" with "broken".
+    """
+
+    enabled = sandbox_enabled(configured)
+    requested = os.environ.get("DEEPCODE_SANDBOX_BACKEND", "").strip().lower()
+    backend = sandbox_backend()
+    write_fence = fences_writes(backend)
+    if not enabled:
+        state = "off"
+        detail = "command sandbox disabled"
+    elif backend == "none":
+        state = "degraded"
+        if requested in {"sandbox-user", "sandbox_user", "sandboxuser", "user"}:
+            detail = (
+                "sandbox-user requested but not ready; "
+                "run `deepcode sandbox-user status`"
+            )
+        elif requested == "docker":
+            detail = "docker sandbox requested but not available"
+        else:
+            detail = "no sandbox backend available"
+    elif write_fence:
+        state = "ok"
+        detail = describe_backend(backend)
+    else:
+        state = "limited"
+        detail = "process-tree isolation only; filesystem writes are not fenced"
+    return {
+        "state": state,
+        "enabled": enabled,
+        "backend": backend,
+        "backendDescription": describe_backend(backend),
+        "writeFence": write_fence,
+        "strictWriteFence": strict_write_fence_enabled(),
+        "detail": detail,
+    }

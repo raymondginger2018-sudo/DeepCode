@@ -10,7 +10,7 @@ from pathlib import Path
 
 from app_server.blocking_client import BlockingServiceClient
 from app_server.protocol.notifications import ITEM_DELTA, SERVER_WARNING
-from app_server.service_state import ServiceFiles
+from app_server.service_state import ServiceFiles, recorded_session_store
 from cli.rpc_models import from_view
 from cli.service_catalogs import (
     ServiceGoals,
@@ -71,10 +71,19 @@ class ServiceThreadClient:
         database=None,
         surface="cli",
         additional_directories=(),
+        auto_compact_window=None,
     ):
-        if max_iterations is not None:
-            raise ValueError("--max-iterations is not supported by the shared service")
+        if max_iterations is not None and (
+            isinstance(max_iterations, bool)
+            or not isinstance(max_iterations, int)
+            or max_iterations < 1
+        ):
+            raise ValueError("max_iterations must be a positive integer")
+        self.max_iterations = max_iterations
         self.workspace = str(Path(workspace or Path.cwd()).expanduser().resolve())
+        # ``--autocompact`` value: sent on thread/start so the service-side
+        # Session build applies the same window as a local run.
+        self.auto_compact_window = auto_compact_window
         # ``--add-dir`` roots, persisted on each new Session this client
         # creates so the service-side build applies the same write fence.
         self.additional_directories = tuple(
@@ -113,8 +122,13 @@ class ServiceThreadClient:
             self.router = InteractiveTurnRouter(
                 self.turns, client_surface=ClientSurface.CLI
             )
-            diagnostics = self.rpc.call("diagnostics/read", {})["diagnostics"]
-            self.store = store or SessionStore(Path(diagnostics["sessionStorePath"]))
+            self.store = store
+            if self.store is None:
+                session_root = recorded_session_store(self.rpc.files)
+                if session_root is None:
+                    diagnostics = self.rpc.call("diagnostics/read", {})["diagnostics"]
+                    session_root = Path(diagnostics["sessionStorePath"])
+                self.store = SessionStore(session_root)
             if resume_id is None:
                 project = self.rpc.call(
                     "project/add",
@@ -133,16 +147,21 @@ class ServiceThreadClient:
                         )["project"],
                     )
                 self._require_trust()
+                start_params = {
+                    "projectId": self.project.id,
+                    "title": "New task",
+                    "connectionId": connection_id,
+                    "model": model,
+                    "reasoningEffort": reasoning_effort,
+                    "additionalDirectories": list(self.additional_directories),
+                }
+                if self.auto_compact_window is not None:
+                    start_params["autoCompactWindow"] = self.auto_compact_window
+                if self.max_iterations is not None:
+                    start_params["maxIterations"] = self.max_iterations
                 value = self.rpc.call(
                     "thread/start",
-                    {
-                        "projectId": self.project.id,
-                        "title": "New task",
-                        "connectionId": connection_id,
-                        "model": model,
-                        "reasoningEffort": reasoning_effort,
-                        "additionalDirectories": list(self.additional_directories),
-                    },
+                    start_params,
                 )
                 self._replace_thread(from_view(Thread, value["thread"]))
             else:

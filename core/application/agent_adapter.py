@@ -68,6 +68,8 @@ class AgentSessionFactory(Protocol):
         skill_runtime: SkillRuntime | None = None,
         session_id: str | None = None,
         additional_directories: tuple[str, ...] | None = None,
+        auto_compact_window_override: int | str | None = None,
+        max_iterations_override: int | None = None,
     ) -> AgentSessionPort: ...
 
 
@@ -163,14 +165,25 @@ class ConfiguredAgentSessionFactory:
         project_hook_approval: ProjectHookApproval | None = None,
         session_id: str | None = None,
         additional_directories: tuple[str, ...] | None = None,
+        auto_compact_window_override: int | str | None = None,
+        max_iterations_override: int | None = None,
     ) -> AgentSessionPort:
         merged_directories: list[str] = []
         for value in (*self.additional_directories, *(additional_directories or ())):
             if value not in merged_directories:
                 merged_directories.append(value)
         options: dict[str, Any] = {}
-        if self.max_iterations is not None:
-            options["max_iterations"] = self.max_iterations
+        effective_max_iterations = (
+            max_iterations_override
+            if max_iterations_override is not None
+            else self.max_iterations
+        )
+        if effective_max_iterations is not None:
+            options["max_iterations"] = effective_max_iterations
+        if auto_compact_window_override is not None:
+            # The session's persisted ``--autocompact`` flag (highest-priority
+            # window source, same as Claude Code's CLI flag).
+            options["cli_auto_compact_window"] = auto_compact_window_override
         if agent_preset is not None:
             # A preset owns exactly the model-facing composition (persona,
             # tool narrowing, delegation) — never the model route or the
@@ -281,6 +294,7 @@ class ConfiguredAgentSessionFactory:
             additional_directories=tuple(merged_directories),
             plugin_mcp_servers=plugin_mcp_servers,
             mcp_status_observer=self._mcp_status_observer,
+            parent_session_id=session_id,
             **options,
         )
         return session

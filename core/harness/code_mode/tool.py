@@ -16,6 +16,7 @@ never touches the real tools directly.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 from collections.abc import Awaitable, Callable
@@ -38,6 +39,15 @@ _MAX_RESULT_CHARS = 20_000
 # asyncio's StreamReader defaults to a 64KB line limit; a single RPC line can be
 # much larger (a write with big content, or a big captured output), so raise it.
 _STREAM_LIMIT = 16 * 1024 * 1024
+_REAP_TIMEOUT_S = 5.0
+
+
+def _silence_task(task: asyncio.Task[Any]) -> None:
+    """Consume a background task's outcome so a cancelled one never warns."""
+    if task.cancelled():
+        return
+    with contextlib.suppress(Exception):
+        task.exception()
 
 
 @dataclass(slots=True)
@@ -185,19 +195,34 @@ class CodeModeTool(Tool):
         except OSError as exc:
             return f"Error: could not start code-mode runtime: {exc}"
 
+        rpc_task: asyncio.Task[dict | None] | None = None
+        inflight: set[asyncio.Task[tuple[str | None, str | None]]] = set()
         try:
             # Inside the try: a cancel while handing over the init must also
             # end the runtime.
-            proc.stdin.write((json.dumps(init) + "\n").encode())
-            await proc.stdin.drain()
-            done = await asyncio.wait_for(self._rpc_loop(proc), timeout=self._timeout_s)
-        except TimeoutError:
-            await terminate_process_tree(proc)
-            await self._reap(proc)
-            return f"Error: code timed out after {self._timeout_s:g}s (a tool call or loop hung)."
+            try:
+                proc.stdin.write((json.dumps(init) + "\n").encode())
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                # The runtime exited before reading its init; let _reap report.
+                pass
+            rpc_task = asyncio.create_task(self._rpc_loop(proc, inflight))
+            rpc_task.add_done_callback(_silence_task)
+            try:
+                done = await asyncio.wait_for(
+                    asyncio.shield(rpc_task), timeout=self._timeout_s
+                )
+            except TimeoutError:
+                await self._abort(proc, rpc_task, inflight)
+                return (
+                    f"Error: code timed out after {self._timeout_s:g}s "
+                    "(a tool call or loop hung)."
+                )
         except asyncio.CancelledError:
-            await terminate_process_tree(proc)
-            await self._reap(proc)
+            await self._abort(proc, rpc_task, inflight)
+            raise
+        except Exception:
+            await self._abort(proc, rpc_task, inflight)
             raise
 
         stderr = (await self._reap(proc)).strip()
@@ -206,7 +231,32 @@ class CodeModeTool(Tool):
             return f"Error: code mode failed: {detail}"
         return self._format(done)
 
-    async def _rpc_loop(self, proc: asyncio.subprocess.Process) -> dict | None:
+    async def _abort(
+        self,
+        proc: asyncio.subprocess.Process,
+        rpc_task: asyncio.Task[dict | None] | None,
+        inflight: set[asyncio.Task[tuple[str | None, str | None]]],
+    ) -> None:
+        """Stop a timed-out or cancelled run without waiting on a stuck tool.
+
+        A governed tool that ignores cancellation would otherwise keep
+        ``wait_for`` (or the turn's cancellation) blocked even after the
+        runtime was told to stop. Cancel the in-flight dispatch tasks, then
+        kill the process tree and reap it with a bounded timeout — never await
+        the cancelled tasks themselves.
+        """
+        for task in list(inflight):
+            task.cancel()
+        if rpc_task is not None and not rpc_task.done():
+            rpc_task.cancel()
+        await terminate_process_tree(proc)
+        await self._reap(proc)
+
+    async def _rpc_loop(
+        self,
+        proc: asyncio.subprocess.Process,
+        inflight: set[asyncio.Task[tuple[str | None, str | None]]] | None = None,
+    ) -> dict | None:
         """Dispatch each tool call the child makes; return its final message."""
         while True:
             line = await proc.stdout.readline()
@@ -217,10 +267,23 @@ class CodeModeTool(Tool):
             except ValueError:
                 continue  # ignore any stray non-protocol line
             if "call" in msg:
-                value, error = await self._dispatch(msg["call"], msg.get("args") or {})
+                dispatch = asyncio.create_task(
+                    self._dispatch(msg["call"], msg.get("args") or {})
+                )
+                dispatch.add_done_callback(_silence_task)
+                if inflight is not None:
+                    inflight.add(dispatch)
+                try:
+                    value, error = await dispatch
+                finally:
+                    if inflight is not None:
+                        inflight.discard(dispatch)
                 reply = {"ok": error is None, "value": value, "error": error}
-                proc.stdin.write((json.dumps(reply) + "\n").encode())
-                await proc.stdin.drain()
+                try:
+                    proc.stdin.write((json.dumps(reply) + "\n").encode())
+                    await proc.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return None
             elif msg.get("done"):
                 return msg
 
@@ -238,8 +301,14 @@ class CodeModeTool(Tool):
     @staticmethod
     async def _reap(proc: asyncio.subprocess.Process) -> str:
         try:
-            _out, err = await proc.communicate()
+            _out, err = await asyncio.wait_for(
+                proc.communicate(), timeout=_REAP_TIMEOUT_S
+            )
         except Exception:  # noqa: BLE001 - best-effort teardown
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
             return ""
         return err.decode(errors="replace") if err else ""
 

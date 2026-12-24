@@ -794,13 +794,17 @@ def apply_repair(
 # reports
 # --------------------------------------------------------------------------
 def write_reports(report_dir: Path, report: dict[str, Any]) -> None:
+    try:
+        from deepcode_security.report_safety import atomic_write_text
+    except ImportError:  # script mode: repo root is not on sys.path
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from deepcode_security.report_safety import atomic_write_text
+
     report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / "last.json").write_text(
-        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n"
+    atomic_write_text(
+        report_dir / "last.json", json.dumps(report, ensure_ascii=False, indent=2)
     )
-    (report_dir / "last.md").write_text(
-        render_markdown(report), encoding="utf-8", newline="\n"
-    )
+    atomic_write_text(report_dir / "last.md", render_markdown(report))
     with (report_dir / "history.jsonl").open(
         "a", encoding="utf-8", newline="\n"
     ) as handle:
@@ -818,12 +822,11 @@ def write_reports(report_dir: Path, report: dict[str, Any]) -> None:
             )
             + "\n"
         )
-    (report_dir / "state.json").write_text(
+    atomic_write_text(
+        report_dir / "state.json",
         json.dumps(
             {"last_full_ts": time.time(), "last_mode": report["mode"]}, indent=2
         ),
-        encoding="utf-8",
-        newline="\n",
     )
 
 

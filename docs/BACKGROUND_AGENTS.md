@@ -3,14 +3,19 @@
 - **日期**: 2026-09-13
 - **来源材料**: CS146S Week 8「Background Agents」（async cloud agents / fleets of parallel agents / issue→PR pipelines via Slack/Linear/GitHub）；https://themodernsoftware.dev/fall2025
 - **落地对象**: 本仓库
-- **性质**: 就绪位（默认关，**本次无任何运行时改动**）
+- **性质**: 已落地（2026-12-13；默认关，开启需仓库变量 `BACKGROUND_AGENT_ENABLED=true` + issue 标签）
 
 ---
 
 ## 0. 一句话
 
 "打标签 → 无人值守干活 → 开 PR"这条链上，**除"事件源"和"开 PR"外的所有环节都已在仓库里存在**。
-本文件只做**接线设计**，不新建大件、不改运行时行为。
+本文件最初只做**接线设计**（2026-09-13）。
+
+**2026-12-13 已按 P3 落地**：`cli/background_agent.py`（事件源读取、prompt 构造、
+无头执行、预算/并发护栏、分支/提交/推送/draft PR/issue 回写）+
+`.github/workflows/background-agent.yml`（`workflow_dispatch` 与
+`issues: labeled` 两种触发）。默认关：仓库变量未设为 `true` 时 job 直接跳过。
 
 ## 1. 概念
 
@@ -45,7 +50,7 @@ issue 被打标 ready-for-agent
 **结论**：执行面（无头 + 调度）与流程面（triage/to-tickets/implement/tdd）**均已接线**；
 缺的只是"事件源"与"交付面"，属于**加法而非重写**。
 
-## 3. 缺口
+## 3. 缺口（2026-09-13 盘点；以下 5 项已于 2026-12-13 闭合）
 
 1. **无 issue 事件源**：`.github/workflows/` 中无 `on: issues` / label 触发，
    目前只有 `workflow_dispatch`（手动）与 `schedule`（定时）。⇒ 打标签不会自动拉起。
@@ -55,7 +60,28 @@ issue 被打标 ready-for-agent
 4. **无并发 / 预算上限**：`automation_cli.py` 有调度但无"单次 run 的 token 上限 / 同时最多几个 agent"，Background Agent 天然会烧钱与抢资源。
 5. **无结果回写与审计**：跑完不回写 issue（成功/失败/为什么），也无"本次 run 的轨迹归档"，人无法复核。
 
-## 4. 就绪位设计（默认关，分三档）
+**闭合方式**：1–3 由 `cli/background_agent.py` 与 workflow 接线；4 由
+`--max-concurrent`（GitHub Actions 中查询 in-progress runs）与
+`--token-budget` 实现；5 由 draft PR 正文、issue 评论和
+`~/.deepcode/background-agent-runs/` 运行轨迹实现（workflow 同时上传 artifact）。
+
+## 4. 落地形态（原 P1–P3 三档，现一并实现）
+
+> 实施说明：workflow 同时提供 `workflow_dispatch`（等价原 P1）与
+> `issues: labeled`（原 P2），并直接包含原 P3 的交付与护栏。
+> `ready-for-agent` 仍是硬前置；交付物一律是 **draft PR**，不会自动合并。
+
+启用清单：
+
+| 配置 | 位置 | 作用 |
+|---|---|---|
+| `DEEPSEEK_API_KEY` | Actions secret | 模型凭证（workflow 写入 `deepseek` 连接） |
+| `BACKGROUND_AGENT_ENABLED` | Actions variable | 必须为 `true`，否则 job 跳过 |
+| `BACKGROUND_AGENT_MODEL` | Actions variable（可选） | 模型 id 覆盖 |
+| `BACKGROUND_AGENT_MAX_CONCURRENT` | Actions variable（默认 2） | 全局并发上限，`0` = 不限 |
+| `BACKGROUND_AGENT_TOKEN_BUDGET` | Actions variable（默认 0） | 单次 token 上限，超限不交付 |
+
+原分档设计保留如下，便于对照：
 
 ### P1 — 手动触发最小闭环（不碰事件源）
 - 新增 `.github/workflows/background-agent.yml`：仅 `workflow_dispatch`（**与现有 4 个 workflow 惯例一致**），入参 `issue_number`。
@@ -73,22 +99,54 @@ issue 被打标 ready-for-agent
 - 护栏：并发上限（同时最多 N 个）、单次 token 预算上限、失败不重试超过 M 次；run 轨迹归档到可复核位置。
 - **验收**：一次标签触发 → 自动产出 draft PR + issue 回写；超预算/超并发被拒绝且有日志。
 
-## 5. 明确不做
+## 5. 安全边界（现行）
 
-- **不**启用任何 event 触发（P1 只到 `workflow_dispatch`）。
-- **不**改 `headless_turn.py` / `automation_cli.py` 的现有接口（若需胶水，新增薄脚本，不改既有函数签名）。
-- **不**改 `triage` 的标签语义（`ready-for-agent` 含义保持 "fully specified, ready for an AFK agent"）。
-- **不**在 P1/P2 引入自动开 PR（避免无人复核的 PR 噪音）。
-- **不**绕过 `triage`：未打 `ready-for-agent` 的 issue 不得被拉起（"fully specified" 是前置条件）。
+- **默认关**：仓库变量 `BACKGROUND_AGENT_ENABLED` 不为 `true` 时 job 不会运行。
+- **入口受限**：仅 `workflow_dispatch` 与 `issues: labeled`；label 必须是
+  `ready-for-agent`。
+- **只开 draft PR**：从不自动合并；正文附运行摘要与 token 用量。
+- **并发/预算护栏**：`BACKGROUND_AGENT_MAX_CONCURRENT`（默认 2）、
+  `BACKGROUND_AGENT_TOKEN_BUDGET`（0 = 不限）；超限不发 PR，写回 issue。
+- **单 issue 串行**：workflow `concurrency` 不取消进行中的运行。
+- **无人值守权限**：Turn 以 `--permission-mode bypass` 运行（无人交互审批），
+  仅在隔离的一次性 CI checkout 上启用。
+- **不**改 `headless_turn.py` / `automation_cli.py`；胶水全部在新增模块。
+- **不**改 `triage` 的标签语义，也**不**绕过它：未打 `ready-for-agent` 的
+  issue 一律拒绝（退出码 2）。
 
-## 6. 验收（本就绪位本身）
+## 6. 验收（2026-12-13）
 
-- [ ] 本文件存在，且头部标明"就绪位 / 默认关 / 无运行时改动"。
-- [ ] 「现状盘点」中每条都能在仓库里找到对应文件（已就地验证）。
-- [ ] 未新增/修改任何 `.github/workflows/*`（P1 才建，且只 `workflow_dispatch`）。
-- [ ] 未修改 `cli/` 与 `core/` 任何运行时文件。
+- [x] `cli/background_agent.py` 存在；纯函数与命令构造有单测
+  （`tests/test_background_agent.py`，17 passed）。
+- [x] `.github/workflows/background-agent.yml` 提供两种触发且默认关。
+- [x] 未修改 `cli/headless_turn.py` / `cli/automation_cli.py`。
+- [x] 自动交付仅限 draft PR + issue 回写 + 运行轨迹（artifact）。
+- [ ] 首次真实 issue 运行：需配置 `DEEPSEEK_API_KEY` secret 与
+  `BACKGROUND_AGENT_ENABLED=true`，并在默认分支上给 issue 打
+  `ready-for-agent` 标签。
 
-## 7. 交叉引用
+## 7. @deepcode 提及触发（2026-12-14）
+
+`issue_comment: created` + `@deepcode`：在 issue/PR 评论里直接点名，仍默认关
+（`BACKGROUND_AGENT_ENABLED=true` + `DEEPSEEK_API_KEY`）。
+
+| 模式 | 触发 | 行为 |
+|---|---|---|
+| `review`（PR 默认） | `@deepcode review` 或 PR 上任意提及 | 只读（`--access read-only`）审 diff，回帖 |
+| `ask`（issue 默认） | `@deepcode ask ...` 或 issue 上任意提及 | 只读回答，回帖 |
+| `implement` | `@deepcode implement ...` | issue：需 `ready-for-agent` 标签，复用背景代理开 draft PR；同仓 PR：提交到 PR 分支 |
+
+安全门：`author_association` 仅 `OWNER`/`MEMBER`/`COLLABORATOR`；Bot 评论
+忽略；只处理 `created`；workflow 必须位于默认分支；fork PR 的
+`implement` 直接拒绝（不执行 fork 代码）。实现：
+`cli/mention_agent.py` + `.github/workflows/agent-mention.yml`，只读模式复用
+`cli/background_agent.run_turn` 并透传 `access`；测试
+`tests/test_mention_agent.py`。
+
+注意：`GITHUB_TOKEN` 推送的提交不会触发其他 workflow（GitHub 设计），
+生成的 PR 需手动重跑 CI。
+
+## 8. 交叉引用
 
 - MCP 消费面就绪位：`docs/MCP_PORTAL.md`
 - 供应链加固（中转站威胁，同属"信任边界"议题）：`docs/ROUTER_SUPPLY_CHAIN_HARDENING.md`

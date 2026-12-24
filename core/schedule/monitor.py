@@ -197,7 +197,7 @@ def _run_monitor_script(script: str) -> tuple[str, str]:
                 check=False,
                 env=child,
                 **hidden_console_kwargs(),
-            )
+            stdin=subprocess.DEVNULL)
         finally:
             wrapped.cleanup()
         if proc.returncode != 0:

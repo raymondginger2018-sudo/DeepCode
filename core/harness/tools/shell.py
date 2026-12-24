@@ -33,6 +33,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from core.agent_runtime.helpers import head_tail_preview
 from core.agent_runtime.processes import (
     start_process_group,
     terminate_process_tree,
@@ -40,7 +41,7 @@ from core.agent_runtime.processes import (
 from core.agent_runtime.tools.base import Tool, ToolResult, tool_parameters
 from core.harness.command_guard import python_isolation_hint, screen_all
 from core.harness.env_sanitize import child_env
-from core.harness.sandbox import build_exec_command
+from core.harness.sandbox import build_exec_command, fences_writes
 from core.harness.tools.background import get_background_shells
 
 _MAX_OUTPUT_CHARS = 30_000
@@ -84,52 +85,67 @@ async def _pump_stdout(
 
 
 async def _wait_for_exit(
-    reader: asyncio.Task[None], handle: Any, timeout: float
+    proc: asyncio.subprocess.Process,
+    reader: asyncio.Task[None],
+    handle: Any,
+    timeout: float,
 ) -> str:
-    """Wait for stdout EOF, the deadline, or a Ctrl+B promotion.
+    """Wait for the process to exit, the deadline, or a Ctrl+B promotion.
 
-    Returns ``"exit"``, ``"timeout"`` or ``"background"``. With an observer the
-    deadline is mutable: extending it sets ``handle.wake`` and this loop
-    recomputes the remaining time instead of timing out.
+    Returns ``"exit"``, ``"timeout"`` or ``"background"``. stdout EOF is not
+    an exit: a command can close or redirect stdout (``exec >build.log``, a
+    daemon) and keep running, so we wait on ``proc.wait()`` and keep the
+    reader pumping independently. With an observer the deadline is mutable:
+    extending it sets ``handle.wake`` and this loop recomputes the remaining
+    time instead of timing out.
     """
-    if handle is None:
-        done, _ = await asyncio.wait({reader}, timeout=timeout)
-        return "exit" if reader in done else "timeout"
-    while not reader.done():
-        if getattr(handle, "background_requested", False):
-            return "background"
-        remaining = handle.remaining_seconds()
-        if remaining <= 0:
-            return "timeout"
-        waiter = asyncio.ensure_future(handle.wake.wait())
-        background = getattr(handle, "background_event", None)
-        bg_waiter = (
-            asyncio.ensure_future(background.wait()) if background is not None else None
-        )
-        try:
-            waiters = {reader, waiter}
-            if bg_waiter is not None:
-                waiters.add(bg_waiter)
-            done, _ = await asyncio.wait(
-                waiters,
-                timeout=remaining,
-                return_when=asyncio.FIRST_COMPLETED,
+    exit_waiter = asyncio.ensure_future(proc.wait())
+    try:
+        if handle is None:
+            done, _ = await asyncio.wait({exit_waiter}, timeout=timeout)
+            return "exit" if exit_waiter in done else "timeout"
+        while not exit_waiter.done():
+            if getattr(handle, "background_requested", False):
+                return "background"
+            remaining = handle.remaining_seconds()
+            if remaining <= 0:
+                return "timeout"
+            waiter = asyncio.ensure_future(handle.wake.wait())
+            background = getattr(handle, "background_event", None)
+            bg_waiter = (
+                asyncio.ensure_future(background.wait())
+                if background is not None
+                else None
             )
-        finally:
-            waiter.cancel()
-            with suppress(asyncio.CancelledError):
-                await waiter
-            if bg_waiter is not None:
-                bg_waiter.cancel()
+            try:
+                waiters = {exit_waiter, waiter}
+                if bg_waiter is not None:
+                    waiters.add(bg_waiter)
+                done, _ = await asyncio.wait(
+                    waiters,
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                waiter.cancel()
                 with suppress(asyncio.CancelledError):
-                    await bg_waiter
-        if reader in done:
-            return "exit"
-        if bg_waiter is not None and bg_waiter in done:
-            return "background"
-        if waiter in done:
-            handle.wake.clear()
-    return "exit"
+                    await waiter
+                if bg_waiter is not None:
+                    bg_waiter.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await bg_waiter
+            if exit_waiter in done:
+                return "exit"
+            if bg_waiter is not None and bg_waiter in done:
+                return "background"
+            if waiter in done:
+                handle.wake.clear()
+        return "exit"
+    finally:
+        if not exit_waiter.done():
+            exit_waiter.cancel()
+            with suppress(asyncio.CancelledError):
+                await exit_waiter
 
 
 def _preflight(command: str) -> str | None:
@@ -272,6 +288,13 @@ class BashTool(Tool):
     @property
     def description(self) -> str:
         if self._read_only_workspace:
+            if not fences_writes():
+                return (
+                    "Run a bash command in a read-only workspace. This "
+                    "platform has no sandbox that can fence writes, so "
+                    "commands are refused and nothing runs; use read, grep "
+                    "and glob to inspect files."
+                )
             return (
                 "Run a bash command to inspect the workspace. The workspace is "
                 "read-only and there is no network: commands can read it, run "
@@ -288,12 +311,28 @@ class BashTool(Tool):
                 "waiting; read them with bash_output and stop them with "
                 "bash_kill."
             )
+        if not fences_writes():
+            # Windows' Job Object backend isolates the process tree but does
+            # not confine writes; saying otherwise invites the model to treat
+            # the workspace as a boundary it can rely on.
+            return (
+                "Run a bash command in the workspace (command sandbox active, "
+                "but this platform does NOT fence filesystem writes: a command "
+                "can modify files outside the workspace). Prefer non-interactive "
+                "flags; large output is truncated with the full output saved to "
+                "a file. Set run_in_background to start servers or watchers "
+                "without waiting; read them with bash_output and stop them with "
+                "bash_kill. For two or more known commands in sequence, use "
+                "run_steps instead of multiple bash calls."
+            )
         return (
             "Run a bash command in the workspace (sandboxed: writes are fenced "
             "to the workspace). Prefer non-interactive flags; large output is "
             "truncated with the full output saved to a file. Set "
             "run_in_background to start servers or watchers without waiting; "
-            "read them with bash_output and stop them with bash_kill."
+            "read them with bash_output and stop them with bash_kill. For two "
+            "or more known commands in sequence, use run_steps instead of "
+            "multiple bash calls."
         )
 
     async def _promote_to_background(
@@ -447,7 +486,7 @@ class BashTool(Tool):
             reader = asyncio.create_task(_pump_stdout(proc, chunks, handle))
             timed_out = False
             try:
-                outcome = await _wait_for_exit(reader, handle, float(timeout))
+                outcome = await _wait_for_exit(proc, reader, handle, float(timeout))
                 if outcome == "background":
                     shell, error = await self._promote_to_background(
                         command=command,
@@ -493,10 +532,29 @@ class BashTool(Tool):
                 if handle is not None:
                     handle.finish(None, timed_out=True)
                 raise
-            if handle is not None:
-                handle.finish(None if timed_out else int(rc or 0), timed_out=timed_out)
             if timed_out:
+                if rc is None:
+                    # terminate_process_tree may have missed a straggler;
+                    # make sure nothing outlives the tool call.
+                    await terminate_process_tree(proc)
+                if handle is not None:
+                    handle.finish(None, timed_out=True)
                 return f"Error: command timed out after {timeout}s: {command}"
+            if rc is None:
+                # Explicit rc-None handling instead of an assert: the
+                # process may have outlived its stdout pipe or refused to
+                # reap. Terminate the whole tree and report an error.
+                await terminate_process_tree(proc)
+                if handle is not None:
+                    handle.finish(None, timed_out=True)
+                return ToolResult(
+                    "Error: command exited without a status; process tree "
+                    f"terminated: {command}",
+                    is_error=True,
+                    metadata={"exit_code": None},
+                )
+            if handle is not None:
+                handle.finish(int(rc), timed_out=False)
             out = "".join(chunks).encode("utf-8", errors="replace")
         except OSError as exc:
             return f"Error: could not run command: {exc}"
@@ -505,8 +563,6 @@ class BashTool(Tool):
                 wrapped.cleanup()
 
         text = out.decode("utf-8", errors="replace")
-        rc = proc.returncode
-        assert rc is not None
         header = f"[exit {rc}]" if rc else ""
         # Advisory only: never changes the exit code and never blocks the call.
         hint = python_isolation_hint(command, self._workspace)
@@ -524,7 +580,7 @@ class BashTool(Tool):
         fd, path = tempfile.mkstemp(prefix="deepcode-bash-", suffix=".txt")
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
-        preview = text[-_MAX_OUTPUT_CHARS:]
+        preview = head_tail_preview(text, _MAX_OUTPUT_CHARS)
         content = (
             f"{header}\n...output truncated ({len(text)} chars). "
             f"Full output saved to: {path}\n\n{preview}"

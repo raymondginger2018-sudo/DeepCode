@@ -22,6 +22,11 @@ _JSON_TYPE_MAP: dict[str, type | tuple[type, ...]] = {
 _DESCRIPTION_MAX_CHARS = 2_000  # lesson 11: definitions count against the prompt
 _DESCRIPTION_MIN_CHARS = 20  # below this the description is nearly useless
 
+# Tools that mark themselves ``read_only`` for batching but still have side
+# effects. Streaming prefetch skips the batch permission gate, so these must
+# never start speculatively (e.g. send_message delivers to a sub-agent).
+_NON_PREFETCHABLE_TOOLS = frozenset({"send_message"})
+
 
 def description_quality_issues(description: str) -> list[str]:
     """Quality checks on a tool description (empty list = pass).
@@ -271,6 +276,13 @@ class Tool(ABC):
         return False
 
     @property
+    def kind(self):
+        """Semantic capability kind (see ``core.harness.tool_kind``)."""
+        from core.harness.tool_kind import resolve_tool_kind
+
+        return resolve_tool_kind(self.name)
+
+    @property
     def deferred(self) -> bool:
         """Whether the model must load this tool's schema before calling it.
 
@@ -278,6 +290,17 @@ class Tool(ABC):
         ``tool_search`` to fetch the full parameters, which keeps a large
         MCP surface out of the fixed prompt. A tool that must be callable on
         turn 1 (``read``, ``bash``) stays non-deferred.
+        """
+        return False
+
+    @property
+    def hidden(self) -> bool:
+        """Compatibility alias: callable by exact name, omitted from schemas.
+
+        Hidden tools stay in the registry so old sessions and callers that
+        know the exact name keep working, but they never appear in
+        ``get_definitions()`` / ``visible_definitions()`` and cost no prompt
+        tokens.
         """
         return False
 
@@ -305,6 +328,16 @@ class Tool(ABC):
     @property
     def concurrency_safe(self) -> bool:
         return self.read_only and not self.exclusive
+
+    @property
+    def prefetchable(self) -> bool:
+        """Whether streaming may start this call before the response ends.
+
+        Speculative dispatch runs before the batch permission gate, so only
+        side-effect-free read tools opt in. ``concurrency_safe`` alone is not
+        enough when a read-marked tool still mutates state (send_message).
+        """
+        return self.concurrency_safe and self.name not in _NON_PREFETCHABLE_TOOLS
 
     @property
     def cancels_siblings_on_error(self) -> bool:

@@ -30,6 +30,36 @@ _CONFIG_FILENAME = "deepcode_config.json"
 _CLAUDE_MCP_FILENAME = ".mcp.json"
 _MAX_CONFIG_BYTES = 4 * 1024 * 1024
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_HOST_SETTINGS_FILENAME = ".deepcode/settings.json"
+# Legacy host-settings aliases -> canonical runtime server ids. Legacy entries
+# are a lower-precedence compatibility fallback: they fill gaps but never
+# override a native runtime definition with the same logical server.
+_SERVER_ALIASES = {
+    "bounty-mcp": "bounty",
+    "deepcode-agent-sdk": "agent-sdk",
+    "deepcode-cerebellum": "cerebellum",
+    "router-mcp": "router",
+    "verifier-mcp": "verifier",
+    "fetch": "safe-fetch",
+}
+
+
+def _canonical_server_id(name: str) -> str:
+    clean = name.strip()
+    return _SERVER_ALIASES.get(clean.lower(), clean)
+
+
+def _strip_comment_keys(value: object) -> object:
+    if isinstance(value, dict):
+        return {
+            key: _strip_comment_keys(item)
+            for key, item in value.items()
+            if not str(key).startswith("//") and key != "_comment"
+        }
+    if isinstance(value, list):
+        return [_strip_comment_keys(item) for item in value]
+    return value
+
 
 
 class McpConfigResolver:
@@ -73,15 +103,49 @@ class McpConfigResolver:
         project_path = _project_config_path(root)
         user_raw = _read_layer(self.user_config_path)
         project_raw = _read_layer(project_path)
+        host_settings_path = root / _HOST_SETTINGS_FILENAME
+        host_raw: dict[str, Any] = {}
+        if host_settings_path.is_file():
+            try:
+                host_raw = _read_layer(host_settings_path)
+            except McpConfigurationError as exc:
+                host_raw = {}
+                diagnostics_host_error = str(exc)
+            else:
+                diagnostics_host_error = ""
+        else:
+            diagnostics_host_error = ""
         claude_raw = _read_layer(root / _CLAUDE_MCP_FILENAME)
         approval = load_claude_mcp_approval(str(root), project_trusted=project_trusted)
         diagnostics: list[str] = []
+        if diagnostics_host_error:
+            diagnostics.append(diagnostics_host_error)
 
-        effective = self._parse_layer(
-            user_raw,
-            source=McpServerSource.USER,
-            config_dir=self.user_config_path.parent,
-            workspace=root,
+        effective: dict[str, ResolvedMcpServer] = {}
+        host_servers_raw = _raw_servers(host_raw) if host_raw else {}
+        if host_servers_raw:
+            if project_trusted:
+                host_layer, host_diags = self._parse_host_settings_layer(
+                    host_raw,
+                    config_dir=host_settings_path.parent,
+                    workspace=root,
+                )
+                diagnostics.extend(host_diags)
+                effective.update(host_layer)
+            else:
+                diagnostics.append(
+                    "Project .deepcode/settings.json MCP servers are blocked until "
+                    "the workspace is trusted"
+                )
+        # Native user/project runtime config takes precedence over the legacy
+        # host-settings compatibility layer.
+        effective.update(
+            self._parse_layer(
+                user_raw,
+                source=McpServerSource.USER,
+                config_dir=self.user_config_path.parent,
+                workspace=root,
+            )
         )
         if project_raw:
             if project_trusted:
@@ -148,6 +212,7 @@ class McpConfigResolver:
             approval if project_trusted else ClaudeMcpServerApproval(),
             plugin_overlays,
             servers,
+            host_raw if project_trusted else {},
         )
         return McpRuntimePlan(
             workspace=root,
@@ -170,7 +235,8 @@ class McpConfigResolver:
                 name = validate_server_name(raw_name)
                 if not isinstance(value, dict):
                     raise McpConfigurationError("server entry must be an object")
-                definition = McpServerDefinition.model_validate(value)
+                normalized = _normalize_claude_mcp_server(raw_name, value)
+                definition = McpServerDefinition.model_validate(normalized)
                 validate_no_literal_secrets(definition)
             except (ValidationError, ValueError, TypeError) as exc:
                 raise McpConfigurationError(
@@ -183,15 +249,63 @@ class McpConfigResolver:
                     f"Project MCP server {name!r} cannot request stored provider "
                     "credentials; configure that server at user scope"
                 )
-            result[name] = ResolvedMcpServer(
-                server_id=name,
-                name=name,
+            canonical = _canonical_server_id(name)
+            result[canonical] = ResolvedMcpServer(
+                server_id=canonical,
+                name=canonical,
                 source=source,
                 definition=definition,
                 config_dir=config_dir,
                 workspace=workspace,
             )
         return result
+
+    def _parse_host_settings_layer(
+        self,
+        raw: dict[str, Any],
+        *,
+        config_dir: Path,
+        workspace: Path,
+    ) -> tuple[dict[str, ResolvedMcpServer], list[str]]:
+        """Read legacy ``.deepcode/settings.json`` MCP servers as fallback.
+
+        Entries are validated one by one so one stale secret-bearing legacy
+        entry cannot prevent the rest of the workspace from starting. Alias
+        names map to the canonical runtime IDs used by native config.
+        """
+
+        cleaned = _strip_comment_keys(raw)
+        result: dict[str, ResolvedMcpServer] = {}
+        diagnostics: list[str] = []
+        if not isinstance(cleaned, dict):
+            return result, diagnostics
+        try:
+            servers = _raw_servers(cleaned)
+        except McpConfigurationError as exc:
+            return result, [f".deepcode/settings.json ignored: {exc}"]
+        for raw_name, value in sorted(servers.items()):
+            try:
+                name = validate_server_name(raw_name)
+                if not isinstance(value, dict):
+                    raise McpConfigurationError("server entry must be an object")
+                normalized = _normalize_claude_mcp_server(raw_name, value)
+                definition = McpServerDefinition.model_validate(normalized)
+                validate_no_literal_secrets(definition)
+            except (ValidationError, ValueError, TypeError, McpConfigurationError) as exc:
+                diagnostics.append(
+                    f"Legacy .deepcode/settings.json MCP server {raw_name!r} ignored: {exc}"
+                )
+                continue
+            canonical = _canonical_server_id(name)
+            result[canonical] = ResolvedMcpServer(
+                server_id=canonical,
+                name=canonical,
+                source=McpServerSource.PROJECT,
+                definition=definition,
+                config_dir=config_dir,
+                workspace=workspace,
+            )
+        return result, diagnostics
 
     def _parse_claude_layer(
         self,
@@ -241,16 +355,17 @@ class McpConfigResolver:
                     f"Project MCP server {name!r} cannot request stored provider "
                     "credentials; configure that server at user scope"
                 )
-            existing = effective.get(name) or result.get(name)
+            canonical = _canonical_server_id(name)
+            existing = effective.get(canonical) or result.get(canonical)
             if existing is not None and existing.source is McpServerSource.PROJECT:
                 diagnostics.append(
                     f".mcp.json server {name!r} is shadowed by project "
                     "deepcode_config.json"
                 )
                 continue
-            result[name] = ResolvedMcpServer(
-                server_id=name,
-                name=name,
+            result[canonical] = ResolvedMcpServer(
+                server_id=canonical,
+                name=canonical,
                 source=McpServerSource.PROJECT,
                 definition=definition,
                 config_dir=root,
@@ -471,10 +586,11 @@ def _revision(
     approval: ClaudeMcpServerApproval,
     plugin_overlays: dict[str, Any],
     servers: tuple[ResolvedMcpServer, ...],
+    host_raw: dict[str, Any] | None = None,
 ) -> str:
     digest = hashlib.sha256()
     digest.update(str(workspace).encode())
-    for raw in (user_raw, project_raw, claude_raw):
+    for raw in (user_raw, project_raw, claude_raw, host_raw or {}):
         digest.update(
             json.dumps(
                 raw.get("mcpServers", {}), sort_keys=True, separators=(",", ":")

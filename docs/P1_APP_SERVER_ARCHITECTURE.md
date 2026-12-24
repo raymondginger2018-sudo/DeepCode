@@ -1,9 +1,12 @@
 # P1 Application Core and App Server Architecture
 
 P1 established the application boundary used by the App Server and Desktop.
-The CLI deliberately remains a direct adapter over the existing Agent kernel
-and `SessionStore`; it does not depend on the Desktop application layer. Agent
-execution added in P2 is described in `P2_AGENT_EXECUTION_ARCHITECTURE.md`.
+User-facing CLI/TUI/headless entrypoints now share the same application layer:
+the default path goes through the local service (`app_server`), and the
+explicit compatibility path (`shared_service=False` / `scripts/run_compat.py`)
+runs the same `DeepCodeApplication` in-process. `build_agent_session()` remains
+the shared kernel assembly inside the application adapter. Agent execution
+added in P2 is described in `P2_AGENT_EXECUTION_ARCHITECTURE.md`.
 
 ## Dependency direction
 
@@ -13,13 +16,27 @@ app_server  ───────▶ core/application ───────▶ c
                              ├───────────────▶ core/persistence ──▶ SQLite projection
                              └───────────────▶ core/sessions ─────▶ canonical JSONL
 
-CLI/TUI/MCP ───────▶ Agent kernel + core/sessions (independent adapter boundary)
+CLI/TUI/headless ──▶ app_server service 或 in-process DeepCodeApplication ──▶ core/application
+（compatibility adapter: cli/tui/thread_client.py · cli/headless_turn.py 共享同一 facade）
 
 desktop/src/rpc ── generated TypeScript contract
                          ▲
                          │
               protocol/app-server.schema.json
 ```
+
+Read-model maintenance: `thread/list` is read-only. It schedules the background
+`ThreadService` reconciler (signature-based incremental pass) and returns the
+current projection; out-of-band Session changes are repaired off the request
+thread. Recovery boundaries (`force=True` at startup) still run synchronously.
+`thread/read` still verifies its single Thread projection synchronously so an
+externally tampered SQLite projection surfaces as `thread.projection_conflict`.
+
+Configuration sources are registered in `core/config_registry.py` and audited
+by `deepcode doctor` (`configuration.audit`): legacy `hooks` left in
+`.deepcode/settings.json`, canonical MCP drift (`mcp_servers_canonical.json`
+vs generated `settings.json` / `.mcp.json`), and the MCP server names visible
+to each layer.
 
 The enforced boundaries are:
 

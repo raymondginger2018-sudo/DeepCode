@@ -13,6 +13,8 @@ between-worker isolation. Pure git plumbing; no agent, no LLM.
 
 from __future__ import annotations
 
+import asyncio
+import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -21,7 +23,7 @@ from pathlib import Path
 from loguru import logger
 
 from core.agent_runtime.processes import hidden_console_kwargs
-from core.safe_git import MovedWorkTreeError, safe_git_options
+from core.safe_git import MovedWorkTreeError, safe_git_env, safe_git_options
 
 _GIT_IDENTITY = (
     "-c",
@@ -30,6 +32,7 @@ _GIT_IDENTITY = (
     "user.email=team@deepcode.local",
 )
 _BRANCH_PREFIX = "team/"
+_SALVAGE_MAX_FILE_BYTES = 10 * 1024 * 1024
 
 # Paths a worker must never commit: the team's own scratch state (.deepcode/ —
 # task board + per-worker loop state) and build-artifact noise a worker's test
@@ -55,6 +58,23 @@ _TEAM_EXCLUDE = (
     ".coverage",
     "node_modules/",
     ".DS_Store",
+    # Secret-shaped files a worker must never commit or merge back by accident.
+    ".env",
+    ".env.*",
+    "!.env.example",
+    "*.pem",
+    "*.key",
+    "*.p12",
+    "*.pfx",
+    "id_rsa*",
+    "id_ed25519*",
+    "id_ecdsa*",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".aws/",
+    ".ssh/",
+    "*.log",
 )
 _EXCLUDE_BEGIN = "# >>> deepcode team (auto, local-only) >>>"
 _EXCLUDE_END = "# <<< deepcode team (auto, local-only) <<<"
@@ -66,6 +86,10 @@ class MergeResult:
     clean: bool
     conflicts: list[str] = field(default_factory=list)
     detail: str = ""
+    # Where :meth:`WorktreeManager.salvage` copied the worker's files when the
+    # merge could not be applied (empty when clean / nothing to save).
+    salvage_dir: str = ""
+    changed: list[str] = field(default_factory=list)
 
 
 class WorktreeError(RuntimeError):
@@ -75,7 +99,13 @@ class WorktreeError(RuntimeError):
 class WorktreeManager:
     """Own the base repo + per-worker worktrees for one team run."""
 
-    def __init__(self, base_workspace: str, worktrees_root: str | None = None):
+    def __init__(
+        self,
+        base_workspace: str,
+        worktrees_root: str | None = None,
+        *,
+        allow_init: bool = True,
+    ):
         self.base = Path(base_workspace).resolve()
         # Worktrees live OUTSIDE the base tree (git forbids nesting a worktree
         # inside its main tree's tracked area); default to a sibling dir.
@@ -84,6 +114,10 @@ class WorktreeManager:
             if worktrees_root
             else self.base.parent / (self.base.name + ".worktrees")
         )
+        # When False (AgentControl's path), a workspace that is not already a
+        # git repository is refused instead of silently receiving a `git init`
+        # + an initial commit of every file in the directory.
+        self.allow_init = bool(allow_init)
         self._branches: dict[str, str] = {}
 
     # -- git helpers -----------------------------------------------------------
@@ -100,6 +134,8 @@ class WorktreeManager:
             capture_output=True,
             text=True,
             timeout=120,
+            stdin=subprocess.DEVNULL,
+            env=safe_git_env(),
             **hidden_console_kwargs(),
         )
 
@@ -123,16 +159,86 @@ class WorktreeManager:
             for entry in listed.split("\0")
             if entry.startswith("160000 ")
         ]
-        excluded = [f":(exclude,literal){path}" for path in gitlinks]
+        # A tracked gitlink can sit under an ignored directory (e.g. a
+        # `.deepcode/` rule over a force-added nested repo). Naming such a
+        # path in the exclude pathspec makes `git add` abort with "The
+        # following paths are ignored" — so never name it; the ignore rule
+        # already keeps untracked content out, and we reset any gitlink
+        # commit after staging instead.
+        ignored = self._ignored_paths(gitlinks, cwd) if gitlinks else set()
+        excluded = [
+            f":(exclude,literal){path}"
+            for path in gitlinks
+            if path not in ignored
+        ]
         self._git_ok(*_GIT_IDENTITY, "add", "-A", "--", ".", *excluded, cwd=cwd)
+        if ignored:
+            self._git(
+                *_GIT_IDENTITY, "reset", "-q", "--", *sorted(ignored), cwd=cwd
+            )
+
+    def _ignored_paths(self, paths: list[str], cwd: Path) -> set[str]:
+        """The subset of ``paths`` covered by git's ignore rules (including
+        ``.git/info/exclude``).
+
+        ``git check-ignore`` rejects the literal-pathspec environment the
+        hardened :meth:`_git` calls set, so it runs without those two
+        variables — it only reads ignore rules and runs nothing a repository
+        names. Any error is treated as "not ignored" (the caller then falls
+        back to the plain exclude pathspec).
+        """
+        try:
+            options = safe_git_options(cwd)
+        except MovedWorkTreeError:
+            return set()
+        env = safe_git_env()
+        env.pop("GIT_LITERAL_PATHSPECS", None)
+        env.pop("GIT_NOGLOB_PATHSPECS", None)
+        proc = subprocess.run(
+            ["git", *options, "check-ignore", "--no-index", "-z", "--stdin"],
+            cwd=str(cwd),
+            input="\0".join(paths),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=env,
+            check=False,
+            **hidden_console_kwargs(),
+        )
+        if proc.returncode not in (0, 1):
+            return set()
+        return {name for name in proc.stdout.split("\0") if name}
 
     # -- lifecycle -------------------------------------------------------------
 
+    def is_git_repo(self) -> bool:
+        """True when ``base`` is already inside a git work tree (no side effects)."""
+        if (self.base / ".git").exists():
+            return True
+        proc = self._git("rev-parse", "--is-inside-work-tree")
+        return proc.returncode == 0 and proc.stdout.strip().lower() == "true"
+
+    def is_dirty(self) -> bool:
+        """True when tracked files in the base have uncommitted changes."""
+        proc = self._git("status", "--porcelain", "--untracked-files=no")
+        return proc.returncode == 0 and bool(proc.stdout.strip())
+
     def ensure_base(self) -> None:
         """Make the base a git repo with at least one commit (worktrees need a
-        HEAD to branch from). Idempotent."""
+        HEAD to branch from). Idempotent.
+
+        With ``allow_init=False`` a directory that is not already inside a git
+        repository raises :class:`WorktreeError` instead of creating a repo and
+        committing every file in it.
+        """
         self.base.mkdir(parents=True, exist_ok=True)
-        if not (self.base / ".git").exists():
+        if not self.is_git_repo():
+            if not self.allow_init:
+                raise WorktreeError(
+                    "workspace is not a git repository: isolated work needs a git "
+                    "repo (run `git init` and commit, or spawn with isolate=false "
+                    "to share the workspace)"
+                )
             self._git_ok("init", "-q")
         self._install_team_exclude()
         # A worktree needs a commit to branch from; create one if HEAD is unborn.
@@ -218,6 +324,10 @@ class WorktreeManager:
         if not changed:
             return MergeResult(worker_id, clean=True, detail="no changes to merge")
 
+        blocker = self.merge_blocker()
+        if blocker:
+            return MergeResult(worker_id, clean=False, detail=f"merge blocked: {blocker}")
+
         if before_merge is not None:
             self._notify_before_merge(branch, before_merge)
 
@@ -253,6 +363,104 @@ class WorktreeManager:
         )
         return MergeResult(worker_id, clean=False, detail=f"merge blocked: {reason}")
 
+    def merge_blocker(self) -> str:
+        """Why the base cannot take a merge right now (empty when it can)."""
+        git_dir = self._git("rev-parse", "--git-dir")
+        if git_dir.returncode == 0:
+            gd = Path(git_dir.stdout.strip())
+            if not gd.is_absolute():
+                gd = self.base / gd
+            for marker, label in (
+                ("MERGE_HEAD", "unfinished merge"),
+                ("rebase-merge", "unfinished rebase"),
+                ("rebase-apply", "unfinished rebase/am"),
+                ("CHERRY_PICK_HEAD", "unfinished cherry-pick"),
+                ("REVERT_HEAD", "unfinished revert"),
+            ):
+                if (gd / marker).exists():
+                    return f"base repository has an {label} ({marker}); finish or abort it first"
+        if self._git("symbolic-ref", "-q", "HEAD").returncode != 0:
+            return "base repository is in detached HEAD state; check out a branch first"
+        return ""
+
+    def branch_name(self, worker_id: str) -> str:
+        return self._branches.get(worker_id, _BRANCH_PREFIX + worker_id)
+
+    def commit_only(self, worker_id: str, message: str = "") -> bool:
+        """Commit the worker's work on its branch without merging it into base."""
+        return self.commit_worker(worker_id, message)
+
+    def changed_files(self, worker_id: str) -> list[str]:
+        """Paths changed on the worker's branch relative to base HEAD."""
+        branch = self.branch_name(worker_id)
+        proc = self._git("diff", "--name-only", "--no-renames", "HEAD", branch)
+        if proc.returncode != 0:
+            return []
+        return [line for line in proc.stdout.splitlines() if line.strip()]
+
+    def salvage(
+        self, worker_id: str, dest: str | Path | None = None
+    ) -> tuple[str, list[str]] | None:
+        """Copy a worker's unmerged changes out of its worktree.
+
+        The worktree is throwaway and is removed right after a failed merge,
+        so without this a conflict / blocked merge silently destroys the
+        worker's files. Copies every changed or untracked file (relative to
+        the base branch) into a durable directory and returns
+        ``(dest_dir, copied_paths)`` — ``None`` when nothing was recoverable.
+        """
+        path = self.worktrees_root / worker_id
+        if not path.is_dir():
+            return None
+        names: set[str] = set()
+        branch = self._branches.get(worker_id, _BRANCH_PREFIX + worker_id)
+        committed = self._git(
+            "diff", "--name-only", "--no-renames", "-z", "HEAD", branch,
+            cwd=self.base,
+        )
+        if committed.returncode == 0:
+            names.update(n for n in committed.stdout.split("\0") if n.strip())
+        # Uncommitted / untracked changes still in the worktree (e.g. the
+        # commit itself failed); porcelain honors ignore rules, so team
+        # scratch state and build artifacts never leak into the salvage.
+        status = self._git(
+            "status", "--porcelain", "-z", "--untracked-files=all", cwd=path
+        )
+        if status.returncode == 0:
+            entries = status.stdout.split("\0")
+            index = 0
+            while index < len(entries):
+                entry = entries[index]
+                index += 1
+                if len(entry) < 4:
+                    continue
+                code, rel = entry[:2], entry[3:]
+                names.add(rel)
+                if "R" in code or "C" in code:
+                    index += 1  # a rename/copy emits its source path next
+        target = (
+            Path(dest)
+            if dest is not None
+            else self.base / ".deepcode" / "agents" / "salvage" / worker_id
+        )
+        copied: list[str] = []
+        for rel in sorted(names):
+            src = path / rel
+            if not src.is_file():
+                continue  # deletion, or a directory-only entry
+            try:
+                if src.stat().st_size > _SALVAGE_MAX_FILE_BYTES:
+                    continue  # a bulky artifact, not a deliverable
+                out = target / rel
+                out.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, out)
+                copied.append(rel)
+            except OSError:
+                logger.exception("salvage copy failed for {}", rel)
+        if not copied:
+            return None
+        return str(target), copied
+
     def _notify_before_merge(
         self, branch: str, callback: Callable[[list[str]], None]
     ) -> None:
@@ -276,12 +484,16 @@ class WorktreeManager:
         except Exception:  # noqa: BLE001 - capture must not block the merge
             logger.exception("before_merge callback failed for {}", branch)
 
-    def cleanup(self, worker_id: str) -> None:
-        """Remove a worker's worktree (best-effort)."""
+    def cleanup(self, worker_id: str, *, delete_branch: bool = True) -> None:
+        """Remove a worker's worktree (best-effort).
+
+        ``delete_branch=False`` keeps the worker's branch so unmerged work
+        survives (the ``auto_merge=False`` path).
+        """
         path = self.worktrees_root / worker_id
         self._git("worktree", "remove", "--force", str(path))
-        branch = self._branches.get(worker_id, _BRANCH_PREFIX + worker_id)
-        self._git("branch", "-D", branch)
+        if delete_branch:
+            self._git("branch", "-D", self.branch_name(worker_id))
 
     def cleanup_all(self) -> None:
         for worker_id in list(self._branches):
@@ -309,3 +521,34 @@ class WorktreeManager:
         _, _, after = rest.partition(_EXCLUDE_END)
         cleaned = (before.rstrip("\n") + "\n" + after.lstrip("\n")).strip("\n")
         exclude.write_text(cleaned + "\n" if cleaned else "", encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Process-wide per-workspace git lock
+# ---------------------------------------------------------------------------
+# Each AgentControl used to hold its own asyncio lock, so two sessions on the
+# same repository could run worktree add/merge/cleanup (and index.lock) at
+# once. This registry serialises base-repo git operations across every
+# AgentControl in the process for the same resolved workspace.
+
+_ASYNC_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+
+
+def workspace_git_lock(base: str | Path) -> asyncio.Lock:
+    """An asyncio lock shared by every caller targeting the same workspace."""
+
+    loop = asyncio.get_running_loop()
+    key = (id(loop), str(Path(base).resolve()))
+    lock = _ASYNC_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ASYNC_LOCKS[key] = lock
+    return lock
+
+
+__all__ = [
+    "MergeResult",
+    "WorktreeError",
+    "WorktreeManager",
+    "workspace_git_lock",
+]

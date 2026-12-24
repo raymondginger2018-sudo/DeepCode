@@ -6,8 +6,8 @@ import argparse
 import json
 import sys
 
-from core.application.plugin_service import PluginDiscovery, PluginInfo, PluginService
 from core.application.errors import ApplicationError
+from core.application.plugin_service import PluginDiscovery, PluginInfo, PluginService
 from core.plugins.host import LocalPluginHost
 from core.skills.host import SkillWorkspaceRegistry
 
@@ -33,6 +33,40 @@ def _parser() -> argparse.ArgumentParser:
     )
     remove.add_argument("plugin_id")
     remove.add_argument("--yes", action="store_true", help="Skip confirmation.")
+    marketplace = commands.add_parser(
+        "marketplace",
+        help="Manage Claude Code plugin marketplaces.",
+    )
+    market_commands = marketplace.add_subparsers(
+        dest="marketplace_command",
+        required=True,
+    )
+    market_commands.add_parser("list", help="List registered marketplaces.")
+    add_market = market_commands.add_parser(
+        "add",
+        help="Register a marketplace directory or git repository.",
+    )
+    add_market.add_argument("source")
+    remove_market = market_commands.add_parser(
+        "remove",
+        help="Unregister a marketplace (installed Plugins keep their registration).",
+    )
+    remove_market.add_argument("selector")
+    install = market_commands.add_parser(
+        "install",
+        help="Install one marketplace Plugin entry (name or name@marketplace).",
+    )
+    install.add_argument("plugin")
+    install.add_argument("--marketplace", default=None)
+    lock = commands.add_parser(
+        "lock",
+        help="Write or verify the Plugin lockfile (version + manifest pins).",
+    )
+    lock.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify without writing; exit 1 when a pin drifted or is missing.",
+    )
     return parser
 
 
@@ -54,6 +88,13 @@ def run(argv: list[str] | None = None) -> int:
                 ),
                 as_json=args.json,
             )
+        if args.command == "marketplace":
+            return _run_marketplace(service, args)
+        if args.command == "lock":
+            report = (
+                service.lock_status() if args.check else service.write_lock()
+            )
+            return _print_lock(report, as_json=args.json, check=args.check)
         if args.command == "remove":
             current = next(
                 (
@@ -97,6 +138,117 @@ def run(argv: list[str] | None = None) -> int:
         service.close()
         skill_hosts.close()
     return 2
+
+
+def _run_marketplace(service: PluginService, args) -> int:
+    action = args.marketplace_command
+    if action == "list":
+        return _print_marketplaces(service.marketplaces(), as_json=args.json)
+    if action == "add":
+        return _print_marketplaces(
+            service.add_marketplace(args.source),
+            as_json=args.json,
+        )
+    if action == "remove":
+        return _print_marketplaces(
+            service.remove_marketplace(args.selector),
+            as_json=args.json,
+        )
+    if action == "install":
+        return _print_discovery(
+            service.install(args.plugin, args.marketplace),
+            as_json=args.json,
+        )
+    return 2
+
+
+def _print_marketplaces(discovery, *, as_json: bool) -> int:
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "marketplaces": [
+                        _marketplace_view(item) for item in discovery.marketplaces
+                    ]
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0
+    if not discovery.marketplaces:
+        print("No marketplaces registered.")
+        return 0
+    print(f"{'NAME':<24} {'PLUGINS':<8} {'OWNER':<16} PATH")
+    for item in discovery.marketplaces:
+        print(
+            f"{item.name[:24]:<24} {len(item.plugins):<8} "
+            f"{(item.owner or '-'):<16} {item.path}"
+        )
+        if item.error:
+            print(f"  error: {item.error}")
+        for diagnostic in item.diagnostics:
+            print(f"  {diagnostic}")
+    return 0
+
+
+def _marketplace_view(item) -> dict:
+    return {
+        "name": item.name,
+        "path": item.path,
+        "owner": item.owner,
+        "error": item.error,
+        "diagnostics": list(item.diagnostics),
+        "plugins": [
+            {
+                "name": plugin.name,
+                "description": plugin.description,
+                "version": plugin.version,
+                "source": plugin.source,
+                "path": plugin.path,
+                "error": plugin.error,
+            }
+            for plugin in item.plugins
+        ],
+    }
+
+
+def _print_lock(report, *, as_json: bool, check: bool) -> int:
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "path": report.path,
+                    "inSync": report.in_sync,
+                    "locked": len(report.entries),
+                    "missing": list(report.missing),
+                    "untracked": list(report.untracked),
+                    "drift": [
+                        {
+                            "installationId": item.installation_id,
+                            "name": item.name,
+                            "fields": list(item.fields),
+                        }
+                        for item in report.drift
+                    ],
+                },
+                ensure_ascii=False,
+            )
+        )
+        return 0 if report.in_sync or not check else 1
+    if not check:
+        print(f"Wrote Plugin lockfile with {len(report.entries)} plugins: {report.path}")
+        return 0
+    if report.in_sync:
+        print(f"Plugin lockfile is in sync ({len(report.entries)} plugins): {report.path}")
+        return 0
+    for name in report.untracked:
+        print(f"untracked: {name} is registered but not pinned")
+    for name in report.missing:
+        print(f"missing: {name} is pinned but no longer registered")
+    for item in report.drift:
+        print(f"drift: {item.name} changed ({', '.join(item.fields)})")
+    print(f"Plugin lockfile is out of date: {report.path}")
+    return 1
 
 
 def _print_discovery(discovery: PluginDiscovery, *, as_json: bool) -> int:

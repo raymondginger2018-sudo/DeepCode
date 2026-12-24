@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 #: Ceiling for the relay's failure backoff; polls resume at
 #: ``poll_interval`` as soon as one succeeds.
 _RELAY_BACKOFF_CAP_SECONDS = 30.0
-DEFAULT_RELAY_POLL_INTERVAL = 0.1
+DEFAULT_RELAY_POLL_INTERVAL = 0.2
 DEFAULT_RELAY_BATCH_SIZE = 500
 #: A relay stuck in a slow storage call must not wedge whoever closes the
 #: application.  The thread is a daemon and stops publishing the moment

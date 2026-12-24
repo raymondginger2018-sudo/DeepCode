@@ -45,6 +45,69 @@ _GIT_LFS = {
 }
 
 
+# Environment hardening for git subprocesses (CodeMender model): a repository's
+# config (or an included local file) must not be able to name a program to run
+# or keep the process hanging on a prompt. ``--config`` pairs injected through
+# ``GIT_CONFIG_COUNT`` sit at command scope — above every config file — so a
+# repo cannot override them, while the user's own identity and remote settings
+# still apply for legitimate commits and pushes.
+_GIT_ENV_HARDENING: dict[str, str] = {
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ASKPASS": "",
+    "SSH_ASKPASS": "",
+    "GIT_EXTERNAL_DIFF": "",
+    "GIT_PAGER": "cat",
+    "PAGER": "cat",
+    "GIT_EDITOR": ":",
+    "GIT_LITERAL_PATHSPECS": "1",
+    "GIT_NOGLOB_PATHSPECS": "1",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "LC_ALL": "C",
+}
+
+_GIT_ENV_CONFIG: tuple[tuple[str, str], ...] = (
+    ("core.hooksPath", os.devnull),
+    ("core.fsmonitor", "false"),
+    ("core.pager", "cat"),
+    ("core.askPass", ""),
+    ("core.editor", ":"),
+    ("core.attributesFile", os.devnull),
+    ("credential.helper", ""),
+    ("protocol.ext.allow", "never"),
+    ("diff.ignoreSubmodules", "dirty"),
+    ("submodule.recurse", "false"),
+)
+
+
+def safe_git_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """Environment for a git subprocess run against a repository the agent writes.
+
+    Starts from ``base`` (the caller's environment by default), then applies
+    the hardening entries and ``GIT_CONFIG_COUNT`` pairs above. Inherited
+    ``GIT_CONFIG_COUNT``/``GIT_CONFIG_KEY_*``/``GIT_CONFIG_VALUE_*`` slots are
+    replaced so a caller cannot smuggle a dangerous setting through. Signature
+    programs named by the repository's own config are turned off separately by
+    :func:`safe_git_options` (``-c commit.gpgSign=false``).
+    """
+
+    env = dict(os.environ if base is None else base)
+    for key, value in _GIT_ENV_HARDENING.items():
+        env[key] = value
+    for key in [
+        k
+        for k in env
+        if k.startswith(
+            ("GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_")
+        )
+    ]:
+        env.pop(key, None)
+    env["GIT_CONFIG_COUNT"] = str(len(_GIT_ENV_CONFIG))
+    for index, (key, value) in enumerate(_GIT_ENV_CONFIG):
+        env[f"GIT_CONFIG_KEY_{index}"] = key
+        env[f"GIT_CONFIG_VALUE_{index}"] = value
+    return env
+
+
 def safe_git_options(cwd: str | os.PathLike[str]) -> list[str]:
     """``-c`` options that keep git in ``cwd`` from running what its repository
     names. Programs from the user's own (global and system) config still run.
@@ -66,8 +129,9 @@ def safe_git_options(cwd: str | os.PathLike[str]) -> list[str]:
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            check=False,
             **hidden_console_kwargs(),
-        )
+        stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return options
     signing = False
@@ -107,8 +171,9 @@ def _require_own_work_tree(cwd: str | os.PathLike[str]) -> None:
             encoding="utf-8",
             errors="replace",
             timeout=30,
+            check=False,
             **hidden_console_kwargs(),
-        )
+        stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired as exc:
         raise MovedWorkTreeError(
             "cannot check where the repository's work tree is (core.worktree)"

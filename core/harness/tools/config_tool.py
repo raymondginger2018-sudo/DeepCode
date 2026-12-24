@@ -80,8 +80,10 @@ class ConfigReadTool(Tool):
     def description(self) -> str:
         return (
             "Read the resolved agent configuration for this workspace "
-            "(agents, security, goal). Read-only; credential-shaped keys are "
-            "redacted. Provider credentials and MCP env blocks are excluded."
+            "(agents, security, goal). Use when you need to confirm which "
+            "tools, permission rules or goal settings are active before relying "
+            "on them. Read-only; credential-shaped keys are redacted and "
+            "provider credentials/MCP env blocks are excluded."
         )
 
     @property

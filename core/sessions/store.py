@@ -164,6 +164,11 @@ class SessionStore:
             SessionIndex(self.root / "index.db") if use_index else None
         )
         self._disk_signatures: dict[str, tuple[int, ...]] | None = None
+        # Sessions whose SQLite index/search document is known to be behind
+        # the cached Session (an append skips the expensive FTS update, or a
+        # search write failed). Kept separate from ``_cache_signatures`` so a
+        # clean signature is never persisted for a stale search row.
+        self._search_dirty: set[str] = set()
         self._deletions = SessionDeletionJournal(self.root)
 
     def close(self) -> None:
@@ -694,6 +699,7 @@ class SessionStore:
                 return False
             self._cache.pop(session_id, None)
             self._cache_signatures.pop(session_id, None)
+            self._search_dirty.discard(session_id)
             if self._disk_signatures is not None:
                 self._disk_signatures.pop(session_id, None)
             if self._index is not None:
@@ -974,6 +980,7 @@ class SessionStore:
                 sessions.append(session)
             self._index.rebuild(sessions)
             self._disk_signatures = self._all_disk_signatures()
+            self._index.save_signatures(self._disk_signatures)
             return len(sessions)
 
     # ------------------------------------------------------------------
@@ -994,35 +1001,59 @@ class SessionStore:
             task_count=len(session.tasks),
         )
 
-    def _index_session(self, session: Session, *, search: bool = True) -> None:
-        """Push a session (and its tasks) into the index, if one is active."""
+    def _index_session(self, session: Session, *, search: bool = True) -> bool:
+        """Push a session (and its tasks) into the index, if one is active.
+
+        Returns ``True`` only when the summary, task rows and (when requested)
+        search document all updated. A skipped or failed search update marks
+        the session search-dirty so reconciliation refreshes it and no clean
+        signature is persisted while the FTS row is stale.
+        """
         if self._index is None or not self._index.available:
-            return
-        self._index.upsert_session(self._summary_of(session))
+            return False
+        indexed = self._index.upsert_session(self._summary_of(session))
         for task in session.tasks:
-            self._index.upsert_task(session.session_id, task)
+            indexed = self._index.upsert_task(session.session_id, task) and indexed
         if search:
+            indexed = (
+                self._index.upsert_search(
+                    session.session_id,
+                    session.title,
+                    search_text(session),
+                )
+                and indexed
+            )
+        else:
             # Appends skip this: re-indexing a whole transcript on every
             # message is quadratic. The next list/search reconciles the file
             # signature and refreshes the document once.
-            self._index.upsert_search(
-                session.session_id,
-                session.title,
-                search_text(session),
-            )
+            indexed = False
+        if indexed:
+            self._search_dirty.discard(session.session_id)
+        else:
+            self._search_dirty.add(session.session_id)
+        return indexed
 
     def _ensure_reconciled(self) -> None:
         """Scan JSONL signatures and repair the disposable index when needed.
 
         The first call rebuilds from canonical files. Later calls only reload
-        sessions whose transcript/task signatures changed, which lets a
-        long-lived Desktop process observe concurrent CLI writes.
+        sessions whose transcript/task signatures changed or whose search row
+        is marked dirty, which lets a long-lived process observe concurrent
+        CLI writes and its own appends without losing FTS updates.
         """
         if self._index is None or not self._index.available:
             return
         current = self._all_disk_signatures()
-        previous = self._disk_signatures
         disk_ids = list(current)
+        self._search_dirty.intersection_update(current)
+        previous = self._disk_signatures
+        if previous is None:
+            # Reuse the signatures the last process persisted with the index:
+            # a restart should only touch sessions that changed since then,
+            # not rebuild the whole FTS index on every boot.
+            previous = self._index.load_signatures()
+            self._disk_signatures = previous
         if previous is None or set(previous) != set(current):
             sessions: list[Session] = []
             for sid in disk_ids:
@@ -1032,17 +1063,40 @@ class SessionStore:
                 if session is None:
                     continue
                 sessions.append(session)
-            self._index.rebuild(sessions)
-        else:
-            for sid, signature in current.items():
-                if previous.get(sid) == signature:
-                    continue
-                self._cache.pop(sid, None)
-                self._cache_signatures.pop(sid, None)
-                session = self.get_session(sid)
-                if session is not None:
-                    self._index_session(session)
-        self._disk_signatures = current
+            if not self._index.rebuild(sessions):
+                # Do not record a clean snapshot for a half-built index.
+                self._disk_signatures = None
+                return
+            self._search_dirty.clear()
+            self._disk_signatures = current
+            self._index.save_signatures(current)
+            return
+        refresh = {
+            sid
+            for sid, signature in current.items()
+            if previous.get(sid) != signature
+        }
+        refresh.update(sid for sid in self._search_dirty if sid in current)
+        if not refresh:
+            return
+        for sid in sorted(refresh):
+            signature = current[sid]
+            self._cache.pop(sid, None)
+            self._cache_signatures.pop(sid, None)
+            session = self.get_session(sid)
+            if session is None:
+                self._disk_signatures.pop(sid, None)
+                continue
+            if self._index_session(session):
+                self._disk_signatures[sid] = signature
+            else:
+                # Never persist a clean signature for a session whose index
+                # or FTS row is stale; the next pass or restart retries it.
+                self._disk_signatures.pop(sid, None)
+        for sid in list(self._disk_signatures):
+            if sid not in current:
+                self._disk_signatures.pop(sid, None)
+        self._index.save_signatures(self._disk_signatures)
 
     def _disk_session_ids(self) -> list[str]:
         if not self.root.exists():
@@ -1091,9 +1145,15 @@ class SessionStore:
     def _remember_signature(self, session_id: str) -> None:
         signature = self._disk_signature(session_id)
         if signature is not None:
+            # Only validates the in-memory Session cache. The index snapshot
+            # (``_disk_signatures``) is advanced by reconciliation after the
+            # search document is refreshed, so a skipped/failed FTS update is
+            # never mistaken for an unchanged session.
             self._cache_signatures[session_id] = signature
-            if self._disk_signatures is not None:
-                self._disk_signatures[session_id] = signature
+
+    def session_signature(self, session_id: str) -> tuple[int, ...] | None:
+        """Stat-based fingerprint for change detection by repair passes."""
+        return self._disk_signature(session_id)
 
     def _append_jsonl(self, path: Path, payload: dict) -> None:
         line = json.dumps(payload, ensure_ascii=False, default=str) + "\n"
@@ -1376,6 +1436,7 @@ class SessionDeletionGuard:
     def _forget(self) -> None:
         self._store._cache.pop(self.session_id, None)
         self._store._cache_signatures.pop(self.session_id, None)
+        self._store._search_dirty.discard(self.session_id)
         if self._store._disk_signatures is not None:
             self._store._disk_signatures.pop(self.session_id, None)
         if self._store._index is not None:

@@ -92,7 +92,7 @@ def main():
                 shell=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-            )
+            stdin=subprocess.DEVNULL)
             server_processes.append(process)
 
             # Wait for this server to be ready
@@ -108,7 +108,7 @@ def main():
 
         # Run the command
         print(f"Running: {' '.join(args.command)}\n")
-        result = subprocess.run(args.command)
+        result = subprocess.run(args.command, stdin=subprocess.DEVNULL)
         sys.exit(result.returncode)
 
     finally:

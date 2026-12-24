@@ -24,6 +24,11 @@ from core.application.errors import (
     TurnAlreadyRunningError,
     TurnNotFoundError,
 )
+from core.application.goal_handoff import (
+    handoff_prompt_section,
+    stop_requested,
+    write_handoff_snapshot,
+)
 from core.application.goal_turn_port import GoalTurnAssociation, GoalTurnPort
 from core.application.views import thread_goal_view
 from core.domain.item import Item, ItemKind, ItemStatus
@@ -189,11 +194,13 @@ class GoalExtension(GoalRuntimeHandler):
         *,
         update_sink: GoalUpdateSink | None = None,
         lifecycle_sink: GoalLifecycleSink | None = None,
+        workspace_resolver: Callable[[str], str | Path | None] | None = None,
     ) -> None:
         self.store = store
         self.turns = turns
         self._update_sink = update_sink
         self._lifecycle_sink = lifecycle_sink
+        self._workspace_resolver = workspace_resolver
         self._locks_guard = threading.Lock()
         self._locks: dict[str, threading.RLock] = {}
         self._continuation_guards: list[GoalContinuationGuard] = []
@@ -204,6 +211,12 @@ class GoalExtension(GoalRuntimeHandler):
         self._continuation_template = (
             files("core.application.goal_prompts")
             .joinpath("continuation.md")
+            .read_text(encoding="utf-8")
+            .strip()
+        )
+        self._quality_bar = (
+            files("core.application.goal_prompts")
+            .joinpath("quality_bar.md")
             .read_text(encoding="utf-8")
             .strip()
         )
@@ -881,6 +894,13 @@ class GoalExtension(GoalRuntimeHandler):
             except ValueError as exc:
                 raise ConflictError(str(exc)) from exc
             self._notify(context.thread_id, updated)
+            write_handoff_snapshot(
+                self._workspace(context.thread_id),
+                goal_id=updated.id,
+                objective=updated.objective,
+                status=requested.value,
+                reason=clean_reason,
+            )
             self._emit(
                 context.thread_id,
                 (
@@ -1256,6 +1276,13 @@ class GoalExtension(GoalRuntimeHandler):
                 self._pause_after_restart_locked(latest)
                 return
         if client_surface is ClientSurface.INTERNAL:
+            stop = stop_requested(self._workspace(latest.thread_id))
+            if stop is not None:
+                self._block_unattended_locked(
+                    latest,
+                    f"Stopped by .deepcode/goal/AGENT_STOP: {stop}",
+                )
+                return
             automatic = self._automatic_turn_work(
                 latest,
                 limit=(
@@ -1308,7 +1335,7 @@ class GoalExtension(GoalRuntimeHandler):
         try:
             snapshot = self.turns.start(
                 goal.thread_id,
-                prompt=self._continuation_prompt(goal),
+                prompt=self._continuation_prompt(goal, consume_steer=True),
                 connection_id=connection_id,
                 model=model,
                 reasoning_effort=reasoning_effort,
@@ -1400,11 +1427,32 @@ class GoalExtension(GoalRuntimeHandler):
             logger.info("Goal %s changed before it could be stopped", goal.id)
             return
         self._notify(goal.thread_id, updated)
+        write_handoff_snapshot(
+            self._workspace(goal.thread_id),
+            goal_id=updated.id,
+            objective=updated.objective,
+            status="blocked",
+            reason=reason,
+        )
         self._emit(
             goal.thread_id,
             "goal.blocked",
             {"goalId": updated.id, "reason": reason},
         )
+
+    def _workspace(self, thread_id: str) -> Path | None:
+        if self._workspace_resolver is None:
+            return None
+        try:
+            raw = self._workspace_resolver(thread_id)
+        except Exception:  # noqa: BLE001 - handoff is best effort
+            logger.warning(
+                "Could not resolve workspace for Goal thread %s", thread_id, exc_info=True
+            )
+            return None
+        if not raw:
+            return None
+        return Path(raw)
 
     def _ensure_continuation_allowed(self, goal: ThreadGoal) -> None:
         terminal_turn_ids = tuple(
@@ -1446,12 +1494,23 @@ class GoalExtension(GoalRuntimeHandler):
         for guard in tuple(self._continuation_guards):
             guard(goal)
 
-    def _continuation_prompt(self, goal: ThreadGoal) -> str:
+    def _continuation_prompt(
+        self,
+        goal: ThreadGoal,
+        *,
+        consume_steer: bool = False,
+    ) -> str:
         prompt = self._continuation_template.replace(
             "{{OBJECTIVE}}",
             goal.objective,
         )
-        return f"{prompt}\n\n{_checklist_section(goal)}"
+        base = f"{prompt}\n\n{_checklist_section(goal)}\n\n{self._quality_bar}"
+        workspace = self._workspace(goal.thread_id)
+        section = handoff_prompt_section(
+            workspace,
+            consume_steer_note=consume_steer,
+        )
+        return f"{base}\n\n{section}" if section else base
 
     def _turn_tokens(self, turn_id: str) -> int:
         for item in reversed(self.turns.read(turn_id).items):

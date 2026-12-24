@@ -45,6 +45,7 @@ from core.network.hostnames import is_domain_allowed, normalize_domain
 __all__ = [
     "PYTHON_SHADOW_WAIVER_ENV_VAR",
     "find_confusables",
+    "is_backslash_subdir_executable",
     "python_isolation_hint",
     "screen_all",
     "screen_command",
@@ -656,6 +657,24 @@ def _program(token: str) -> str:
     return name
 
 
+def is_backslash_subdir_executable(token: str) -> bool:
+    """True for a relative Windows path that hides a program behind a backslash.
+
+    ``.\\tools\\curl.exe`` and ``bin\\nc.exe`` are the same programs as
+    ``curl.exe`` / ``nc.exe`` but a naive allow/deny list keyed on the token
+    misses them. Absolute drive paths (``C:\\...``) and UNC paths (``\\\\...``)
+    are not relative subdirectory invocations.
+    """
+
+    value = str(token or "").strip().strip('"').strip("'")
+    if "\\" not in value:
+        return False
+    if value.startswith("\\\\") or re.match(r"^[A-Za-z]:[\\/]", value):
+        return False
+    # Windows accepts forward slashes too; require a directory component.
+    return any(part for part in value.replace("/", "\\").split("\\")[:-1])
+
+
 def _urls(tokens: list[str]) -> list[str]:
     return [
         t
@@ -1101,6 +1120,13 @@ def screen_all(
     """
 
     reason = screen_command(command)
+    if reason:
+        return reason
+    # File-based policy (global + project command_policy.yaml) runs before the
+    # strict-only screens: an explicit denylist applies in every mode.
+    from core.harness.command_policy import screen_command_policy
+
+    reason = screen_command_policy(command, workspace=workspace)
     if reason:
         return reason
     reason = screen_cwd_shadow(command, workspace)

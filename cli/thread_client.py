@@ -35,6 +35,8 @@ class HeadlessTurnOptions:
     permission_mode: ExecutionPermissionMode | None = None
     # Claude Code ``--add-dir``: extra writable roots for this Session.
     additional_directories: tuple[str, ...] = ()
+    # Claude Code ``--autocompact``: "auto" or a validated token count.
+    auto_compact_window: int | str | None = None
 
 
 @dataclass(frozen=True, slots=True)

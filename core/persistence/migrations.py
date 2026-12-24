@@ -1323,6 +1323,139 @@ _DROP_SESSION_CONTEXT_WINDOW_V17 = r"""
 ALTER TABLE threads DROP COLUMN context_window;
 """
 
+# v13 pinned execution_permission_mode to the three-mode ladder. The six-mode
+# ladder added 'accept_edits', 'auto', and 'bypass' in code only, so every
+# Turn admitted with one of those modes failed the CHECK on insert and the
+# client saw only "internal error" with the Turn left pending. SQLite cannot
+# widen a CHECK in place, so the column is dropped and re-added with the
+# wider list. Rebuilding the whole table would work too, but it moves `turns`
+# to the end of the schema, which flips SQLite's cascade order when a thread
+# is deleted and trips the automation-run invariants instead.
+_TURN_PERMISSION_MODES_V18 = r"""
+CREATE TABLE turns_permission_v18 AS
+SELECT id, execution_permission_mode FROM turns;
+
+ALTER TABLE turns DROP COLUMN execution_permission_mode;
+
+ALTER TABLE turns
+    ADD COLUMN execution_permission_mode TEXT
+    CHECK (
+        execution_permission_mode IS NULL OR
+        execution_permission_mode IN (
+            'default', 'plan', 'full_auto',
+            'accept_edits', 'auto', 'bypass'
+        )
+    );
+
+UPDATE turns
+SET execution_permission_mode = (
+    SELECT saved.execution_permission_mode
+    FROM turns_permission_v18 AS saved
+    WHERE saved.id = turns.id
+);
+
+DROP TABLE turns_permission_v18;
+"""
+
+# Downgrading cannot keep modes the old CHECK rejects; collapse them to the
+# scheduler default rather than failing a recovery restore.
+_DROP_TURN_PERMISSION_MODES_V18 = r"""
+CREATE TABLE turns_permission_v18 AS
+SELECT id, execution_permission_mode FROM turns;
+
+ALTER TABLE turns DROP COLUMN execution_permission_mode;
+
+ALTER TABLE turns
+    ADD COLUMN execution_permission_mode TEXT
+    CHECK (
+        execution_permission_mode IS NULL OR
+        execution_permission_mode IN ('default', 'plan', 'full_auto')
+    );
+
+UPDATE turns
+SET execution_permission_mode = (
+    SELECT CASE
+        WHEN saved.execution_permission_mode IN ('accept_edits', 'auto', 'bypass')
+        THEN 'default'
+        ELSE saved.execution_permission_mode
+    END
+    FROM turns_permission_v18 AS saved
+    WHERE saved.id = turns.id
+);
+
+DROP TABLE turns_permission_v18;
+"""
+
+# Ledger of assets imported from another local coding agent (Codex, Claude
+# Code). One row per (source, source_key) keeps re-runs idempotent; the row is
+# provenance, never a claim that the imported material is trusted.
+_EXTERNAL_AGENT_IMPORTS_V19 = r"""
+CREATE TABLE external_agent_imports (
+    import_id TEXT NOT NULL PRIMARY KEY,
+    source TEXT NOT NULL CHECK (length(trim(source)) > 0),
+    source_key TEXT NOT NULL CHECK (length(trim(source_key)) > 0),
+    kind TEXT NOT NULL CHECK (kind IN ('session', 'memory', 'skill', 'mcp', 'hooks')),
+    status TEXT NOT NULL CHECK (
+        status IN ('imported', 'skipped', 'reported', 'failed')
+    ),
+    target TEXT,
+    detail TEXT,
+    imported_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE (source, source_key)
+);
+
+CREATE INDEX idx_external_agent_imports_kind
+    ON external_agent_imports(source, kind, status);
+"""
+
+_DROP_EXTERNAL_AGENT_IMPORTS_V19 = r"""
+DROP INDEX IF EXISTS idx_external_agent_imports_kind;
+DROP TABLE external_agent_imports;
+"""
+
+# Durable memory maintenance queue (Codex's memories job table). A worker
+# claims one job by writing its worker id and ownership token under a lease;
+# the lease expires if the worker dies, and only the token holder may
+# complete, extend, or fail the job. Attempts are bounded so a poison job
+# ends in 'failed' instead of bouncing between workers forever.
+_MEMORY_JOBS_V20 = r"""
+CREATE TABLE memory_jobs (
+    job_id TEXT NOT NULL PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('extract', 'consolidate')),
+    job_key TEXT NOT NULL UNIQUE CHECK (length(trim(job_key)) > 0),
+    workspace TEXT NOT NULL CHECK (length(trim(workspace)) > 0),
+    payload_json TEXT,
+    status TEXT NOT NULL CHECK (
+        status IN ('pending', 'leased', 'done', 'failed')
+    ),
+    worker_id TEXT,
+    ownership_token TEXT,
+    lease_until REAL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    max_attempts INTEGER NOT NULL DEFAULT 3 CHECK (max_attempts > 0),
+    retry_at REAL,
+    last_error TEXT,
+    detail TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    completed_at REAL,
+    CHECK (
+        (status = 'leased' AND worker_id IS NOT NULL AND
+         ownership_token IS NOT NULL AND lease_until IS NOT NULL) OR
+        status <> 'leased'
+    )
+);
+
+CREATE INDEX idx_memory_jobs_claimable
+    ON memory_jobs(status, retry_at, lease_until, created_at);
+"""
+
+_DROP_MEMORY_JOBS_V20 = r"""
+DROP INDEX IF EXISTS idx_memory_jobs_claimable;
+DROP TABLE memory_jobs;
+"""
+
 MIGRATIONS = (
     Migration(1, "initial_domain", _INITIAL_SCHEMA, _DROP_INITIAL_SCHEMA),
     Migration(
@@ -1420,6 +1553,24 @@ MIGRATIONS = (
         "session_context_window",
         _SESSION_CONTEXT_WINDOW_V17,
         _DROP_SESSION_CONTEXT_WINDOW_V17,
+    ),
+    Migration(
+        18,
+        "turn_permission_modes",
+        _TURN_PERMISSION_MODES_V18,
+        _DROP_TURN_PERMISSION_MODES_V18,
+    ),
+    Migration(
+        19,
+        "external_agent_imports",
+        _EXTERNAL_AGENT_IMPORTS_V19,
+        _DROP_EXTERNAL_AGENT_IMPORTS_V19,
+    ),
+    Migration(
+        20,
+        "memory_jobs",
+        _MEMORY_JOBS_V20,
+        _DROP_MEMORY_JOBS_V20,
     ),
 )
 LATEST_SCHEMA_VERSION = MIGRATIONS[-1].version
