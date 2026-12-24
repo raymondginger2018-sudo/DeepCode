@@ -83,8 +83,7 @@ def _redacted_preview(value: Any, limit: int) -> str | None:
     return truncate(redacted, limit)
 
 
-if TYPE_CHECKING:
-    from core.config import LoggerConfig
+LoggerConfig = Any
 
 
 class _StdlibBridgeHandler(logging.Handler):
@@ -766,7 +765,7 @@ def _home_log_dir() -> Path:
     Never the current directory: a client runs in the user's project and the
     service in its install directory, and neither should collect log files.
     """
-    from core.config import deepcode_home  # core.config imports this module
+    from core.deepcode_paths import deepcode_home
 
     return deepcode_home() / "logs"
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import Any
 
 from core.application.errors import ApplicationError
 from core.config import ConfigError
@@ -16,8 +16,7 @@ from core.domain.thread_goal import (
     ThreadGoalStatus,
 )
 
-if TYPE_CHECKING:
-    from cli.tui.app import TuiApp
+TuiApp = Any  # structural host contract (avoids goal_controller -> app import cycle)
 
 
 # Actions that take no argument; with trailing text the line is an objective.

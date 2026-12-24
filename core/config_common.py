@@ -1,6 +1,7 @@
 """Shared constants/types for config and its split modules."""
 from __future__ import annotations
-from __future__ import annotations
+
+from core.deepcode_paths import DEEPCODE_HOME_ENV, deepcode_home
 import json
 import os
 import re
@@ -39,12 +40,6 @@ from core.providers.registry import (
     PROVIDERS,
     ProviderSpec,
     find_by_name,
-)
-from core.config_project_layer import (
-    _project_runtime_layer,
-    collect_unknown_project_keys,
-    project_config_warnings,
-    split_project_security,
 )
 
 
@@ -247,6 +242,8 @@ def credential_variables() -> set[str]:
         except (ConfigError, OSError):
             continue
         if project:
+            from core.config_project_layer import _project_runtime_layer
+
             raw = _project_runtime_layer(raw)
         for section in ("providers", "dictation"):
             collect(raw.get(section))
@@ -254,18 +251,8 @@ def credential_variables() -> set[str]:
     return names
 
 
-def deepcode_home() -> Path:
-    """The fixed user config directory, independent of the cwd.
-
-    ``$DEEPCODE_HOME`` if set, else ``~/.deepcode``. This is where a user keeps
-    one config (with provider keys) so ``deepcode`` runs in *any* directory —
-    the same idea as Codex's ``CODEX_HOME`` / Claude Code's ``~/.claude``.
-    """
-    env = os.environ.get(DEEPCODE_HOME_ENV)
-    return (Path(env).expanduser() if env else Path.home() / ".deepcode").resolve()
 
 
-DEEPCODE_HOME_ENV = "DEEPCODE_HOME"
 
 
 def default_config_path() -> Path:

@@ -153,7 +153,7 @@ def _unknown_model_keys(value: dict[str, Any], model: type[BaseModel]) -> list[s
 def collect_unknown_project_keys(raw: dict[str, Any]) -> list[str]:
     """Dotted paths of project-config keys the runtime does not understand."""
 
-    from core.config import (
+    from core.config_common import (
         AgentsConfig,
         DocumentSegmentationConfig,
         GoalConfig,
@@ -199,7 +199,7 @@ def project_config_warnings(workspace: Any = None) -> list[str]:
     """Human-readable warnings for a project config that asks for ignored or
     unknown settings (used by diagnostics; ``load_config`` only logs them)."""
 
-    from core.config import (
+    from core.config_common import (
         ConfigError,
         _load_raw,
         home_config_path,
