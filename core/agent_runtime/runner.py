@@ -10,6 +10,8 @@ Ported from ``nanobot.agent.runner`` and adapted for DeepCode:
 
 from __future__ import annotations
 
+import types
+
 import asyncio
 import inspect
 from typing import Any
@@ -208,7 +210,12 @@ _SNIP_SAFETY_BUFFER = 1024
 # tool loop.
 
 
-class AgentRunner(
+from core.agent_runtime.runner_finish_turn import RunnerFinishTurnMixin
+from core.agent_runtime.runner_tool_turn import RunnerToolTurnMixin
+
+_TOOL_BRANCH_LOCALS = ('_', '_all_chars', '_event', '_idle_key', '_initial_policy', '_json', '_now', '_overflow_policy', '_overflow_state', '_req_t0', '_result', '_run_start', '_sys_chars', '_tool_chars', '_tools', 'active_model', 'assistant_message', 'call_arguments', 'candidate', 'candidate_code', 'check_stop', 'cited', 'clean', 'clean_text', 'closing_reminder', 'command_text', 'completed_tool_results', 'completion_attempts', 'context', 'continuation', 'current_iteration', 'degenerate_reason', 'degenerate_tracker', 'delay', 'directive', 'drained', 'e', 'empty_content_retries', 'error', 'event', 'events', 'evidence_ledger', 'external_lookup_counts', 'failed_plan_ids', 'failure_class', 'failure_route', 'fallback_candidates', 'fallback_model', 'fatal_error', 'final_content', 'flagged', 'had_injections', 'hook', 'idle_seconds', 'initial_drained', 'integration_denial_rounds', 'integration_directive', 'integration_enforced', 'integration_trip_streak', 'iteration', 'last_model_response_at', 'length_exhausted', 'length_recovery_count', 'm', 'malformed_calls', 'malformed_tool_call_count', 'memory_context', 'memory_context_loaded', 'messages', 'messages_for_model', 'missing_toolchain', 'missing_toolchain_reminder', 'named', 'nameless_dropped', 'nameless_retries', 'new_events', 'note_source', 'overflow_recoveries', 'plan_reminder', 'plan_tool', 'plan_tracker', 'prefetch', 'prestarted', 'pruned', 'pseudo_tool_nudges', 'query', 'raw_command', 'raw_exit_code', 'raw_metadata', 'raw_result', 'raw_usage', 'record_compaction_response', 'record_response', 'refusal', 'refusal_tracker', 'reminder', 'reminders', 'repeat_boundary', 'repeat_tracker', 'repeated_batch', 'repeated_tool_tracker', 'requirement', 'response', 'response_ordinal', 'result', 'result_message', 'results', 'resumed', 'retry_usage', 'run_steps_reminder', 'run_steps_tracker', 'sampling_limit', 'should_continue', 'skip_stop_check_once', 'sleep_poll_reminder', 'sleep_poll_tracker', 'spec', 'stall', 'step_results', 'stop_hook_active', 'stop_hook_blocks', 'stop_reason', 'stop_requested', 't', 'take_new_input', 'tc', 'template', 'time_plan', 'tool', 'tool_call', 'tool_events', 'tool_message', 'tools_used', 'truncated_tool_calls', 'turn_media', 'usage', 'useless_streak', 'warning')
+
+class AgentRunner(RunnerToolTurnMixin, RunnerFinishTurnMixin, 
     RunnerHistoryMixin,
     RunnerCompactionMixin,
     RunnerSafetyMixin,
@@ -872,949 +879,89 @@ class AgentRunner(
                     continue
 
             if response.should_execute_tools:
-                if hook.wants_streaming():
-                    await hook.on_stream_end(context, resuming=True)
-
-                repeated_batch = (
-                    repeated_tool_tracker.observe(response.tool_calls)
-                    if repeated_tool_tracker is not None
-                    else 0
-                )
-                if repeated_batch >= spec.repeated_tool_batch_threshold:
-                    # CodeMender P0-4: an identical tool-call batch repeated
-                    # turn after turn is a degenerate loop. Do not replay it:
-                    # record the call with skipped results so the history stays
-                    # valid, then ask once more ("Continue.") or end the run.
-                    assistant_message = build_assistant_message(
-                        response.content or "",
-                        tool_calls=[
-                            tc.to_openai_tool_call() for tc in response.tool_calls
-                        ],
-                        reasoning_content=response.reasoning_content,
-                        reasoning_summary=response.reasoning_summary,
-                        provider_state=response.provider_state,
-                        thinking_blocks=response.thinking_blocks,
-                    )
-                    messages.append(assistant_message)
-                    self._report_history(spec, messages)
-                    for tool_call in response.tool_calls:
-                        messages.append(
-                            {
-                                "role": "tool",
-                                "tool_call_id": tool_call.id,
-                                "name": tool_call.name,
-                                "content": _DEGENERATE_TOOL_LOOP_RESULT,
-                            }
-                        )
-                    continuation = degenerate_tracker.next_continue()
-                    if continuation is not None:
-                        logger.warning(
-                            "Identical tool-call batch repeated {}/{} times on "
-                            "turn {} for {}; asking again ({}/{})",
-                            repeated_batch,
-                            spec.repeated_tool_batch_threshold,
-                            current_iteration,
-                            spec.session_key or "default",
-                            degenerate_tracker.continues,
-                            degenerate_tracker.max_continues,
-                        )
-                        self._enter_noted(
-                            spec,
-                            messages,
-                            {
-                                "role": "user",
-                                "content": DEGENERATE_TOOL_LOOP_NOTE.format(
-                                    count=repeated_batch
-                                ),
-                            },
-                            "degenerate_output",
-                        )
-                        await hook.after_iteration(context)
-                        continue
-                    logger.warning(
-                        "Identical tool-call batch kept repeating on turn {} "
-                        "for {}; ending the run",
-                        current_iteration,
-                        spec.session_key or "default",
-                    )
-                    stop_reason = "degenerate_output"
-                    final_content = DEGENERATE_OUTPUT_MESSAGE
-                    error = final_content
-                    self._append_final_message(messages, final_content)
-                    context.final_content = final_content
-                    context.error = error
-                    context.stop_reason = stop_reason
-                    await hook.after_iteration(context)
-                    should_continue = await self._try_drain_injections(
-                        spec,
-                        messages,
-                        None,
-                        phase="after degenerate output",
-                        close_if_empty=True,
-                    )
-                    if should_continue:
-                        had_injections = True
-                        take_new_input()
-                        stop_reason = "completed"
-                        error = None
-                        continue
+                _branch_state = types.SimpleNamespace(**({_n: None for _n in _TOOL_BRANCH_LOCALS} | locals()))
+                _branch_action = await self._run_tool_branch(_branch_state)
+                _, _all_chars, _event, _idle_key = (_branch_state._, _branch_state._all_chars, _branch_state._event, _branch_state._idle_key)
+                _initial_policy, _json, _now, _overflow_policy = (_branch_state._initial_policy, _branch_state._json, _branch_state._now, _branch_state._overflow_policy)
+                _overflow_state, _req_t0, _result, _run_start = (_branch_state._overflow_state, _branch_state._req_t0, _branch_state._result, _branch_state._run_start)
+                _sys_chars, _tool_chars, _tools, active_model = (_branch_state._sys_chars, _branch_state._tool_chars, _branch_state._tools, _branch_state.active_model)
+                assistant_message, call_arguments, candidate, candidate_code = (_branch_state.assistant_message, _branch_state.call_arguments, _branch_state.candidate, _branch_state.candidate_code)
+                check_stop, cited, clean, clean_text = (_branch_state.check_stop, _branch_state.cited, _branch_state.clean, _branch_state.clean_text)
+                closing_reminder, command_text, completed_tool_results, completion_attempts = (_branch_state.closing_reminder, _branch_state.command_text, _branch_state.completed_tool_results, _branch_state.completion_attempts)
+                context, continuation, current_iteration, degenerate_reason = (_branch_state.context, _branch_state.continuation, _branch_state.current_iteration, _branch_state.degenerate_reason)
+                degenerate_tracker, delay, directive, drained = (_branch_state.degenerate_tracker, _branch_state.delay, _branch_state.directive, _branch_state.drained)
+                e, empty_content_retries, error, event = (_branch_state.e, _branch_state.empty_content_retries, _branch_state.error, _branch_state.event)
+                events, evidence_ledger, external_lookup_counts, failed_plan_ids = (_branch_state.events, _branch_state.evidence_ledger, _branch_state.external_lookup_counts, _branch_state.failed_plan_ids)
+                failure_class, failure_route, fallback_candidates, fallback_model = (_branch_state.failure_class, _branch_state.failure_route, _branch_state.fallback_candidates, _branch_state.fallback_model)
+                fatal_error, final_content, flagged, had_injections = (_branch_state.fatal_error, _branch_state.final_content, _branch_state.flagged, _branch_state.had_injections)
+                hook, idle_seconds, initial_drained, integration_denial_rounds = (_branch_state.hook, _branch_state.idle_seconds, _branch_state.initial_drained, _branch_state.integration_denial_rounds)
+                integration_directive, integration_enforced, integration_trip_streak, iteration = (_branch_state.integration_directive, _branch_state.integration_enforced, _branch_state.integration_trip_streak, _branch_state.iteration)
+                last_model_response_at, length_exhausted, length_recovery_count, m = (_branch_state.last_model_response_at, _branch_state.length_exhausted, _branch_state.length_recovery_count, _branch_state.m)
+                malformed_calls, malformed_tool_call_count, memory_context, memory_context_loaded = (_branch_state.malformed_calls, _branch_state.malformed_tool_call_count, _branch_state.memory_context, _branch_state.memory_context_loaded)
+                messages, messages_for_model, missing_toolchain, missing_toolchain_reminder = (_branch_state.messages, _branch_state.messages_for_model, _branch_state.missing_toolchain, _branch_state.missing_toolchain_reminder)
+                named, nameless_dropped, nameless_retries, new_events = (_branch_state.named, _branch_state.nameless_dropped, _branch_state.nameless_retries, _branch_state.new_events)
+                note_source, overflow_recoveries, plan_reminder, plan_tool = (_branch_state.note_source, _branch_state.overflow_recoveries, _branch_state.plan_reminder, _branch_state.plan_tool)
+                plan_tracker, prefetch, prestarted, pruned = (_branch_state.plan_tracker, _branch_state.prefetch, _branch_state.prestarted, _branch_state.pruned)
+                pseudo_tool_nudges, query, raw_command, raw_exit_code = (_branch_state.pseudo_tool_nudges, _branch_state.query, _branch_state.raw_command, _branch_state.raw_exit_code)
+                raw_metadata, raw_result, raw_usage, record_compaction_response = (_branch_state.raw_metadata, _branch_state.raw_result, _branch_state.raw_usage, _branch_state.record_compaction_response)
+                record_response, refusal, refusal_tracker, reminder = (_branch_state.record_response, _branch_state.refusal, _branch_state.refusal_tracker, _branch_state.reminder)
+                reminders, repeat_boundary, repeat_tracker, repeated_batch = (_branch_state.reminders, _branch_state.repeat_boundary, _branch_state.repeat_tracker, _branch_state.repeated_batch)
+                repeated_tool_tracker, requirement, response, response_ordinal = (_branch_state.repeated_tool_tracker, _branch_state.requirement, _branch_state.response, _branch_state.response_ordinal)
+                result, result_message, results, resumed = (_branch_state.result, _branch_state.result_message, _branch_state.results, _branch_state.resumed)
+                retry_usage, run_steps_reminder, run_steps_tracker, sampling_limit = (_branch_state.retry_usage, _branch_state.run_steps_reminder, _branch_state.run_steps_tracker, _branch_state.sampling_limit)
+                should_continue, skip_stop_check_once, sleep_poll_reminder, sleep_poll_tracker = (_branch_state.should_continue, _branch_state.skip_stop_check_once, _branch_state.sleep_poll_reminder, _branch_state.sleep_poll_tracker)
+                spec, stall, step_results, stop_hook_active = (_branch_state.spec, _branch_state.stall, _branch_state.step_results, _branch_state.stop_hook_active)
+                stop_hook_blocks, stop_reason, stop_requested, t = (_branch_state.stop_hook_blocks, _branch_state.stop_reason, _branch_state.stop_requested, _branch_state.t)
+                take_new_input, tc, template, time_plan = (_branch_state.take_new_input, _branch_state.tc, _branch_state.template, _branch_state.time_plan)
+                tool, tool_call, tool_events, tool_message = (_branch_state.tool, _branch_state.tool_call, _branch_state.tool_events, _branch_state.tool_message)
+                tools_used, truncated_tool_calls, turn_media, usage = (_branch_state.tools_used, _branch_state.truncated_tool_calls, _branch_state.turn_media, _branch_state.usage)
+                useless_streak, warning = (_branch_state.useless_streak, _branch_state.warning)
+                if _branch_action == "continue":
+                    continue
+                if _branch_action == "break":
                     break
 
-                assistant_message = build_assistant_message(
-                    response.content or "",
-                    tool_calls=[tc.to_openai_tool_call() for tc in response.tool_calls],
-                    reasoning_content=response.reasoning_content,
-                    reasoning_summary=response.reasoning_summary,
-                    provider_state=response.provider_state,
-                    thinking_blocks=response.thinking_blocks,
-                )
-                messages.append(assistant_message)
-                # A call is on record before it runs: its effects may outlast
-                # this process.
-                self._report_history(spec, messages)
-                tools_used.extend(tc.name for tc in response.tool_calls)
-                await self._emit_checkpoint(
-                    spec,
-                    {
-                        "phase": "awaiting_tools",
-                        "iteration": current_iteration,
-                        "model": active_model,
-                        "assistant_message": assistant_message,
-                        "completed_tool_results": [],
-                        "pending_tool_calls": [
-                            tc.to_openai_tool_call() for tc in response.tool_calls
-                        ],
-                    },
-                )
-
-                await hook.before_execute_tools(context)
-
-                if integration_enforced:
-                    # The integration step already told the model to answer;
-                    # a further tool request means the directive was ignored.
-                    # Deny the batch — counted as tool events, never executed —
-                    # and let the hard stop below end the run after the second
-                    # refusal instead of spinning on a dead loop.
-                    results, new_events, fatal_error = _integration_denial_results(
-                        response.tool_calls,
-                        integration_trip_streak,
-                    )
-                    integration_denial_rounds += 1
-                else:
-                    prestarted = (
-                        prefetch.take(response.tool_calls) if prefetch else None
-                    )
-                    results, new_events, fatal_error = await self._execute_tools(
-                        spec,
-                        response.tool_calls,
-                        external_lookup_counts,
-                        prestarted=prestarted,
-                    )
-                tool_events.extend(new_events)
-                for _result, _event in zip(results, new_events):
-                    if isinstance(_result, str):
-                        self._annotate_tool_event(_result, _event)
-                turn_media.add(list(results))
-                context.tool_results = list(results)
-                context.tool_events = list(new_events)
-                completed_tool_results: list[dict[str, Any]] = []
-                for tool_call, result in zip(response.tool_calls, results):
-                    tool_message = {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "name": tool_call.name,
-                        "content": self._normalize_tool_result(
-                            spec,
-                            tool_call.id,
-                            tool_call.name,
-                            result,
-                        ),
-                    }
-                    messages.append(tool_message)
-                    completed_tool_results.append(tool_message)
-                self._report_history(spec, messages)
-                # A shell error saying a binary is missing is terminal in
-                # CodeMender: stop searching for it and end the run with the
-                # cutoff text (also injected below as a nudge). The raw result
-                # and the originating call are passed along so probing commands
-                # (``mvn -v || true``, ``which mvn``) and commands that exited
-                # 0 do not end the run on a false positive.
-                missing_toolchain: str | None = None
-                for tool_call, raw_result, tool_message in zip(
-                    response.tool_calls, results, completed_tool_results
-                ):
-                    raw_metadata = getattr(raw_result, "metadata", None)
-                    step_results = (
-                        raw_metadata.get("step_results")
-                        if isinstance(raw_metadata, dict)
-                        else None
-                    )
-                    if isinstance(step_results, list):
-                        # Fused commands (run_steps) carry one command, output
-                        # and exit status per step. Check each step on its own
-                        # so a guarded probe inside the sequence keeps the same
-                        # exemption as a direct bash call.
-                        missing_toolchain = detect_missing_toolchain_in_steps(
-                            step_results
-                        )
-                    else:
-                        call_arguments = getattr(tool_call, "arguments", None)
-                        command_text = ""
-                        if isinstance(call_arguments, dict):
-                            raw_command = call_arguments.get(
-                                "command"
-                            ) or call_arguments.get("cmd")
-                            if isinstance(raw_command, str):
-                                command_text = raw_command
-                        raw_exit_code: int | None = None
-                        if isinstance(raw_metadata, dict):
-                            candidate_code = raw_metadata.get("exit_code")
-                            if isinstance(candidate_code, int) and not isinstance(
-                                candidate_code, bool
-                            ):
-                                raw_exit_code = candidate_code
-                        missing_toolchain = detect_missing_toolchain(
-                            str(tool_message.get("content", "")),
-                            command=command_text or None,
-                            exit_code=raw_exit_code,
-                        )
-                    if missing_toolchain is not None:
-                        break
-                missing_toolchain_reminder: str | None = None
-                if (
-                    repeat_tracker is not None
-                    or evidence_ledger is not None
-                    or useless_streak is not None
-                    or plan_tracker is not None
-                    or run_steps_tracker is not None
-                    or sleep_poll_tracker is not None
-                    or missing_toolchain is not None
-                    or nameless_dropped
-                ):
-                    # Observed at the result boundary so denied and failed
-                    # calls count too — a model hammering a rejected call is
-                    # exactly the loop worth interrupting. The reminder rides
-                    # a user message AFTER the results, so the model reads
-                    # what happened and then why it should change course.
-                    # The repeat half keeps the structured event (tool name,
-                    # count, gentle flag) because the compaction boundary below
-                    # reads it; the reminder it produced joins the same batch.
-                    events = []
-                    reminders: list[str] = (
-                        [_NAMELESS_CALL_NOTE] if nameless_dropped else []
-                    )
-                    flagged: set[str] = set()
-                    integration_directive: str | None = None
-                    plan_reminder: str | None = None
-                    run_steps_reminder: str | None = None
-                    sleep_poll_reminder: str | None = None
-                    if repeat_tracker is not None:
-                        for tc in response.tool_calls:
-                            event = repeat_tracker.observe_event(tc.name, tc.arguments)
-                            if event is not None:
-                                events.append(event)
-                                reminders.append(event.reminder)
-                                flagged.add(tc.id)
-                    if evidence_ledger is not None:
-                        # The evidence half: a call that keeps returning the
-                        # same result without ever repeating consecutively is
-                        # invisible to the tracker above. Every call is
-                        # counted, so the stall streaks see all of them, but a
-                        # call the tracker already flagged keeps only its
-                        # reminder: each call contributes at most one reminder
-                        # to this batch. Both halves share this one message
-                        # (and so one note source): stacking consecutive user
-                        # turns would not survive providers that require
-                        # alternating roles.
-                        for tc, result_message in zip(
-                            response.tool_calls, completed_tool_results
-                        ):
-                            tool = spec.tools.get(tc.name)
-                            reminder = evidence_ledger.observe(
-                                tc.name,
-                                tc.arguments,
-                                result_message.get("content", ""),
-                                waits=getattr(tool, "waits", False) is True,
-                            )
-                            if reminder is not None and tc.id not in flagged:
-                                reminders.append(reminder)
-                        warning = evidence_ledger.take_warning()
-                        if warning is not None:
-                            reminders.append(warning)
-                    if useless_streak is not None:
-                        # The enforced half: unlike the advisory reminders
-                        # above, this streak spans ALL tools and counts only
-                        # results that added no new evidence. Every result in
-                        # the batch is observed — no flagged hand-off — and the
-                        # tracker fires exactly once per streak, so a batch
-                        # yields at most one directive.
-                        for tc, result_message in zip(
-                            response.tool_calls, completed_tool_results
-                        ):
-                            directive = useless_streak.observe(
-                                tc.name,
-                                tc.arguments,
-                                result_message.get("content", ""),
-                            )
-                            if directive is not None:
-                                integration_directive = directive
-                                integration_trip_streak = useless_streak.streak
-                    if plan_tracker is not None:
-                        plan_tool = spec.tools.get("update_plan") or spec.tools.get(
-                            "plan"
-                        )
-                        failed_plan_ids = {
-                            str(getattr(tc, "id", "") or "")
-                            for tc, raw_result in zip(response.tool_calls, results)
-                            if str(getattr(tc, "name", "") or "").lower()
-                            in PLAN_TOOL_NAMES
-                            and _tool_result_failed(raw_result)
-                        }
-                        plan_reminder = plan_tracker.observe(
-                            response.tool_calls,
-                            getattr(plan_tool, "plan", None),
-                            failed_call_ids=failed_plan_ids,
-                        )
-                        if plan_reminder is not None:
-                            reminders.append(plan_reminder)
-                    if run_steps_tracker is not None:
-                        run_steps_reminder = run_steps_tracker.observe(
-                            response.tool_calls
-                        )
-                        if run_steps_reminder is not None:
-                            reminders.append(run_steps_reminder)
-                    if sleep_poll_tracker is not None:
-                        sleep_poll_reminder = sleep_poll_tracker.observe(
-                            response.tool_calls
-                        )
-                        if sleep_poll_reminder is not None:
-                            reminders.append(sleep_poll_reminder)
-                    if missing_toolchain is not None:
-                        missing_toolchain_reminder = missing_toolchain_message(
-                            len(tools_used), missing_toolchain
-                        )
-                        reminders.append(missing_toolchain_reminder)
-                    if integration_directive is not None and not integration_enforced:
-                        # The trip: fold the directive into the ONE shared user
-                        # message — stacking consecutive user turns would not
-                        # survive providers that require alternating roles —
-                        # appended LAST so it reads after any reminders, then
-                        # arm enforcement for every later batch.
-                        reminders.append(integration_directive)
-                        integration_enforced = True
-                    if reminders:
-                        note_source = (
-                            "nameless_tool_call"
-                            if reminders == [_NAMELESS_CALL_NOTE]
-                            else "missing_toolchain"
-                            if missing_toolchain_reminder is not None
-                            and reminders == [missing_toolchain_reminder]
-                            else "integration_step"
-                            if integration_directive is not None
-                            else "plan_progress"
-                            if plan_reminder is not None
-                            and reminders == [plan_reminder]
-                            else "run_steps"
-                            if run_steps_reminder is not None
-                            and reminders == [run_steps_reminder]
-                            else "sleep_poll"
-                            if sleep_poll_reminder is not None
-                            and reminders == [sleep_poll_reminder]
-                            else "repeat_guard"
-                        )
-                        self._enter_noted(
-                            spec,
-                            messages,
-                            {"role": "user", "content": "\n\n".join(reminders)},
-                            note_source,
-                        )
-                        # Only a *measured* loop — past the first gentle nudge —
-                        # is evidence the turn is stuck; the first nudge is just
-                        # a hint and must not license a rewrite on its own. Armed
-                        # here, consumed by the next compaction decision, so one
-                        # crossing buys at most one early compaction.
-                        if any(not e.gentle for e in events):
-                            repeat_boundary = BoundarySignal(
-                                REPEAT_LOOP_KIND,
-                                (
-                                    f"repeat guard: {events[-1].tool_name} "
-                                    f"repeated {events[-1].count}x unchanged"
-                                ),
-                            )
-                if missing_toolchain_reminder is not None:
-                    # CodeMender ends the run when a shell reports a required
-                    # binary is absent: the nudge is already in the history
-                    # above, and the run returns the same text as its final
-                    # content so the caller sees why it stopped.
-                    stop_reason = "missing_toolchain"
-                    final_content = missing_toolchain_reminder
-                    logger.info(
-                        "Run stopped after {} tool steps: required toolchain "
-                        "{} is not installed in $PATH",
-                        len(tools_used),
-                        missing_toolchain,
-                    )
-                    self._append_final_message(messages, final_content)
-                    context.final_content = final_content
-                    context.stop_reason = stop_reason
-                    await hook.after_iteration(context)
-                    break
-                if integration_denial_rounds >= 2:
-                    # Two tool batches denied after the integration directive:
-                    # the model will not answer on its own, so the harness
-                    # ends the run here. Mirrors the fatal path's contract
-                    # (final message + hook + context fields) with the
-                    # max-iterations path's shape (first-person report, no
-                    # error); a queued injection is drained once but a resume
-                    # is not honored — the directive already had its chance.
-                    await self._try_drain_injections(
-                        spec,
-                        messages,
-                        None,
-                        phase="at the integration step",
-                        close_if_empty=True,
-                    )
-                    stop_reason = "integration_step"
-                    final_content = _DEFAULT_INTEGRATION_STEP_MESSAGE.format(
-                        count=integration_trip_streak,
-                        tool_calls=len(tools_used),
-                    )
-                    logger.info(
-                        "Run stopped at the integration step: {} consecutive "
-                        "results added no new evidence, {} tool calls denied",
-                        integration_trip_streak,
-                        len(tools_used),
-                    )
-                    self._append_final_message(messages, final_content)
-                    context.final_content = final_content
-                    context.stop_reason = stop_reason
-                    await hook.after_iteration(context)
-                    break
-                if fatal_error is not None:
-                    error = f"Error: {type(fatal_error).__name__}: {fatal_error}"
-                    final_content = error
-                    stop_reason = "tool_error"
-                    self._append_final_message(messages, final_content)
-                    context.final_content = final_content
-                    context.error = error
-                    context.stop_reason = stop_reason
-                    await hook.after_iteration(context)
-                    should_continue = await self._try_drain_injections(
-                        spec,
-                        messages,
-                        None,
-                        phase="after tool error",
-                        close_if_empty=True,
-                    )
-                    if should_continue:
-                        had_injections = True
-                        take_new_input()
-                        stop_reason = "completed"
-                        error = None
-                        continue
-                    break
-                await self._emit_checkpoint(
-                    spec,
-                    {
-                        "phase": "tools_completed",
-                        "iteration": current_iteration,
-                        "model": active_model,
-                        "assistant_message": assistant_message,
-                        "completed_tool_results": completed_tool_results,
-                        "pending_tool_calls": [],
-                    },
-                )
-                empty_content_retries = 0
-                length_recovery_count = 0
-                malformed_tool_call_count = 0
-                drained = await self._try_drain_injections(
-                    spec,
-                    messages,
-                    None,
-                    phase="after tool execution",
-                )
-                if drained:
-                    had_injections = True
-                    take_new_input()
-                await hook.after_iteration(context)
+            _branch_state = types.SimpleNamespace(**({_n: None for _n in _TOOL_BRANCH_LOCALS} | locals()))
+            _branch_action = await self._run_finish_branch(_branch_state)
+            _, _all_chars, _event, _idle_key = (_branch_state._, _branch_state._all_chars, _branch_state._event, _branch_state._idle_key)
+            _initial_policy, _json, _now, _overflow_policy = (_branch_state._initial_policy, _branch_state._json, _branch_state._now, _branch_state._overflow_policy)
+            _overflow_state, _req_t0, _result, _run_start = (_branch_state._overflow_state, _branch_state._req_t0, _branch_state._result, _branch_state._run_start)
+            _sys_chars, _tool_chars, _tools, active_model = (_branch_state._sys_chars, _branch_state._tool_chars, _branch_state._tools, _branch_state.active_model)
+            assistant_message, call_arguments, candidate, candidate_code = (_branch_state.assistant_message, _branch_state.call_arguments, _branch_state.candidate, _branch_state.candidate_code)
+            check_stop, cited, clean, clean_text = (_branch_state.check_stop, _branch_state.cited, _branch_state.clean, _branch_state.clean_text)
+            closing_reminder, command_text, completed_tool_results, completion_attempts = (_branch_state.closing_reminder, _branch_state.command_text, _branch_state.completed_tool_results, _branch_state.completion_attempts)
+            context, continuation, current_iteration, degenerate_reason = (_branch_state.context, _branch_state.continuation, _branch_state.current_iteration, _branch_state.degenerate_reason)
+            degenerate_tracker, delay, directive, drained = (_branch_state.degenerate_tracker, _branch_state.delay, _branch_state.directive, _branch_state.drained)
+            e, empty_content_retries, error, event = (_branch_state.e, _branch_state.empty_content_retries, _branch_state.error, _branch_state.event)
+            events, evidence_ledger, external_lookup_counts, failed_plan_ids = (_branch_state.events, _branch_state.evidence_ledger, _branch_state.external_lookup_counts, _branch_state.failed_plan_ids)
+            failure_class, failure_route, fallback_candidates, fallback_model = (_branch_state.failure_class, _branch_state.failure_route, _branch_state.fallback_candidates, _branch_state.fallback_model)
+            fatal_error, final_content, flagged, had_injections = (_branch_state.fatal_error, _branch_state.final_content, _branch_state.flagged, _branch_state.had_injections)
+            hook, idle_seconds, initial_drained, integration_denial_rounds = (_branch_state.hook, _branch_state.idle_seconds, _branch_state.initial_drained, _branch_state.integration_denial_rounds)
+            integration_directive, integration_enforced, integration_trip_streak, iteration = (_branch_state.integration_directive, _branch_state.integration_enforced, _branch_state.integration_trip_streak, _branch_state.iteration)
+            last_model_response_at, length_exhausted, length_recovery_count, m = (_branch_state.last_model_response_at, _branch_state.length_exhausted, _branch_state.length_recovery_count, _branch_state.m)
+            malformed_calls, malformed_tool_call_count, memory_context, memory_context_loaded = (_branch_state.malformed_calls, _branch_state.malformed_tool_call_count, _branch_state.memory_context, _branch_state.memory_context_loaded)
+            messages, messages_for_model, missing_toolchain, missing_toolchain_reminder = (_branch_state.messages, _branch_state.messages_for_model, _branch_state.missing_toolchain, _branch_state.missing_toolchain_reminder)
+            named, nameless_dropped, nameless_retries, new_events = (_branch_state.named, _branch_state.nameless_dropped, _branch_state.nameless_retries, _branch_state.new_events)
+            note_source, overflow_recoveries, plan_reminder, plan_tool = (_branch_state.note_source, _branch_state.overflow_recoveries, _branch_state.plan_reminder, _branch_state.plan_tool)
+            plan_tracker, prefetch, prestarted, pruned = (_branch_state.plan_tracker, _branch_state.prefetch, _branch_state.prestarted, _branch_state.pruned)
+            pseudo_tool_nudges, query, raw_command, raw_exit_code = (_branch_state.pseudo_tool_nudges, _branch_state.query, _branch_state.raw_command, _branch_state.raw_exit_code)
+            raw_metadata, raw_result, raw_usage, record_compaction_response = (_branch_state.raw_metadata, _branch_state.raw_result, _branch_state.raw_usage, _branch_state.record_compaction_response)
+            record_response, refusal, refusal_tracker, reminder = (_branch_state.record_response, _branch_state.refusal, _branch_state.refusal_tracker, _branch_state.reminder)
+            reminders, repeat_boundary, repeat_tracker, repeated_batch = (_branch_state.reminders, _branch_state.repeat_boundary, _branch_state.repeat_tracker, _branch_state.repeated_batch)
+            repeated_tool_tracker, requirement, response, response_ordinal = (_branch_state.repeated_tool_tracker, _branch_state.requirement, _branch_state.response, _branch_state.response_ordinal)
+            result, result_message, results, resumed = (_branch_state.result, _branch_state.result_message, _branch_state.results, _branch_state.resumed)
+            retry_usage, run_steps_reminder, run_steps_tracker, sampling_limit = (_branch_state.retry_usage, _branch_state.run_steps_reminder, _branch_state.run_steps_tracker, _branch_state.sampling_limit)
+            should_continue, skip_stop_check_once, sleep_poll_reminder, sleep_poll_tracker = (_branch_state.should_continue, _branch_state.skip_stop_check_once, _branch_state.sleep_poll_reminder, _branch_state.sleep_poll_tracker)
+            spec, stall, step_results, stop_hook_active = (_branch_state.spec, _branch_state.stall, _branch_state.step_results, _branch_state.stop_hook_active)
+            stop_hook_blocks, stop_reason, stop_requested, t = (_branch_state.stop_hook_blocks, _branch_state.stop_reason, _branch_state.stop_requested, _branch_state.t)
+            take_new_input, tc, template, time_plan = (_branch_state.take_new_input, _branch_state.tc, _branch_state.template, _branch_state.time_plan)
+            tool, tool_call, tool_events, tool_message = (_branch_state.tool, _branch_state.tool_call, _branch_state.tool_events, _branch_state.tool_message)
+            tools_used, truncated_tool_calls, turn_media, usage = (_branch_state.tools_used, _branch_state.truncated_tool_calls, _branch_state.turn_media, _branch_state.usage)
+            useless_streak, warning = (_branch_state.useless_streak, _branch_state.warning)
+            if _branch_action == "continue":
                 continue
-
-            truncated_tool_calls = (
-                response.finish_reason == "length" and response.has_tool_calls
-            )
-            if response.has_tool_calls:
-                logger.warning(
-                    "Ignoring tool calls under finish_reason='{}' for {}",
-                    response.finish_reason,
-                    spec.session_key or "default",
-                )
-
-            clean = hook.finalize_content(context, response.content)
-            # Truncation must be handled before the generic empty-response
-            # retry: an empty retry re-sends the identical conversation, so
-            # the model regenerates the same oversized call (observed as
-            # 12k→24k→25k-char `write` arguments that never run). The recovery
-            # prompt names the truncation and asks for chunked tool calls.
-            if response.finish_reason == "length":
-                length_recovery_count += 1
-                if length_recovery_count <= _MAX_LENGTH_RECOVERIES:
-                    logger.info(
-                        "Output truncated on turn {} for {} ({}/{}){}; continuing",
-                        current_iteration,
-                        spec.session_key or "default",
-                        length_recovery_count,
-                        _MAX_LENGTH_RECOVERIES,
-                        " mid tool call" if truncated_tool_calls else "",
-                    )
-                    if hook.wants_streaming():
-                        await hook.on_stream_end(context, resuming=True)
-                    if not is_blank_text(clean):
-                        messages.append(
-                            build_assistant_message(
-                                clean,
-                                reasoning_content=response.reasoning_content,
-                                reasoning_summary=response.reasoning_summary,
-                                provider_state=response.provider_state,
-                                thinking_blocks=response.thinking_blocks,
-                            )
-                        )
-                    # Model-visible means logged: this recovery prompt joins
-                    # the persisted history, so canonical storage must see it.
-                    self._enter_noted(
-                        spec,
-                        messages,
-                        build_length_recovery_message(
-                            tool_call_truncated=truncated_tool_calls
-                        ),
-                        "length_recovery",
-                    )
-                    await hook.after_iteration(context)
-                    continue
-                length_exhausted = True
-                if is_blank_text(clean):
-                    # Recovery budget spent with nothing to show. Another
-                    # unguided empty retry would truncate the same way; skip
-                    # them and let the block below go straight to the
-                    # tool-free finalization pass.
-                    empty_content_retries = _MAX_EMPTY_RETRIES
-
-            if response.finish_reason != "error" and is_blank_text(clean):
-                empty_content_retries += 1
-                if empty_content_retries < _MAX_EMPTY_RETRIES:
-                    logger.warning(
-                        "Empty response on turn {} for {} ({}/{}); retrying",
-                        current_iteration,
-                        spec.session_key or "default",
-                        empty_content_retries,
-                        _MAX_EMPTY_RETRIES,
-                    )
-                    if hook.wants_streaming():
-                        await hook.on_stream_end(context, resuming=False)
-                    await hook.after_iteration(context)
-                    continue
-                logger.warning(
-                    "Empty response on turn {} for {} after {} retries; attempting finalization",
-                    current_iteration,
-                    spec.session_key or "default",
-                    empty_content_retries,
-                )
-                if hook.wants_streaming():
-                    await hook.on_stream_end(context, resuming=False)
-                await hook.before_model_request(context)
-                response = await self._request_finalization_retry(
-                    spec, messages_for_model, model=active_model
-                )
-                retry_usage = await record_response(response, context)
-                raw_usage = self._merge_usage(raw_usage, retry_usage)
-                context.usage = dict(raw_usage)
-                clean = hook.finalize_content(context, response.content)
-
-            # CodeMender P0-4: a refusal is not an answer. Attribute it
-            # ([pictor]/[csi]/CSI phrase/conversational), keep the session
-            # history intact, and retry once on the next fallback model.
-            if response.finish_reason != "error":
-                refusal = classify_session_refusal(clean)
-                if refusal_tracker.observe(refusal):
-                    fallback_model = refusal_tracker.take_fallback(
-                        fallback_candidates, active_model=active_model
-                    )
-                    if fallback_model is not None:
-                        logger.warning(
-                            "Refusal ({}/{}) on turn {} for {}; switching "
-                            "model {} -> {}",
-                            refusal.category,
-                            refusal.source,
-                            current_iteration,
-                            spec.session_key or "default",
-                            active_model,
-                            fallback_model,
-                        )
-                        active_model = fallback_model
-                        if repeated_tool_tracker is not None:
-                            repeated_tool_tracker.reset()
-                        degenerate_tracker.reset()
-                        empty_content_retries = 0
-                        if hook.wants_streaming():
-                            await hook.on_stream_end(context, resuming=True)
-                        if not is_blank_text(clean):
-                            messages.append(
-                                build_assistant_message(
-                                    clean,
-                                    reasoning_content=response.reasoning_content,
-                                    reasoning_summary=response.reasoning_summary,
-                                    provider_state=response.provider_state,
-                                    thinking_blocks=response.thinking_blocks,
-                                )
-                            )
-                        self._enter_noted(
-                            spec,
-                            messages,
-                            {
-                                "role": "user",
-                                "content": MODEL_FALLBACK_NOTE_TEMPLATE.format(
-                                    category=refusal.category,
-                                    source=refusal.source,
-                                    model=active_model,
-                                ),
-                            },
-                            "model_fallback",
-                        )
-                        await hook.after_iteration(context)
-                        continue
-
-                # Degenerate non-blank output (special tokens only, repeated
-                # n-gram or line loop): CodeMender asks again in-session with
-                # "Continue." up to a bounded number of times, then ends.
-                degenerate_reason = ""
-                if not is_blank_text(clean):
-                    degenerate_reason = degenerate_tracker.observe(clean)
-                if degenerate_reason:
-                    continuation = degenerate_tracker.next_continue()
-                    if continuation is not None:
-                        logger.warning(
-                            "Degenerate model output ({}) on turn {} for {}; "
-                            "asking again ({}/{})",
-                            degenerate_reason,
-                            current_iteration,
-                            spec.session_key or "default",
-                            degenerate_tracker.continues,
-                            degenerate_tracker.max_continues,
-                        )
-                        if hook.wants_streaming():
-                            await hook.on_stream_end(context, resuming=True)
-                        messages.append(
-                            build_assistant_message(
-                                clean,
-                                reasoning_content=response.reasoning_content,
-                                reasoning_summary=response.reasoning_summary,
-                                provider_state=response.provider_state,
-                                thinking_blocks=response.thinking_blocks,
-                            )
-                        )
-                        self._enter_noted(
-                            spec,
-                            messages,
-                            {"role": "user", "content": continuation},
-                            "degenerate_output",
-                        )
-                        await hook.after_iteration(context)
-                        continue
-                    logger.warning(
-                        "Degenerate model output ({}) persisted on turn {} "
-                        "for {}; ending the run",
-                        degenerate_reason,
-                        current_iteration,
-                        spec.session_key or "default",
-                    )
-                    stop_reason = "degenerate_output"
-                    final_content = DEGENERATE_OUTPUT_MESSAGE
-                    error = final_content
-                    self._append_final_message(messages, final_content)
-                    context.final_content = final_content
-                    context.error = error
-                    context.stop_reason = stop_reason
-                    await hook.after_iteration(context)
-                    should_continue = await self._try_drain_injections(
-                        spec,
-                        messages,
-                        None,
-                        phase="after degenerate output",
-                        close_if_empty=True,
-                    )
-                    if should_continue:
-                        had_injections = True
-                        take_new_input()
-                        stop_reason = "completed"
-                        error = None
-                        continue
-                    break
-
-            assistant_message: dict[str, Any] | None = None
-            if response.finish_reason != "error" and not is_blank_text(clean):
-                assistant_message = build_assistant_message(
-                    clean,
-                    reasoning_content=response.reasoning_content,
-                    reasoning_summary=response.reasoning_summary,
-                    provider_state=response.provider_state,
-                    thinking_blocks=response.thinking_blocks,
-                )
-
-            should_continue = await self._try_drain_injections(
-                spec,
-                messages,
-                assistant_message,
-                phase="after final response",
-                iteration=current_iteration,
-            )
-            if should_continue:
-                had_injections = True
-
-            if hook.wants_streaming():
-                await hook.on_stream_end(context, resuming=should_continue)
-
-            if should_continue:
-                take_new_input()
-                await hook.after_iteration(context)
-                continue
-
-            if response.finish_reason == "error":
-                if overflow_recoveries < 1 and is_context_window_error(
-                    response, message=clean
-                ):
-                    overflow_recoveries += 1
-                    logger.info(
-                        "Context-window overflow on turn {} for {}; recovering once",
-                        current_iteration,
-                        spec.session_key or "default",
-                    )
-                    if spec.tool_result_pruner is not None:
-                        pruned, _ = spec.tool_result_pruner.prune_messages(messages)
-                        messages[:] = pruned
-                    messages[:] = self._overflow_reduce(spec, messages)
-                    sampling_limit.reset()
-                    await hook.after_iteration(context)
-                    continue
-                final_content = clean or spec.error_message or _DEFAULT_ERROR_MESSAGE
-                if is_context_window_error(response, message=clean):
-                    # Recovery was already spent and the prompt still
-                    # overflows: this is a prefix overflow, not something
-                    # auto-compaction can fix. Latch the state so later
-                    # turns do not keep buying doomed summaries.
-                    _overflow_policy = self._window_policy(spec)
-                    if _overflow_policy is not None:
-                        _overflow_state = self._auto_compact_state(
-                            spec, _overflow_policy
-                        )
-                        _overflow_state.prefix_overflow = True
-                        from core.agent_runtime.auto_compact_window import (
-                            PREFIX_OVERFLOW_CODE,
-                        )
-
-                        logger.warning(
-                            "Auto-compact prefix overflow for {} ({}): "
-                            "context-window error persists after recovery — "
-                            "compaction cannot help",
-                            spec.session_key or "default",
-                            PREFIX_OVERFLOW_CODE,
-                        )
-                stop_reason = "error"
-                failure_class = classify_failure(clean)
-                failure_route = route_failure(clean, stage="run")["route"]
-                error = final_content
-                self._append_model_error_placeholder(messages)
-                context.final_content = final_content
-                context.error = error
-                context.stop_reason = stop_reason
-                await hook.after_iteration(context)
-                should_continue = await self._try_drain_injections(
-                    spec,
-                    messages,
-                    None,
-                    phase="after LLM error",
-                    close_if_empty=True,
-                )
-                if should_continue:
-                    had_injections = True
-                    take_new_input()
-                    stop_reason = "completed"
-                    error = None
-                    continue
+            if _branch_action == "break":
                 break
-            if is_blank_text(clean):
-                final_content = (
-                    output_limit_exhausted_message(
-                        spec.max_tokens
-                        if isinstance(spec.max_tokens, int)
-                        else getattr(
-                            getattr(self.provider, "generation", None),
-                            "max_tokens",
-                            None,
-                        )
-                    )
-                    if length_exhausted
-                    else EMPTY_FINAL_RESPONSE_MESSAGE
-                )
-                stop_reason = "empty_final_response"
-                error = final_content
-                self._append_final_message(messages, final_content)
-                context.final_content = final_content
-                context.error = error
-                context.stop_reason = stop_reason
-                await hook.after_iteration(context)
-                should_continue = await self._try_drain_injections(
-                    spec,
-                    messages,
-                    None,
-                    phase="after empty response",
-                    close_if_empty=True,
-                )
-                if should_continue:
-                    had_injections = True
-                    take_new_input()
-                    stop_reason = "completed"
-                    error = None
-                    continue
-                break
-
-            messages.append(
-                assistant_message
-                or build_assistant_message(
-                    clean,
-                    reasoning_content=response.reasoning_content,
-                    reasoning_summary=response.reasoning_summary,
-                    provider_state=response.provider_state,
-                    thinking_blocks=response.thinking_blocks,
-                )
-            )
-            # A reply that ends the turn but encodes a tool call as prose
-            # accomplishes nothing. One bounded nudge re-arms it through the
-            # real function-calling path; after that the run ends normally.
-            if (
-                pseudo_tool_nudges < _MAX_PSEUDO_TOOL_NUDGES
-                and not response.has_tool_calls
-                and not tools_used
-            ):
-                from core.context_guards import detect_pseudo_tool_call
-
-                if detect_pseudo_tool_call(clean) or is_xml_tool_turn(clean):
-                    pseudo_tool_nudges += 1
-                    self._enter_noted(
-                        spec,
-                        messages,
-                        {"role": "user", "content": _PSEUDO_TOOL_CALL_NOTE},
-                        "pseudo_tool_call",
-                    )
-                    await hook.after_iteration(context)
-                    continue
-            # A final answer that leaves this turn's plan open (for example a
-            # last step like "summarise in the reply") is a bookkeeping slip,
-            # not a finished checklist: remind the model once per plan revision
-            # to either close the steps or say what is unfinished. Bounded, so
-            # a model that ignores it still ends the turn normally.
-            if plan_tracker is not None:
-                plan_tool = spec.tools.get("update_plan") or spec.tools.get("plan")
-                closing_reminder = plan_tracker.closing_reminder(
-                    getattr(plan_tool, "plan", None)
-                )
-                if closing_reminder is not None:
-                    logger.info(
-                        "Plan still open at final answer for {}; reminding once",
-                        spec.session_key or "default",
-                    )
-                    self._enter_noted(
-                        spec,
-                        messages,
-                        {"role": "user", "content": closing_reminder},
-                        "plan_progress",
-                    )
-                    await hook.after_iteration(context)
-                    continue
-            await self._emit_checkpoint(
-                spec,
-                {
-                    "phase": "final_response",
-                    "iteration": current_iteration,
-                    "model": active_model,
-                    "assistant_message": messages[-1],
-                    "completed_tool_results": [],
-                    "pending_tool_calls": [],
-                },
-            )
-            final_content = clean
-            context.final_content = final_content
-            context.stop_reason = stop_reason
-            await hook.after_iteration(context)
-            # Completion requirement (Grok Build completionRequirement): the
-            # run may not end until its tool has been called. Remind the model
-            # and loop again, backed off and bounded so a stuck run still ends.
-            requirement = spec.completion_requirement
-            if requirement is not None and not requirement.satisfied(tools_used):
-                if completion_attempts < requirement.recovery.max_retries:
-                    delay = requirement.recovery.delay_seconds(completion_attempts)
-                    completion_attempts += 1
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                    had_injections = True
-                    self._enter_noted(
-                        spec,
-                        messages,
-                        {"role": "user", "content": requirement.reminder_text()},
-                        "completion_requirement",
-                    )
-                    await hook.after_iteration(context)
-                    continue
-                logger.warning(
-                    "Completion requirement not met after {} reminder(s): tool "
-                    "`{}` was never called; ending the turn anyway",
-                    completion_attempts,
-                    getattr(requirement, "tool", "?"),
-                )
-            # Stop hook (C3.1): a last chance to keep the turn going. If it asks
-            # to continue, inject its reason as a follow-up and loop again. The
-            # `stop_hook_active` lets a well-behaved hook stand down after one
-            # continuation so a closure check cannot loop on itself.
-            continuation = await self._run_stop_hook(spec, stop_hook_active)
-            if continuation is not None:
-                stop_hook_blocks += 1
-                if (
-                    spec.stop_hook_block_cap > 0
-                    and stop_hook_blocks > spec.stop_hook_block_cap
-                ):
-                    # The hook is not converging. Ending here is the only way
-                    # out: the alternative is one model call per block until
-                    # max_iterations, all of them producing the same ending.
-                    logger.warning(
-                        "A Stop hook blocked the turn from ending {} consecutive "
-                        "times (cap {}); ending the turn anyway",
-                        stop_hook_blocks - 1,
-                        spec.stop_hook_block_cap,
-                    )
-                else:
-                    stop_hook_active = True
-                    had_injections = True
-                    # Model-visible means logged: the continuation joins the
-                    # persisted history, so canonical storage must see it.
-                    self._enter_noted(
-                        spec,
-                        messages,
-                        {"role": "user", "content": continuation},
-                        "stop_hook",
-                    )
-                    await hook.after_iteration(context)
-                    continue
-
-            resumed = await self._try_drain_injections(
-                spec,
-                messages,
-                None,
-                phase="at final close",
-                close_if_empty=True,
-            )
-            if resumed:
-                had_injections = True
-                take_new_input()
-                continue
-            break
 
         if spec.memory_extractor is not None:
             # After the loop, before the result is returned: the run is over,
@@ -1889,3 +1036,13 @@ class AgentRunner(
         ):
             return
         messages.append(build_assistant_message(_PERSISTED_MODEL_ERROR_PLACEHOLDER))
+
+import sys as _sys
+from . import runner_tool_turn as _tool_turn_mod
+for _k, _v in list(globals().items()):
+    if _k not in _tool_turn_mod.__dict__:
+        _tool_turn_mod.__dict__[_k] = _v
+from . import runner_finish_turn as _finish_turn_mod
+for _k, _v in list(globals().items()):
+    if _k not in _finish_turn_mod.__dict__:
+        _finish_turn_mod.__dict__[_k] = _v
