@@ -47,6 +47,8 @@ the optional dependency: ``pip install .[acp]``
 
 from __future__ import annotations
 
+from .acp_agent_ops import DeepCodeAcpAgentOps
+
 import argparse
 import asyncio
 import sys
@@ -174,7 +176,7 @@ __all__ = [
 ]
 
 
-class DeepCodeAcpAgent(acp.Agent):
+class DeepCodeAcpAgent(DeepCodeAcpAgentOps, acp.Agent):
     def __init__(
         self,
         *,
@@ -1105,102 +1107,12 @@ class DeepCodeAcpAgent(acp.Agent):
             # A terminal Turn needs no cleanup.
             print(f"acp: could not interrupt {turn_id}: {exc}", flush=True)
 
-    def _handle(
-        self,
-        event: Any,
-        session_id: str,
-        turn_id: str | None,
-        application: Any,
-        loop: asyncio.AbstractEventLoop,
-    ) -> str | None:
-        """Delegate one broker message to the event bridge."""
-        kind = str(getattr(event, "type", ""))
-        if (
-            getattr(event, "delta", None) is None
-            and kind.startswith("turn.")
-            and kind
-            not in {
-                "turn.plan.updated",
-                "turn.usage.recorded",
-                "turn.completed",
-                "turn.failed",
-                "turn.cancelled",
-            }
-        ):
-            print(f"acp: event {kind}", flush=True)
-        return self._events.handle(
-            event,
-            session_id,
-            turn_id,
-            emit=self._emit,
-            state_for=self._sessions.get,
-            client=self._client,
-            application=application,
-            loop=loop,
-        )
 
-    def _emit(
-        self,
-        session_id: str,
-        update: Any,
-        loop: asyncio.AbstractEventLoop,
-    ) -> None:
-        try:
-            asyncio.run_coroutine_threadsafe(
-                self._update(session_id, update), loop
-            ).result(timeout=10)
-        except Exception as exc:  # noqa: BLE001 - dropped update is not fatal
-            # A dropped update is not fatal; the turn continues.
-            print(f"acp: could not deliver update: {exc}", flush=True)
 
-    async def _notice(
-        self,
-        session_id: str,
-        title: str,
-        description: str,
-        *,
-        severity: str = "info",
-    ) -> None:
-        await self._update(
-            session_id, _notice_update(title, description, severity)
-        )
 
-    async def _update(self, session_id: str, update: Any) -> None:
-        if self._client is None:
-            return
-        await self._client.session_update(session_id, update)
 
-    async def _send(self, session_id: str, text: str) -> None:
-        """Backwards-compatible text helper (used by echo and older callers)."""
-        if not text:
-            return
-        await self._update(
-            session_id, AgentMessageChunk(content=TextContentBlock(text=text))
-        )
 
-    async def _ask_permission(self, *args: Any, **kwargs: Any) -> str:
-        """Backwards-compatible wrapper around the event bridge helper."""
-        from app_server.acp_events import ask_permission
 
-        return await ask_permission(self._client, *args, **kwargs)
-
-    def _resolve_approval(
-        self,
-        event: Any,
-        session_id: str,
-        application: Any,
-        loop: asyncio.AbstractEventLoop,
-    ) -> None:
-        """Backwards-compatible wrapper; the bridge owns approval handling."""
-        self._events._resolve_approval(
-            event,
-            session_id,
-            emit=self._emit,
-            state_for=self._sessions.get,
-            client=self._client,
-            application=application,
-            loop=loop,
-        )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1235,3 +1147,11 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+# Late-bind module globals into the mixin module so inherited methods resolve
+# helpers/constants defined anywhere in this module.
+import sys as _sys
+from . import acp_agent_ops as _ops_mod
+for _k, _v in list(globals().items()):
+    if _k not in _ops_mod.__dict__:
+        _ops_mod.__dict__[_k] = _v

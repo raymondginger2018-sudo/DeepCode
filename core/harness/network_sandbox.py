@@ -45,6 +45,8 @@ need a kernel-enforced fence must run the command in WSL or use WFP through
 
 from __future__ import annotations
 
+from .network_sandbox_ops import EgressProxyOps
+
 import base64
 import datetime
 import ipaddress
@@ -539,7 +541,7 @@ class MitmAuthority:
 
 
 @dataclass
-class EgressProxy:
+class EgressProxy(EgressProxyOps):
     """A per-command loopback HTTP(S) proxy enforcing a :class:`NetworkPolicy`.
 
     ``start()`` binds an ephemeral loopback port and accepts connections until
@@ -834,198 +836,11 @@ class EgressProxy:
             return None, b""
         return upstream, payload
 
-    def _prepare_request(
-        self,
-        client: socket.socket,
-        method: str,
-        target: str,
-        version: str,
-        lines: list[bytes],
-        rest: bytes,
-        *,
-        attribution_token: str | None = None,
-        preauthorized: tuple[str, int] | None = None,
-    ) -> tuple[str, int, bytes] | None:
-        """Authorize, bound, rewrite and serialize one request.
 
-        Returns ``(host, port, payload)`` or ``None`` after responding to the
-        client with an error.  ``preauthorized`` carries the CONNECT target
-        for an HTTPS exchange already checked by :meth:`_authorize`.
-        """
 
-        from urllib.parse import urlsplit
 
-        if preauthorized is None:
-            try:
-                parsed = urlsplit(target)
-            except ValueError:
-                parsed = None
-            if (
-                parsed is None
-                or parsed.scheme.lower() != "http"
-                or not parsed.hostname
-            ):
-                _respond(
-                    client,
-                    400,
-                    "Bad Request",
-                    "The sandbox proxy only accepts absolute http:// URLs "
-                    "and CONNECT; https:// is tunnelled with CONNECT.",
-                )
-                return None
-            host = parsed.hostname
-            port = parsed.port or 80
-            path = parsed.path or "/"
-            if parsed.query:
-                path = f"{path}?{parsed.query}"
-            if not self._authorize(client, host, port, method, attribution_token):
-                return None
-        else:
-            host, port = preauthorized
-            if target.startswith("/") or target == "*":
-                path = target
-            else:
-                parsed = urlsplit(target)
-                path = parsed.path or "/"
-                if parsed.query:
-                    path = f"{path}?{parsed.query}"
 
-        bindings = tuple(binding for binding in self.secrets if binding.applies(host))
-        chunked = _is_chunked(lines)
-        if chunked and bindings:
-            _respond(
-                client,
-                501,
-                "Not Implemented",
-                "Chunked request bodies cannot be rewritten by the sandbox proxy.",
-            )
-            return None
 
-        body = rest
-        if not chunked:
-            try:
-                declared = _content_length(lines)
-            except ValueError:
-                _respond(client, 400, "Bad Request", "Malformed Content-Length.")
-                return None
-            length = declared or 0
-            try:
-                self.body_budget.check_size(length)
-                with self.body_budget.slot():
-                    body = _read_exact(client, rest, length)
-            except BodyBudgetExceeded as exc:
-                _respond(client, 413, "Payload Too Large", str(exc))
-                return None
-            if body is None:
-                _respond(client, 400, "Bad Request", "Incomplete request body.")
-                return None
-            if bindings and body and _body_rewritable(lines):
-                body = self._substitute(body, bindings)
-                try:
-                    self.body_budget.check_size(len(body))
-                except BodyBudgetExceeded as exc:
-                    _respond(client, 413, "Payload Too Large", str(exc))
-                    return None
-
-        rewritten = self._rewrite_head(method, path, version, lines, bindings)
-        if chunked:
-            rewritten.append(b"Connection: close")
-            head = b"\r\n".join(rewritten) + b"\r\n\r\n"
-            return host, port, head + rest
-        if declared is not None or body:
-            rewritten.append(f"Content-Length: {len(body)}".encode("ascii"))
-        rewritten.append(b"Connection: close")
-        head = b"\r\n".join(rewritten) + b"\r\n\r\n"
-        return host, port, head + body
-
-    def _rewrite_head(
-        self,
-        method: str,
-        path: str,
-        version: str,
-        lines: list[bytes],
-        bindings: tuple[SecretBinding, ...],
-    ) -> list[bytes]:
-        rewritten = [f"{method} {path} {version}".encode("iso-8859-1")]
-        for line in lines[1:]:
-            raw_name, sep, _value = line.partition(b":")
-            name = raw_name.strip().lower() if sep else b""
-            if name in (
-                b"proxy-connection",
-                b"proxy-authorization",
-                b"connection",
-                b"x-deepcode-proxy-token",
-            ):
-                continue
-            if name == b"content-length":
-                continue  # re-added below with the final body size
-            if bindings:
-                line = self._substitute(line, bindings)
-            rewritten.append(line)
-        return rewritten
-
-    def _substitute(self, data: bytes, bindings: tuple[SecretBinding, ...]) -> bytes:
-        for binding in bindings:
-            placeholder = binding.placeholder.encode("ascii")
-            if placeholder in data:
-                data = data.replace(placeholder, binding.value.encode("utf-8"))
-        return data
-
-    def _authorize(
-        self,
-        client: socket.socket,
-        host: str,
-        port: int,
-        method: str,
-        token: str | None,
-    ) -> bool:
-        if not self.policy.permits(host):
-            self._deny(client, host, port)
-            return False
-        matched = bool(token) and token == self.attribution_token
-        if self.require_attribution and not matched:
-            self._record_attribution(
-                host, port, method, matched=False, token_seen=bool(token)
-            )
-            _respond(
-                client,
-                407,
-                "Proxy Authentication Required",
-                "The sandbox proxy requires its attribution token.",
-                headers=(("Proxy-Authenticate", 'Basic realm="DeepCode sandbox"'),),
-            )
-            return False
-        self._record_attribution(
-            host, port, method, matched=matched, token_seen=bool(token)
-        )
-        return True
-
-    def _record_attribution(
-        self, host: str, port: int, method: str, *, matched: bool, token_seen: bool
-    ) -> None:
-        with self._lock:
-            if len(self.attributed) < _MAX_VIOLATIONS:
-                self.attributed.append(
-                    AttributionRecord(
-                        host=host,
-                        port=port,
-                        method=method,
-                        matched=matched,
-                        token_seen=token_seen,
-                    )
-                )
-
-    def _deny(self, client: socket.socket, host: str, port: int) -> None:
-        with self._lock:
-            if len(self.violations) < _MAX_VIOLATIONS:
-                self.violations.append((host, port))
-        logger.warning("Sandbox network policy blocked {}:{}", host, port)
-        _respond(
-            client,
-            403,
-            "Forbidden",
-            f"Blocked by the DeepCode sandbox network policy: {host}:{port}.",
-        )
 
 
 def _connect(
@@ -1290,3 +1105,11 @@ def _relay_response(client: ssl.SSLSocket, upstream: ssl.SSLSocket) -> None:
             client.sendall(data)
         except OSError:
             return
+
+# Late-bind module globals into the mixin module so inherited methods resolve
+# helpers/constants defined anywhere in this module.
+import sys as _sys
+from . import network_sandbox_ops as _ops_mod
+for _k, _v in list(globals().items()):
+    if _k not in _ops_mod.__dict__:
+        _ops_mod.__dict__[_k] = _v

@@ -6,39 +6,25 @@ tests/test_tui.py  # 3131
 deepcode_security/mcp_servers/bounty_mcp.py  # 3060 [moved from core/mcp_servers; pre-existing debt]
 workflows/agent_orchestration_engine.py  # 2407
 tests/application/test_automation_goal_runs.py  # 2208
-workflows/agents/memory_agent_concise.py  # 2205
 tests/app_server/test_server.py  # 2118
-cli/tui/app.py  # 2091 [HKUDS v2.3.1 merge 带入的上游 TUI 文件，先记录后拆]
 cli/sandbox_user_cli.py  # 1965
-tools/document_segmentation_server.py  # 1962
 core/agent_runtime/runner.py  # 1891
-core/application/workflow_service.py  # 1877
 .deepcode/skills/deepcode-workflow/workflow_server.py  # 1876 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]
 deepcode_security/mcp_servers/router_mcp_server.py  # 1876 [moved from core/mcp_servers; pre-existing debt]
 deepcode_security/bounty_enhance.py  # 1788 [moved from core/mcp_servers; pre-existing debt]
 prompts/code_prompts.py  # 1727
-core/providers/openai_compat.py  # 1709
 core/persistence/migrations.py  # 1663
-core/application/goal_extension.py  # 1658 [2026-11-16: HKUDS v2.4.0 Goal 系统（checklists/reviewer/time limit）带入的上游文件，先记录后拆]
 tests/application/test_turn_service.py  # 1629
 tools/code_implementation_server.py  # 1556
-tools/code_indexer.py  # 1552
 tests/test_hooks.py  # 1549
 core/harness/sandbox_user.py  # 1539
 .deepcode/skills/token-saver/token_saver_server.py  # 1489 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]
 core/harness/memory.py  # 1469
-core/harness/permissions.py  # 1469
-core/sessions/store.py  # 1468 [2026-10-18: upstream/main merge 上游 run-lease 增长（pre-merge 1038 行），先记录后拆]
-core/application/automation_service.py  # 1448
 tools/pdf_downloader.py  # 1439
-core/harness/agents/control.py  # 1411
 cli/doctor_cli.py  # 1404
 core/config.py  # 1353 [2026-10-07: HKUDS v2.3.0 merge 上游侧增长（pre-merge 1068 行），先记录后拆]
-core/harness/network_sandbox.py  # 1292
 core/agent_setup.py  # 1287
 deepcode_security/mcp_servers/bounty_plus.py  # 1287 [moved from core/mcp_servers; pre-existing debt]
 core/mcp_servers/token_saver_mcp_server.py  # 1251 [2026-10-18: HEAD 版 1005 行合规，ruff-format 强制重排长行后 1248（无新增逻辑），先记录后拆]
-app_server/acp_agent.py  # 1237
 tests/test_bounty_workflow_hardening.py  # 1228
-cli/tui/renderer.py  # 1223 [2026-11-16: HKUDS v2.4.0 上游 TUI 增长（pre-merge 已接近阈值），先记录后拆]
 scripts/mcp_selfcheck.py  # 1203
