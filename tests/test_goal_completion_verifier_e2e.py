@@ -61,7 +61,13 @@ class _ScriptedProvider:
                 message.get("role") == "tool"
                 and names.get(message.get("tool_call_id")) == "update_goal"
             ):
-                results.append(json.loads(message["content"]))
+                content = message["content"]
+                if content.startswith("<<<BEGIN_TOOL_RESULT>>>"):
+                    lines = content.splitlines()[1:]
+                    if lines and lines[-1] == "<<<END_TOOL_RESULT>>>":
+                        lines = lines[:-1]
+                    content = "'+bs+'n".join(lines)
+                results.append(json.loads(content))
         return results
 
 

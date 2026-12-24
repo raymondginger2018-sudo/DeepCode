@@ -123,15 +123,23 @@ def test_a_steer_the_turn_never_read_is_not_in_the_session(tmp_path: Path) -> No
         application.close()
 
 
+def _first_content_line(message: dict) -> str:
+    content = str(message.get("content"))
+    if message.get("role") == "tool" and content.startswith("<<<BEGIN_TOOL_RESULT>>>"):
+        lines = content.splitlines()[1:]
+        if lines and lines[-1] == "<<<END_TOOL_RESULT>>>":
+            lines = lines[:-1]
+        return lines[0] if lines else ""
+    return content.splitlines()[0]
+
+
 def _conversation(request: list[dict]) -> list[tuple[str, str]]:
     """A model request without the per-request system and environment parts."""
 
     return [
         (
             str(message.get("role")),
-            "call"
-            if message.get("tool_calls")
-            else str(message.get("content")).splitlines()[0],
+            "call" if message.get("tool_calls") else _first_content_line(message),
         )
         for message in request
         if message.get("role") != "system"

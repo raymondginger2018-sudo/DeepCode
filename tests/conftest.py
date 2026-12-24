@@ -10,6 +10,31 @@ def _isolate_session_store(tmp_path, monkeypatch):
     home = tmp_path / "deepcode-home"
     monkeypatch.setenv("DEEPCODE_HOME", str(home))
     monkeypatch.setenv("DEEPCODE_SESSIONS_DIR", str(home / "sessions"))
+    # Keep the developer's shell overrides and ~/.claude settings out of tests.
+    user_home = tmp_path / "user-home"
+    user_home.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("USERPROFILE", str(user_home))
+    for _name in (
+        "DEEPCODE_CORE_MEMORY",
+        "DEEPCODE_COMPACTION_MEMORY",
+        "DEEPCODE_MEMORY_AUTOCAPTURE",
+        "DEEPCODE_MEMORY_LEXICAL",
+        "DEEPCODE_MEMORY_SIDE_QUERY",
+        "DEEPCODE_TOOLCALL_ANOMALY",
+        "DEEPCODE_TOOLCALL_ANOMALY_THRESHOLD",
+        "DEEPCODE_COMMAND_SCREEN",
+        "DEEPCODE_SANDBOX_BACKEND",
+        "DEEPCODE_ENGINE_TOOLS",
+        "DEEPCODE_SANDBOX_USER_PATH",
+        "DEEPCODE_API_KEY",
+        "DEEPCODE_DEEPSEEK_API_KEY",
+        "DEEPCODE_BASE_URL",
+        "DEEPCODE_MODEL",
+        "DEEPCODE_THINKING_ENABLED",
+        "DEEPCODE_ROOT",
+    ):
+        monkeypatch.delenv(_name, raising=False)
     from core.providers.registry import PROVIDERS
 
     credential_environment_names = {

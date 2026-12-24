@@ -383,11 +383,20 @@ class RunnerHistoryMixin:
             # before the result is persisted or replayed to the model, then
             # wrap it in a frame whose delimiters the content cannot forge
             # (core.harness.untrusted.frame_tool_result).
-            from core.harness.untrusted import frame_tool_result, sanitize_unicode
+            from core.harness.untrusted import (
+                TOOL_RESULT_CLOSE,
+                TOOL_RESULT_OPEN,
+                frame_tool_result,
+                sanitize_unicode,
+            )
 
-            result = sanitize_unicode(result)
-            framed = frame_tool_result(result, tool_name=tool_name)
-            result = framed or result
+            if not (
+                result.startswith(TOOL_RESULT_OPEN)
+                and result.endswith(TOOL_RESULT_CLOSE)
+            ):
+                result = sanitize_unicode(result)
+                framed = frame_tool_result(result, tool_name=tool_name)
+                result = framed or result
         if secret_placeholders_enabled() and isinstance(result, str):
             # Keep credentials out of the persisted copy, the spill file, and
             # every later model message. Markers are restored only when a tool

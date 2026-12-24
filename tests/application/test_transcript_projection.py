@@ -353,11 +353,26 @@ def test_what_the_model_said_before_a_failure_keeps_the_projection_in_step(
         application.close()
 
 
+def _unframed_tool_content(content: str) -> str:
+    if content.startswith("<<<BEGIN_TOOL_RESULT>>>"):
+        lines = content.splitlines()[1:]
+        if lines and lines[-1] == "<<<END_TOOL_RESULT>>>":
+            lines = lines[:-1]
+        return "'+bs+'n".join(lines)
+    return content
+
+
 def _transcript(application, thread_id: str) -> list[tuple[str, str, str | None]]:
     session = application.session_store.get_session(thread_id)
     assert session is not None
     return [
-        (message.role, message.content, (message.metadata or {}).get("turnId"))
+        (
+            message.role,
+            _unframed_tool_content(message.content)
+            if message.role == "tool"
+            else message.content,
+            (message.metadata or {}).get("turnId"),
+        )
         for message in session.messages
     ]
 
