@@ -17,7 +17,7 @@
 
 from __future__ import annotations
 
-from .bounty_plus_common import latest_dedupe, latest_verifications
+from deepcode_security.mcp_servers.bounty_plus_common import latest_dedupe, latest_verifications
 
 
 import hashlib
@@ -1132,6 +1132,6 @@ RETRO_OUTCOMES = ("miss", "dup", "reject", "na", "triaged", "paid", "informative
 
 
 try:
-    from .bounty_plus_part import _evidence_manifest_state, finding_gate, render_retro_md, score_findings
+    from deepcode_security.mcp_servers.bounty_plus_part import _evidence_manifest_state, finding_gate, render_retro_md, score_findings
 except ImportError:
     from bounty_plus_part import _evidence_manifest_state, finding_gate, render_retro_md, score_findings
