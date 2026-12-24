@@ -28,6 +28,8 @@ summary**: a settled error shows its first error line, not a generic mark.
 
 from __future__ import annotations
 
+from .renderer_common import _ELBOW_MIN_CELLS, _STOP_REASON_TEXT, _elapsed_label
+
 
 import re
 from dataclasses import dataclass, field
@@ -58,7 +60,6 @@ _STATUS_DETAIL_CHARS = 72
 _STATUS_LABEL_CELLS = 24
 _SUBJECT_CELLS = 88  # ceiling; the real budget is the terminal's width
 _SUBJECT_TAIL_CELLS = 32  # the elbow's "which call is this" fragment
-_ELBOW_MIN_CELLS = 24
 _PREVIEW_ROWS = 3  # the unfinished answer shown above the status line
 # Below a second, a duration is noise on every row; above it, it is the
 # most useful thing the elbow can say.
@@ -204,20 +205,8 @@ def _last_content_line(text: str, *, limit: int) -> str:
 
 
 # Stop reasons that read better in words; others are shown as they are.
-_STOP_REASON_TEXT = {
-    "token_budget": "the Goal's budget (tokens or time) is used up",
-    "no_progress": "the agent's recent tool calls kept bringing nothing new",
-}
 
 
-def _elapsed_label(seconds: float) -> str:
-    """``1.4s`` · ``18s`` · ``2m 05s`` — one wall-clock reading."""
-    if seconds < 10:
-        return f"{seconds:.1f}s"
-    if seconds < 60:
-        return f"{round(seconds)}s"
-    minutes, remainder = divmod(round(seconds), 60)
-    return f"{minutes}m {remainder:02d}s"
 
 
 def _duration_label(duration_ms: int | None) -> str | None:

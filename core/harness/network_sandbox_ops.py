@@ -45,7 +45,7 @@ need a kernel-enforced fence must run the command in WSL or use WFP through
 
 from __future__ import annotations
 
-from .network_sandbox import (
+from .network_sandbox_common import (
     AttributionRecord,
     BodyBudgetExceeded,
     SecretBinding,

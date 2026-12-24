@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .goal_extension import (
+from .goal_extension_common import (
     GOAL_STALLED_TURN_LIMIT,
     GOAL_UNATTENDED_CONTINUATION_LIMIT,
     GoalContinuationRejected,

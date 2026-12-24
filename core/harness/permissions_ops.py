@@ -37,7 +37,7 @@ Evaluation precedence (first decisive wins):
 
 from __future__ import annotations
 
-from .permissions import (
+from .permissions_common import (
     PermissionDecision,
     PermissionMode,
     PermissionRule,

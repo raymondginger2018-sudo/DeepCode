@@ -18,6 +18,8 @@ persistence/resume · ``theme`` visual vocabulary.
 
 from __future__ import annotations
 
+from .app_common import _BACKGROUND_POLL_SECONDS, _QUEUE_PROBE_SECONDS, _TERMINAL_TURN_STATUSES, logger
+
 
 import argparse
 import asyncio
@@ -74,7 +76,6 @@ from core.providers.catalog import context_window_for
 from core.providers.reasoning import normalize_reasoning_effort
 from core.sessions.transcript import is_compaction_checkpoint, is_context_note
 
-logger = logging.getLogger(__name__)
 
 _MODEL_CATALOG_PREVIEW = 4  # models shown per connection in /model
 # Sentinel: switch_model keeps the session's effort unless told otherwise.
@@ -86,9 +87,6 @@ _COMPLETION_CACHE_SECONDS = 5.0
 _COMPLETION_WAIT_SECONDS = 0.15
 _RESUME_TAIL_MESSAGES = 4  # messages replayed on /resume
 _RESUME_TAIL_LINES = 3  # lines shown per replayed message
-_QUEUE_PROBE_SECONDS = 2.0  # how often a queued Turn's reason is re-read
-_BACKGROUND_POLL_SECONDS = 5.0  # how often background shells are checked
-_TERMINAL_TURN_STATUSES = frozenset({"completed", "failed", "interrupted"})
 
 
 # How a replayed Goal instruction reads, in place of its text.

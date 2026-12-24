@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .workflow_service import (
+from .workflow_service_common import (
     MAX_SUMMARY_LENGTH,
     _InteractionWaiter,
 )

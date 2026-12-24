@@ -18,7 +18,7 @@ persistence/resume · ``theme`` visual vocabulary.
 
 from __future__ import annotations
 
-from .app import (
+from .app_common import (
     _BACKGROUND_POLL_SECONDS,
     _QUEUE_PROBE_SECONDS,
     _TERMINAL_TURN_STATUSES,

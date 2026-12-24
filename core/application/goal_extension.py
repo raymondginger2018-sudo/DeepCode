@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .goal_extension_common import GOAL_STALLED_TURN_LIMIT, GOAL_UNATTENDED_CONTINUATION_LIMIT, GoalContinuationRejected, GoalContinueDisposition, GoalContinueResult, _checklist_section, _goal_work, logger, _EVIDENCE_KINDS, _is_goal_bookkeeping
+
 
 import logging
 import threading
@@ -65,25 +67,12 @@ if TYPE_CHECKING:
     from core.agent_runtime.goal_verifier import GoalCompletionRequest
 
 
-logger = logging.getLogger(__name__)
 # Without a token budget, only the model's update_goal ends a Goal. A model
 # that never calls it must not open Turns forever, so after this many
 # continuations in a row that nobody asked for, the Goal waits for the user.
-GOAL_UNATTENDED_CONTINUATION_LIMIT = 20
 # Automatic Turns in a row in which no step succeeded (no tool calls at all,
 # or every step failed or was declined) before the Goal is stopped as
 # blocked, budget or not (Codex's rule).
-GOAL_STALLED_TURN_LIMIT = 3
-_EVIDENCE_KINDS = frozenset(
-    {
-        ItemKind.TOOL_CALL,
-        ItemKind.COMMAND_EXECUTION,
-        ItemKind.FILE_CHANGE,
-        ItemKind.DIFF,
-        ItemKind.TEST_RESULT,
-        ItemKind.ARTIFACT,
-    }
-)
 # A finished file change: the agent got on with the work.
 _CHANGE_KINDS = frozenset({ItemKind.FILE_CHANGE, ItemKind.DIFF})
 # A recorded result. Anything else is a call still in flight.
@@ -99,22 +88,8 @@ GoalContinuationGuard = Callable[[ThreadGoal], None]
 GoalUnattendedOwner = Callable[[ThreadGoal], bool]
 
 
-def _is_goal_bookkeeping(item: Item) -> bool:
-    name = str(item.payload.get("name") or "").strip().lower()
-    return item.kind is ItemKind.TOOL_CALL and name in GOAL_TOOL_NAMES
 
 
-def _goal_work(items: Iterable[Item]) -> list[Item]:
-    """A Turn's work that can back a Goal decision, oldest first.
-
-    Items of the evidence kinds, without the Goal tools' own calls: reading
-    or updating the Goal is bookkeeping, not work.
-    """
-    return [
-        item
-        for item in sorted(items, key=lambda candidate: candidate.ordinal)
-        if item.kind in _EVIDENCE_KINDS and not _is_goal_bookkeeping(item)
-    ]
 
 
 def _evidence_summary(item: Item) -> str:
@@ -123,62 +98,12 @@ def _evidence_summary(item: Item) -> str:
     ]
 
 
-def _checklist_section(goal: ThreadGoal) -> str:
-    """What the continuation prompt says about the Goal's checklist."""
-
-    if goal.checks:
-        lines = [
-            "The user confirmed this checklist. When you claim completion, "
-            "DeepCode runs each command itself in the workspace, with your "
-            "command rights, and turns the claim back if one does not exit 0:"
-        ]
-        for check in goal.checks:
-            command = (
-                f" — `{' '.join(check.command)}`"
-                if check.command
-                else " — no command: show it in your own audit"
-            )
-            lines.append(f"- {check.requirement}{command}")
-        lines.append(
-            "Make the work pass them; never change a check or what it tests "
-            "to make it pass."
-        )
-        return "\n".join(lines)
-    if goal.proposed_checks:
-        return (
-            "Your proposed checklist is waiting for the user to confirm it. "
-            "Keep working meanwhile; propose again only if the Goal changed."
-        )
-    if goal.checks_dismissed:
-        return (
-            "The user dismissed your proposed checklist. Do not propose "
-            "another unless the user asks for one."
-        )
-    return (
-        "The Goal has no checklist yet. Early in this Turn, once you know the "
-        "project, call propose_goal_checks with the Goal's requirements, each "
-        "with the command that proves it where one exists (an argument list "
-        "run in the workspace without a shell, such as "
-        '["python", "-m", "pytest", "-q", "tests/test_cart.py"]). The user '
-        "confirms the list; then DeepCode runs those commands whenever you "
-        "claim completion. Keep working on the Goal after proposing."
-    )
 
 
-class GoalContinueDisposition(StrEnum):
-    STARTED = "started"
-    ALREADY_RUNNING = "alreadyRunning"
 
 
-@dataclass(frozen=True, slots=True)
-class GoalContinueResult:
-    goal: ThreadGoal
-    disposition: GoalContinueDisposition
-    turn_id: str
 
 
-class GoalContinuationRejected(ConflictError):
-    """A durable owner or settlement invariant prevents continuation."""
 
 
 class GoalIdentityRetiredError(ConflictError):

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .workflow_service_common import MAX_SUMMARY_LENGTH, _InteractionWaiter
+
 
 import asyncio
 import logging
@@ -72,7 +74,6 @@ from core.sessions import SessionStore
 SUPPORTED_KINDS = frozenset({"paper2code"})
 SUPPORTED_SOURCE_TYPES = frozenset({"local", "url", "repository", "requirement"})
 MAX_SOURCE_LENGTH = 16_384
-MAX_SUMMARY_LENGTH = 4_000
 MAX_PREVIEW_BYTES = 128 * 1024
 DEFAULT_INTERACTION_POLL_SECONDS = 0.2
 
@@ -93,11 +94,6 @@ class ArtifactContent:
     directory: bool
 
 
-@dataclass(slots=True)
-class _InteractionWaiter:
-    interaction_id: str
-    loop: asyncio.AbstractEventLoop
-    future: asyncio.Future[None]
 
 
 from .workflow_service_ops import WorkflowServiceOps, _bounded_json, _interaction_matches_claim

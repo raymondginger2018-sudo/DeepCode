@@ -28,7 +28,7 @@ summary**: a settled error shows its first error line, not a generic mark.
 
 from __future__ import annotations
 
-from .renderer import (
+from .renderer_common import (
     _ELBOW_MIN_CELLS,
     _STOP_REASON_TEXT,
     _elapsed_label,
