@@ -12,6 +12,8 @@ Ported from nanobot.agent.tools.mcp. Compared to the upstream version we:
 
 from __future__ import annotations
 
+from core.mcp_config_types import MCPServerConfig
+
 import asyncio
 import time
 from contextlib import AsyncExitStack
@@ -29,23 +31,6 @@ from core.observability import current_task_id, log_mcp_call
 from core.platform_compat import normalize_stdio_command
 
 
-@dataclass(slots=True)
-class MCPServerConfig:
-    """Subset of nanobot's MCP server config sufficient for DeepCode's needs."""
-
-    name: str
-    type: str | None = None
-    command: str | None = None
-    args: list[str] = field(default_factory=list)
-    env: dict[str, str] | None = None
-    # Variables a stdio server does not inherit from DeepCode's environment
-    # (the keys DeepCode's own model connections use); ``env`` still sets them.
-    withheld_env: frozenset[str] = frozenset()
-    url: str | None = None
-    headers: dict[str, str] | None = None
-    enabled_tools: list[str] = field(default_factory=lambda: ["*"])
-    tool_timeout: int = 300
-    description: str | None = None
 
 
 def _normalize_schema_for_openai(schema: Any) -> dict[str, Any]:

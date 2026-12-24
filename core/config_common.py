@@ -19,7 +19,7 @@ from pydantic import (
 )
 from pydantic.alias_generators import to_camel
 from pydantic_settings import BaseSettings
-from core.agent_runtime.tools.mcp import MCPServerConfig
+from core.mcp_config_types import MCPServerConfig
 from core.keyring import keyring_get  # P0-3: env → .env → OS keyring fallback
 from core.mcp.models import McpServerDefinition
 from core.providers.base import GenerationSettings, LLMProvider
