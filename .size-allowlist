@@ -2,5 +2,4 @@
 # Lower it or remove the entry when splitting a file. Deliberately
 # raising it requires this command and a reviewable diff.
 #   python scripts/check_file_sizes.py --write-allowlist
-deepcode_security/mcp_servers/bounty_mcp.py  # 3060 [moved from core/mcp_servers; pre-existing debt]
 core/agent_runtime/runner.py  # 1891
