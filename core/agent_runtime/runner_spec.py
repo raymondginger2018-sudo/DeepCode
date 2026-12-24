@@ -323,8 +323,8 @@ class AgentRunSpec:
     # tool-call batch loop). 0 disables the retries.
     max_degenerate_continues: int = MAX_DEGENERATE_CONTINUES
     # Consecutive identical tool-call batches treated as a degenerate loop.
-    # 0 disables the check.
-    repeated_tool_batch_threshold: int = 3
+    # 0 disables the check; repeat_guard owns advisory repeats by default.
+    repeated_tool_batch_threshold: int = 0
     # Derived state, not configuration: the last ``(registry schema list,
     # allowed names)`` pair and the filtered list built from it. A request
     # pipeline asks for the tool block several times per model call; reusing

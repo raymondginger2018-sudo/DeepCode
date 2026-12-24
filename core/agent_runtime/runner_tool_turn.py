@@ -118,7 +118,10 @@ class RunnerToolTurnMixin:
             if state.repeated_tool_tracker is not None
             else 0
         )
-        if state.repeated_batch >= state.spec.repeated_tool_batch_threshold:
+        if (
+            state.spec.repeated_tool_batch_threshold > 0
+            and state.repeated_batch >= state.spec.repeated_tool_batch_threshold
+        ):
             # CodeMender P0-4: an identical tool-call batch repeated
             # turn after turn is a degenerate loop. Do not replay it:
             # record the call with skipped results so the history stays
