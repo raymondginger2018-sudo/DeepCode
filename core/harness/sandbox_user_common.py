@@ -1,6 +1,15 @@
 """Shared constants/types for sandbox_user and its split modules."""
 from __future__ import annotations
-from __future__ import annotations
+
+
+def _su_attr(name: str):
+    """Resolve monkeypatchable helpers through core.harness.sandbox_user."""
+    import sys
+
+    mod = sys.modules.get("core.harness.sandbox_user")
+    if mod is not None and hasattr(mod, name):
+        return getattr(mod, name)
+    return globals()[name]
 import base64
 import ctypes
 import ctypes.wintypes as wt
@@ -133,7 +142,7 @@ def acl_has_low_integrity(text: str) -> bool:
 def acl_output(path: str) -> str | None:
     """Raw ``icacls`` text for ``path``, or ``None`` when unavailable."""
 
-    if not is_windows():
+    if not _su_attr("is_windows")():
         return None
     try:
         proc = subprocess.run(
@@ -356,7 +365,7 @@ def state_path() -> Path:
     it must not live in a user-writable directory (``%LOCALAPPDATA%``).
     """
 
-    return state_dir() / _STATE_FILE
+    return _su_attr("state_dir")() / _STATE_FILE
 
 
 _STATE_DIR_NAME = "state"
@@ -421,9 +430,9 @@ class _TOKEN_USER(ctypes.Structure):
 def _legacy_state_details() -> tuple[bool, bool, bool]:
     """(canonical exists, legacy exists, legacy diverged from canonical)."""
 
-    path = state_path()
-    canonical = state_dir() / _STATE_FILE
-    legacy = legacy_state_path()
+    path = _su_attr("state_path")()
+    canonical = _su_attr("state_dir")() / _STATE_FILE
+    legacy = _su_attr("legacy_state_path")()
     default_legacy = _local_app_data() / _STATE_FILE
     canonical_exists = path.is_file()
     same = os.path.normcase(os.path.abspath(str(path))) == os.path.normcase(
@@ -450,14 +459,14 @@ def _legacy_state_details() -> tuple[bool, bool, bool]:
 
 
 def read_state() -> dict[str, Any] | None:
-    path = state_path()
+    path = _su_attr("state_path")()
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        legacy = legacy_state_path()
+        legacy = _su_attr("legacy_state_path")()
         if legacy == path:
             return None
-        canonical = state_dir() / _STATE_FILE
+        canonical = _su_attr("state_dir")() / _STATE_FILE
         default_legacy = _local_app_data() / _STATE_FILE
         path_key = os.path.normcase(os.path.abspath(str(path)))
         if (

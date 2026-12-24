@@ -45,20 +45,36 @@ _LAUNCHER_DIR = os.path.dirname(os.path.abspath(__file__))
 if __package__ in (None, "") and _LAUNCHER_DIR not in sys.path:
     sys.path.insert(0, _LAUNCHER_DIR)
 
-from sandbox_user import (  # noqa: E402 - path set above for script execution
-    READ_ONLY_INTEGRITY_SID,
-    build_env,
-    default_profile_path,
-    encode_environment_block,
-    extend_path_with_interpreter,
-    io_dir,
-    job_limit_settings,
-    read_credential,
-    read_state,
-    restricted_token_sids,
-    spec_paths,
-    valid_sid,
-)
+try:
+    from .sandbox_user import (
+        READ_ONLY_INTEGRITY_SID,
+        build_env,
+        default_profile_path,
+        encode_environment_block,
+        extend_path_with_interpreter,
+        io_dir,
+        job_limit_settings,
+        read_credential,
+        read_state,
+        restricted_token_sids,
+        spec_paths,
+        valid_sid,
+    )
+except ImportError:  # script execution: launcher directory is on sys.path
+    from sandbox_user import (
+        READ_ONLY_INTEGRITY_SID,
+        build_env,
+        default_profile_path,
+        encode_environment_block,
+        extend_path_with_interpreter,
+        io_dir,
+        job_limit_settings,
+        read_credential,
+        read_state,
+        restricted_token_sids,
+        spec_paths,
+        valid_sid,
+    )
 
 # ── Win32 constants ─────────────────────────────────────────────────────
 _CREATE_SUSPENDED = 0x00000004
