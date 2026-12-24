@@ -2,9 +2,8 @@
 # Lower it or remove the entry when splitting a file. Deliberately
 # raising it requires this command and a reviewable diff.
 #   python scripts/check_file_sizes.py --write-allowlist
-deepcode_security/mcp_servers/bounty_mcp.py  # 4359 [moved from core/mcp_servers; pre-existing debt]
 tests/test_tui.py  # 3131
-deepcode_security/mcp_servers/router_mcp_server.py  # 2840 [moved from core/mcp_servers; pre-existing debt]
+deepcode_security/mcp_servers/bounty_mcp.py  # 3060 [moved from core/mcp_servers; pre-existing debt]
 workflows/agent_orchestration_engine.py  # 2407
 tests/application/test_automation_goal_runs.py  # 2208
 workflows/agents/memory_agent_concise.py  # 2205
@@ -14,6 +13,7 @@ tools/document_segmentation_server.py  # 1962
 core/agent_runtime/runner.py  # 1891
 core/application/workflow_service.py  # 1877
 .deepcode/skills/deepcode-workflow/workflow_server.py  # 1876 [2026-11-16: master 既有本地 skill 债务，随本轮 merge 首次受检，先记录后拆]
+deepcode_security/mcp_servers/router_mcp_server.py  # 1876 [moved from core/mcp_servers; pre-existing debt]
 deepcode_security/bounty_enhance.py  # 1788 [moved from core/mcp_servers; pre-existing debt]
 prompts/code_prompts.py  # 1727
 core/providers/openai_compat.py  # 1709

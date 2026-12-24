@@ -43,7 +43,10 @@ if hasattr(sys.stdout, "reconfigure"):
 from pathlib import Path
 
 # 共享 Ollama 接入层 (core/ollama_client.py) — 统一小脑/router_cascade/token_saver/ollama-mcp 的 HTTP 调用
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))  # C:/DEEPCODE
+if __package__ in (None, ""):
+    _ROOT = Path(__file__).resolve().parents[2]
+    if str(_ROOT) not in sys.path:
+        sys.path.insert(0, str(_ROOT))
 from core.ollama_client import chat as _oc_chat
 from core.ollama_client import status as _oc_status
 from mcp.server.fastmcp import FastMCP

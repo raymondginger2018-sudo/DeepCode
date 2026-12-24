@@ -22,7 +22,10 @@ import asyncio
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))  # C:/deepcode
+if __package__ in (None, ""):
+    _ROOT = Path(__file__).resolve().parents[2]
+    if str(_ROOT) not in sys.path:
+        sys.path.insert(0, str(_ROOT))
 
 import mcp_server_fetch.server as upstream
 from mcp.shared.exceptions import McpError
