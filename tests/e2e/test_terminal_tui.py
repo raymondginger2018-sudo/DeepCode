@@ -8,16 +8,21 @@ import sys
 import time
 
 import pytest
-
 from rich.text import Text as RichText
 
 from cli.tui.text import wrap_text
 from tests.e2e.fake_model import Pause, Reasoning, Reply, Text, ToolCall
-from tests.e2e.terminal import COLUMNS, CTRL_C, CTRL_O, ESC
 
 pytestmark = pytest.mark.skipif(
     sys.platform == "win32", reason="terminal e2e requires a POSIX PTY (fcntl)"
 )
+if sys.platform == "win32":
+    pytest.skip(
+        "terminal e2e requires a POSIX PTY (fcntl)",
+        allow_module_level=True,
+    )
+
+from tests.e2e.terminal import COLUMNS, CTRL_C, CTRL_O, ESC
 
 _INTERRUPTED = r"[Ii]nterrupt|[Ss]topped"
 
