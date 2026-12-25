@@ -114,6 +114,11 @@ def _rows(text: str) -> list[str]:
     return [m.group(1) for m in ROW_RE.finditer(text)]
 
 
+def _row_lines(text: str) -> list[str]:
+    """Full normalized case rows; lets same-day cases be distinct rows."""
+    return [line.strip() for line in text.splitlines() if ROW_RE.match(line)]
+
+
 def _fail(msg: str) -> None:
     print(f"[FAIL] {msg}")
 
@@ -148,14 +153,15 @@ def main() -> int:
     skill_head = _head_text("SKILL.md")
 
     # --- 1) reference.md 新案例行 ---------------------------------------
-    now_rows = _rows(ref_now)
-    head_rows = set(_rows(ref_head)) if ref_head is not None else set()
-    new_rows = [d for d in now_rows if d not in head_rows]
+    now_lines = _row_lines(ref_now)
+    head_lines = set(_row_lines(ref_head)) if ref_head is not None else set()
+    new_lines = [line for line in now_lines if line not in head_lines]
+    new_rows = [ROW_RE.match(line).group(1) for line in new_lines]
     if not new_rows:
         failures += 1
         _fail(
             "1) reference.md 没有新增案例行 "
-            f"(worktree {len(now_rows)} 行, HEAD {len(head_rows)} 行 — 沉淀要求 "
+            f"(worktree {len(now_lines)} 行, HEAD {len(head_lines)} 行 — 沉淀要求 "
             "每次改动追加 `| YYYY-MM-DD |` 案例行)"
         )
     else:
