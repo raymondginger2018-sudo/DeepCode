@@ -6,6 +6,7 @@ import hashlib
 import os
 import subprocess
 from pathlib import Path
+from core.agent_runtime.processes import hidden_console_kwargs
 
 
 def compute_snapshot_id(root: str | os.PathLike[str]) -> str:
@@ -28,6 +29,7 @@ def compute_snapshot_id(root: str | os.PathLike[str]) -> str:
             timeout=30,
             check=False,
             stdin=subprocess.DEVNULL,
+            **hidden_console_kwargs(),
         )
         if proc.returncode == 0:
             commit = proc.stdout.strip()
@@ -61,6 +63,7 @@ def compute_snapshot_id(root: str | os.PathLike[str]) -> str:
                 timeout=30,
                 check=False,
                 stdin=subprocess.DEVNULL,
+                **hidden_console_kwargs(),
             )
             clean = status.returncode == 0 and not status.stdout.strip()
         except (OSError, subprocess.TimeoutExpired):

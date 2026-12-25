@@ -10,6 +10,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 from typing import Any
+from core.agent_runtime.processes import hidden_console_kwargs
 
 SUPPORTED = "SUPPORTED"
 UNSUPPORTED_VCS = "UNSUPPORTED_VCS"
@@ -31,7 +32,9 @@ def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str] | None:
             text=True,
             timeout=10,
             check=False,
-        stdin=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL,
+            **hidden_console_kwargs(),
+        )
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -47,7 +50,11 @@ def detect_history_status(repo: str | Path) -> str:
     if top is None or top.returncode != 0 or top.stdout.strip() != "true":
         return UNSUPPORTED_VCS
     shallow = _git(["rev-parse", "--is-shallow-repository"], root)
-    if shallow is not None and shallow.returncode == 0 and shallow.stdout.strip() == "true":
+    if (
+        shallow is not None
+        and shallow.returncode == 0
+        and shallow.stdout.strip() == "true"
+    ):
         return PARTIAL_SHALLOW
     depth = _git(["rev-list", "--count", "HEAD"], root)
     if depth is not None and depth.returncode == 0:

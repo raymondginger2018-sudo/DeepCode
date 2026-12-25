@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from core.engine.auto_fixes.scanners import BaseScanner, Issue, ScanResult
+from core.agent_runtime.processes import hidden_console_kwargs
 
 
 class RuffLintScanner(BaseScanner):
@@ -33,6 +34,7 @@ class RuffLintScanner(BaseScanner):
                 capture_output=True,
                 text=True,
                 timeout=60,
+                **hidden_console_kwargs(),
             )
             if cp.stdout:
                 findings = json.loads(cp.stdout)
@@ -90,6 +92,7 @@ class ESLintScanner(BaseScanner):
                 capture_output=True,
                 text=True,
                 timeout=60,
+                **hidden_console_kwargs(),
             )
             if cp.stdout:
                 findings = json.loads(cp.stdout)
@@ -135,13 +138,16 @@ class GitStateScanner(BaseScanner):
                 capture_output=True,
                 text=True,
                 timeout=10,
+                **hidden_console_kwargs(),
             )
             if cp.stdout:
                 lines = cp.stdout.strip().split("\n")
                 unstaged = sum(
-                    1 for l in lines if l.startswith(" M") or l.startswith(" D")
+                    1
+                    for line in lines
+                    if line.startswith(" M") or line.startswith(" D")
                 )
-                untracked = sum(1 for l in lines if l.startswith("?"))
+                untracked = sum(1 for line in lines if line.startswith("?"))
                 result.issues.append(
                     Issue(
                         type="git",
@@ -159,6 +165,7 @@ class GitStateScanner(BaseScanner):
                 capture_output=True,
                 text=True,
                 timeout=10,
+                **hidden_console_kwargs(),
             )
             if cp2.stdout:
                 for git_file in cp2.stdout.strip().split("\n"):

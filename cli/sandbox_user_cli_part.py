@@ -17,6 +17,7 @@ try:
     from .sandbox_user_cli_common import (
         _NERR_USER_NOT_FOUND,
         _SMOKE_MARKER,
+        _cli_attr,
         _bash_executable,
         _configure_git,
         _create_or_reset_user,
@@ -46,12 +47,12 @@ try:
         _runtime_dir,
         _sandbox_run,
         _worktree_roots,
-        is_admin,
     )
 except ImportError:
     from sandbox_user_cli import (
         _NERR_USER_NOT_FOUND,
         _SMOKE_MARKER,
+        _cli_attr,
         _bash_executable,
         _configure_git,
         _create_or_reset_user,
@@ -81,20 +82,13 @@ except ImportError:
         _runtime_dir,
         _sandbox_run,
         _worktree_roots,
-        is_admin,
     )
 
 import argparse
-import base64
-import ctypes
-import ctypes.wintypes as wt
 import json
 import os
-import secrets
 import shutil
-import subprocess
 import sys
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from core.harness import sandbox_user as su
@@ -126,9 +120,7 @@ def _smoke(
         "exit_codes": {},
         "detail": "",
     }
-    code, text = _sandbox_run(
-        ["cmd.exe", "/c", f"echo {_SMOKE_MARKER}"], cwd=workspace
-    )
+    code, text = _sandbox_run(["cmd.exe", "/c", f"echo {_SMOKE_MARKER}"], cwd=workspace)
     result["exit_codes"]["stdout"] = code
     result["stdout"] = code == 0 and _SMOKE_MARKER in text
     if not result["stdout"]:
@@ -162,9 +154,7 @@ def _smoke(
     result["read_only_stdout"] = code == 0 and _SMOKE_MARKER in text
     if not result["read_only_stdout"] and not result["detail"]:
         result["detail"] = text.strip()[-1200:]
-    ro_probe = Path(workspace) / (
-        f".deepcode-sandbox-smoke-readonly-{os.getpid()}.txt"
-    )
+    ro_probe = Path(workspace) / (f".deepcode-sandbox-smoke-readonly-{os.getpid()}.txt")
     code, _text = _sandbox_run(
         _powershell_write_argv(ro_probe),
         cwd=workspace,
@@ -178,9 +168,7 @@ def _smoke(
         ro_probe.unlink()
     except OSError:
         pass
-    temp_dir = (
-        Path(profile or su.default_profile_path()) / "AppData" / "Local" / "Temp"
-    )
+    temp_dir = Path(profile or su.default_profile_path()) / "AppData" / "Local" / "Temp"
     temp_probe = temp_dir / f"deepcode-sandbox-smoke-temp-{os.getpid()}.txt"
     code, _text = _sandbox_run(
         _powershell_write_argv(temp_probe),
@@ -264,24 +252,19 @@ def _smoke(
         result["control_plane_protected"] = all_denied
 
     if offline:
-        code, text = _sandbox_run(
-            _network_probe_argv(), cwd=workspace, timeout=60
-        )
+        code, text = _sandbox_run(_network_probe_argv(), cwd=workspace, timeout=60)
         result["exit_codes"]["network_blocked"] = code
         blocked = (
-            "deepcode-network-blocked" in text
-            and "deepcode-network-open" not in text
+            "deepcode-network-blocked" in text and "deepcode-network-open" not in text
         )
         result["network_blocked"] = blocked
         if not blocked:
-            result["detail"] = (
-                "offline smoke: outbound connection was not blocked"
-            )
+            result["detail"] = "offline smoke: outbound connection was not blocked"
     return result
 
 
 def _setup(args: argparse.Namespace) -> int:
-    if not is_admin():
+    if not _cli_attr("is_admin")():
         print(
             "setting up the sandbox user needs administrator rights.\n"
             "Open a terminal as Administrator and run:\n"
@@ -368,9 +351,7 @@ def _setup(args: argparse.Namespace) -> int:
     if not host_sid:
         print("could not resolve the invoking user SID", file=sys.stderr)
         return 1
-    ok, detail = _icacls(
-        su.io_dir_acl_command(str(shared), host_sid, sid)
-    )
+    ok, detail = _icacls(su.io_dir_acl_command(str(shared), host_sid, sid))
     if not ok:
         print(
             f"could not harden the IO directory ACL: {detail}",
@@ -382,7 +363,10 @@ def _setup(args: argparse.Namespace) -> int:
         timeout=600,
     )
     if not ok:
-        print("could not make the relay runtime readable by the sandbox user", file=sys.stderr)
+        print(
+            "could not make the relay runtime readable by the sandbox user",
+            file=sys.stderr,
+        )
         return 1
 
     # An inheritable grant on a large existing tree makes Windows propagate the
@@ -721,25 +705,30 @@ def _status(args: argparse.Namespace) -> int:
     print("")
     print("DEEPCODE sandbox user (Windows write fence)")
     print(f"  backend requested  {'yes' if status['backend_requested'] else 'no'}")
-    print(f"  account            {status['username']}"
-          + (f" ({status['sid']})" if status.get("sid") else ""))
+    print(
+        f"  account            {status['username']}"
+        + (f" ({status['sid']})" if status.get("sid") else "")
+    )
     print(f"  account exists     {_yes_no(status.get('account_exists'))}")
     if status.get("sid_matches_account") is not None:
         print(f"  SID matches account {_yes_no(status.get('sid_matches_account'))}")
-    state_line = (
-        "present" if status["state_present"] else "absent"
-    ) + (f" ({status.get('state_source')})" if status.get("state_source") else "")
+    state_line = ("present" if status["state_present"] else "absent") + (
+        f" ({status.get('state_source')})" if status.get("state_source") else ""
+    )
     if status.get("legacy_state_present"):
-        state_line += (
-            " · legacy state present"
-            + (" (diverged)" if status.get("legacy_state_diverged") else "")
+        state_line += " · legacy state present" + (
+            " (diverged)" if status.get("legacy_state_diverged") else ""
         )
     print(f"  setup state        {state_line}")
-    print(f"  credential         {'present (DPAPI)' if status['credential_present'] else 'absent'}")
+    print(
+        f"  credential         {'present (DPAPI)' if status['credential_present'] else 'absent'}"
+    )
     print(f"  ready              {'YES' if status['ready'] else 'no'}")
     if status.get("relay_python"):
-        print(f"  relay runtime      {status['relay_python']}"
-              f" ({'ok' if Path(status['relay_python']).is_file() else 'MISSING'})")
+        print(
+            f"  relay runtime      {status['relay_python']}"
+            f" ({'ok' if Path(status['relay_python']).is_file() else 'MISSING'})"
+        )
     if status.get("io_dir"):
         print(f"  io directory       {status['io_dir']}")
     if workspaces:
@@ -749,9 +738,13 @@ def _status(args: argparse.Namespace) -> int:
     for root in status.get("worktree_roots") or []:
         print(f"    {root}  → {_workspace_acl(status['username'], root)}  (worktrees)")
     for root in status.get("runtime_roots") or []:
-        print(f"    {root}  → {_workspace_acl(status['username'], root)}  (python, read)")
+        print(
+            f"    {root}  → {_workspace_acl(status['username'], root)}  (python, read)"
+        )
     for root in status.get("pnpm_store_roots") or []:
-        print(f"    {root}  → {_workspace_acl(status['username'], root)}  (pnpm store, read)")
+        print(
+            f"    {root}  → {_workspace_acl(status['username'], root)}  (pnpm store, read)"
+        )
     protected_checks = (diagnostics.get("checks") or {}).get("protected_paths") or {}
     if status.get("protected_paths"):
         print("  control paths")
@@ -770,7 +763,11 @@ def _status(args: argparse.Namespace) -> int:
     if status.get("restricted_token_ready") is not None:
         print(
             "  restricted token   "
-            + ("ready" if status.get("restricted_token_ready") else "not configured (re-run setup)")
+            + (
+                "ready"
+                if status.get("restricted_token_ready")
+                else "not configured (re-run setup)"
+            )
         )
     if status.get("profile_low_integrity") is not None:
         print(
@@ -804,14 +801,11 @@ def _status(args: argparse.Namespace) -> int:
                 f"{'ok' if smoke.get('read_only_temp_write') else 'FAILED'}"
             )
         if smoke.get("read_only_bash_stdout") is not None:
-            smoke_line += (
-                " · read-only bash "
-                + (
-                    "ok"
-                    if smoke.get("read_only_bash_stdout")
-                    and smoke.get("read_only_bash_blocked") is not False
-                    else "FAILED"
-                )
+            smoke_line += " · read-only bash " + (
+                "ok"
+                if smoke.get("read_only_bash_stdout")
+                and smoke.get("read_only_bash_blocked") is not False
+                else "FAILED"
             )
         if smoke.get("control_plane_protected") is not None:
             smoke_line += (
@@ -856,8 +850,10 @@ def _status(args: argparse.Namespace) -> int:
 
 
 def _uninstall(args: argparse.Namespace) -> int:
-    if not is_admin():
-        print("removing the sandbox account needs administrator rights.", file=sys.stderr)
+    if not _cli_attr("is_admin")():
+        print(
+            "removing the sandbox account needs administrator rights.", file=sys.stderr
+        )
         return 2
     state = su.read_state()
     if state is None:
@@ -939,7 +935,9 @@ def run(argv: list[str] | None = None) -> int:
         help="workspace the sandbox user may write (repeatable; default: cwd)",
     )
     setup.add_argument(
-        "--user", default=None, help=f"local account name (default: {su.DEFAULT_USERNAME})"
+        "--user",
+        default=None,
+        help=f"local account name (default: {su.DEFAULT_USERNAME})",
     )
     setup.add_argument(
         "--offline",

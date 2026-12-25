@@ -2,20 +2,43 @@
 
 from __future__ import annotations
 
+import os
+import sys
+from pathlib import Path
+
 import pytest
 
 
 @pytest.fixture(autouse=True)
-def _isolate_session_store(tmp_path, monkeypatch):
+def _isolate_session_store(tmp_path, tmp_path_factory, monkeypatch):
     home = tmp_path / "deepcode-home"
     monkeypatch.setenv("DEEPCODE_HOME", str(home))
     monkeypatch.setenv("DEEPCODE_SESSIONS_DIR", str(home / "sessions"))
-    # Keep the developer's shell overrides and ~/.claude settings out of tests.
-    user_home = tmp_path / "user-home"
-    user_home.mkdir(parents=True, exist_ok=True)
+    # Keep the developer's shell overrides, ~/.claude settings, and the
+    # interpreter's bin directory out of each test's workspace directory.
+    user_home = tmp_path_factory.mktemp("user-home")
     monkeypatch.setenv("HOME", str(user_home))
     monkeypatch.setenv("USERPROFILE", str(user_home))
+    python_bin = str(Path(sys.executable).parent)
+    shim_bin = tmp_path_factory.mktemp("bin")
+    if os.name == "nt":
+        # Project test commands invoke ``python3``; Windows has no such alias.
+        (shim_bin / "python3.cmd").write_text(
+            f'@echo off\r\n"{sys.executable}" %*\r\n',
+            encoding="utf-8",
+        )
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join(
+            filter(
+                None,
+                (str(shim_bin), python_bin, os.environ.get("PATH", "")),
+            )
+        ),
+    )
     monkeypatch.setenv("TERM", "xterm-256color")
+    # Match the configured developer baseline: egress/install screens on.
+    monkeypatch.setenv("DEEPCODE_COMMAND_SCREEN", "strict")
     # The optional memory layers are off in tests unless a test turns them on
     # itself; the default-on side query probes a local Ollama server on every
     # answer.
@@ -30,10 +53,12 @@ def _isolate_session_store(tmp_path, monkeypatch):
         "DEEPCODE_COMPACTION_MEMORY",
     ):
         monkeypatch.delenv(_name, raising=False)
+    for _name in list(os.environ):
+        if _name.startswith("CLAUDE_CODE_"):
+            monkeypatch.delenv(_name, raising=False)
     for _name in (
         "DEEPCODE_TOOLCALL_ANOMALY",
         "DEEPCODE_TOOLCALL_ANOMALY_THRESHOLD",
-        "DEEPCODE_COMMAND_SCREEN",
         "DEEPCODE_SANDBOX_BACKEND",
         "DEEPCODE_ENGINE_TOOLS",
         "DEEPCODE_SANDBOX_USER_PATH",
@@ -62,6 +87,9 @@ def _isolate_session_store(tmp_path, monkeypatch):
     }
     for name in credential_environment_names:
         monkeypatch.delenv(name, raising=False)
+    # The repository's deepcode_config.json references this variable; a
+    # placeholder lets tests exercise config-backed code without real keys.
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-placeholder")
     import core.compat.runtime as runtime_module
     import core.sessions.store as store_module
     from core import private_storage

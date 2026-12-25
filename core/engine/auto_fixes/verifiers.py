@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List
 
 from core.engine.auto_fixes.error_patterns import analyze_errors
+from core.agent_runtime.processes import hidden_console_kwargs
 
 
 @dataclass
@@ -62,6 +63,7 @@ async def verify_python_syntax(filepath: str) -> VerifyResult:
             filepath,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **hidden_console_kwargs(),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
         duration = (time.time() - start) * 1000
@@ -112,6 +114,7 @@ async def verify_python_type(filepath: str) -> VerifyResult:
             "--ignore-missing-imports",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **hidden_console_kwargs(),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
         duration = (time.time() - start) * 1000
@@ -149,6 +152,7 @@ async def verify_command(cmd: str) -> VerifyResult:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=os.getcwd(),
+            **hidden_console_kwargs(),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
         duration = (time.time() - start) * 1000
@@ -207,6 +211,7 @@ async def verify_typescript(filepath: str) -> VerifyResult:
             filepath,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            **hidden_console_kwargs(),
         )
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60)
         duration = (time.time() - start) * 1000

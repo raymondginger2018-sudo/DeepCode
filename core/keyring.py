@@ -28,9 +28,13 @@ from loguru import logger
 
 # Service name used for all keyring entries.
 _KEYRING_SERVICE = "deepcode"
+
+
 # Portable fallback file: {"NAME": "value"} JSON (not encrypted — same
-# trust level as .env; still better than committing secrets).
-_KEYRING_FILE = Path.home() / ".deepcode" / "keyring.json"
+# trust level as .env; still better than committing secrets). Resolved lazily:
+# Path.home() raises when a hook runs without HOME/USERPROFILE.
+def _keyring_file() -> Path:
+    return Path.home() / ".deepcode" / "keyring.json"
 
 
 def keyring_enabled() -> bool:
@@ -55,9 +59,10 @@ def _keyring_pkg_get(service: str, username: str) -> str | None:
 def _keyring_file_get(username: str) -> str | None:
     """Portable JSON-file fallback (best-effort, cached per call)."""
     try:
-        if not _KEYRING_FILE.is_file():
+        path = _keyring_file()
+        if not path.is_file():
             return None
-        data = json.loads(_KEYRING_FILE.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             return None
         value = data.get(username)
@@ -112,17 +117,18 @@ def keyring_set(name: str, value: str) -> bool:
     if _keyring_pkg_set(_KEYRING_SERVICE, name, value):
         return True
     try:
-        _KEYRING_FILE.parent.mkdir(parents=True, exist_ok=True)
+        path = _keyring_file()
+        path.parent.mkdir(parents=True, exist_ok=True)
         data: dict[str, Any] = {}
-        if _KEYRING_FILE.is_file():
+        if path.is_file():
             try:
-                data = json.loads(_KEYRING_FILE.read_text(encoding="utf-8"))
+                data = json.loads(path.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
                 data = {}
             if not isinstance(data, dict):
                 data = {}
         data[name] = value
-        _KEYRING_FILE.write_text(
+        path.write_text(
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
         )
         return True

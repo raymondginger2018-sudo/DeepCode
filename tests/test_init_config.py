@@ -36,8 +36,9 @@ def _write(directory: Path, data: dict) -> Path:
     return p
 
 
-def test_default_init_never_copies_workspace_config(isolated, capsys):
+def test_default_init_never_copies_workspace_config(isolated, monkeypatch, capsys):
     _home, project = isolated
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     _write(project, _KEYED)
     rc = run([])
     assert rc == 0

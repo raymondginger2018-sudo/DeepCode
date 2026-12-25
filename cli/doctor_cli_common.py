@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from __future__ import annotations
-import argparse
 import ast
 import json
 import os
@@ -39,24 +38,33 @@ from core.harness.toolcall_anomaly import (
     _disabled_value,
     resolve_threshold,
 )
-from core.persistence.database import default_database_path
 from core.version import __version__
+
+
+def _doctor_attr(name: str) -> Any:
+    """Resolve monkeypatchable helpers through the public ``cli.doctor_cli``."""
+    module = sys.modules.get("cli.doctor_cli")
+    if module is not None and hasattr(module, name):
+        return getattr(module, name)
+    return globals()[name]
 
 
 def build_report(workspace: str) -> dict[str, Any]:
     workspace = str(Path(workspace).expanduser().resolve())
-    database = default_database_path()
+    database = _doctor_attr("default_database_path")()
 
-    database_section = _database_section(database, workspace)
+    database_section = _doctor_attr("_database_section")(database, workspace)
     trusted = database_section["workspace_trust"] == "trusted"
 
-    configuration_section, config = _configuration_section(workspace)
-    security_section = _security_section(config, workspace, trusted=trusted)
-    service_section = _service_section(database)
-    mcp_section = _mcp_section(config)
-    approvals_section = _approvals_section(database)
-    sessions_section = _sessions_section(database)
-    extension_section = _extension_api_section(workspace)
+    configuration_section, config = _doctor_attr("_configuration_section")(workspace)
+    security_section = _doctor_attr("_security_section")(
+        config, workspace, trusted=trusted
+    )
+    service_section = _doctor_attr("_service_section")(database)
+    mcp_section = _doctor_attr("_mcp_section")(config)
+    approvals_section = _doctor_attr("_approvals_section")(database)
+    sessions_section = _doctor_attr("_sessions_section")(database)
+    extension_section = _doctor_attr("_extension_api_section")(workspace)
 
     warnings: list[str] = list(mcp_section["warnings"])
     warnings.extend(sessions_section["warnings"])
@@ -67,7 +75,9 @@ def build_report(workspace: str) -> dict[str, Any]:
     if not configuration_section["ok"]:
         errors.append(f"configuration: {configuration_section['error']}")
     if not database_section["ok"]:
-        errors.append(f"database: {database_section.get('error', 'quick_check failed')}")
+        errors.append(
+            f"database: {database_section.get('error', 'quick_check failed')}"
+        )
     if not service_section["ok"]:
         errors.append(f"service: {service_section.get('error', 'unreadable record')}")
     if not security_section["ok"]:
@@ -75,9 +85,13 @@ def build_report(workspace: str) -> dict[str, Any]:
     if not mcp_section["ok"]:
         errors.append(f"mcp: {mcp_section.get('error', 'process inspection failed')}")
     if not approvals_section["ok"]:
-        errors.append(f"approvals: {approvals_section.get('error', 'unreadable event log')}")
+        errors.append(
+            f"approvals: {approvals_section.get('error', 'unreadable event log')}"
+        )
     if not sessions_section["ok"]:
-        errors.append(f"sessions: {sessions_section.get('error', 'unreadable event log')}")
+        errors.append(
+            f"sessions: {sessions_section.get('error', 'unreadable event log')}"
+        )
     if not extension_section.get("ok"):
         for issue in extension_section.get("errors") or ["extension API check failed"]:
             errors.append(f"extension-api: {issue}")
@@ -232,7 +246,9 @@ def _approvals_section(database: Path, *, days: int = 7) -> dict[str, Any]:
     for approval_id, approval in requested.items():
         status = resolved.get(approval_id, "pending")
         category = str(approval.get("category") or "unknown")
-        request = approval.get("request") if isinstance(approval.get("request"), dict) else {}
+        request = (
+            approval.get("request") if isinstance(approval.get("request"), dict) else {}
+        )
         tool = str(request.get("toolName") or "unknown")
         reason = _safe_reason(request.get("reason"))
         section["total"] += 1
@@ -262,7 +278,11 @@ def _configuration_section(workspace: str) -> tuple[dict[str, Any], Any | None]:
     section: dict[str, Any] = {"ok": True, "error": None, "mcp_servers": None}
     config = None
     try:
-        from core.config import home_config_path, load_config_for_workspace, project_config_path
+        from core.config import (
+            home_config_path,
+            load_config_for_workspace,
+            project_config_path,
+        )
         from core.config_registry import audit_config
 
         config = load_config_for_workspace(workspace)
@@ -289,7 +309,9 @@ def _database_section(database: Path, workspace: str) -> dict[str, Any]:
     }
     if not database.exists():
         section["ok"] = False
-        section["error"] = "database does not exist yet (the service creates it on first start)"
+        section["error"] = (
+            "database does not exist yet (the service creates it on first start)"
+        )
         return section
     try:
         section["size_bytes"] = database.stat().st_size
@@ -381,7 +403,12 @@ def _health_section(workspace: str) -> dict[str, Any]:
     try:
         return run_health(workspace).to_dict()
     except Exception as exc:  # noqa: BLE001 - doctor must never crash on a probe
-        return {"ok": False, "exit_code": -1, "error": f"{type(exc).__name__}: {exc}", "layers": []}
+        return {
+            "ok": False,
+            "exit_code": -1,
+            "error": f"{type(exc).__name__}: {exc}",
+            "layers": [],
+        }
 
 
 def _llm_docs_section(workspace: str) -> dict[str, Any]:
@@ -393,7 +420,12 @@ def _llm_docs_section(workspace: str) -> dict[str, Any]:
         result["missing"] = list(result.get("missing") or [])[:20]
         return result
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "exists": False, "missing": [], "error": f"{type(exc).__name__}: {exc}"}
+        return {
+            "ok": False,
+            "exists": False,
+            "missing": [],
+            "error": f"{type(exc).__name__}: {exc}",
+        }
 
 
 def _mcp_section(config: Any | None) -> dict[str, Any]:
@@ -485,7 +517,12 @@ def _module_specs_section() -> dict[str, Any]:
             "errors": errors,
         }
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "count": 0, "names": [], "errors": [f"{type(exc).__name__}: {exc}"]}
+        return {
+            "ok": False,
+            "count": 0,
+            "names": [],
+            "errors": [f"{type(exc).__name__}: {exc}"],
+        }
 
 
 def _security_section(
@@ -498,7 +535,9 @@ def _security_section(
     backend = sandbox_backend()
 
     try:
-        preset_value = getattr(config.security, "access_preset", None) if config else None
+        preset_value = (
+            getattr(config.security, "access_preset", None) if config else None
+        )
         if preset_value is not None:
             # A product preset is atomic and wins over the legacy per-turn
             # mode for new sessions; report its real enforcement facts.
@@ -654,9 +693,9 @@ def _sessions_section(database: Path, *, days: int = 7) -> dict[str, Any]:
                     }
                 entry["responses"] += 1
 
-            top = sorted(
-                by_thread.values(), key=lambda item: -item["prompt_tokens"]
-            )[:5]
+            top = sorted(by_thread.values(), key=lambda item: -item["prompt_tokens"])[
+                :5
+            ]
             for entry in top:
                 meta = connection.execute(
                     "SELECT model, "
@@ -775,7 +814,7 @@ def _last_log_posture(log_path: Path) -> dict[str, Any] | None:
             depth -= 1
             if depth == 0:
                 try:
-                    value = ast.literal_eval(tail[start:position + 1])
+                    value = ast.literal_eval(tail[start : position + 1])
                 except (ValueError, SyntaxError):
                     return None
                 return value if isinstance(value, dict) else None
@@ -841,9 +880,7 @@ def resolve_default_mode(workspace: str, *, trusted: bool) -> tuple[str, str]:
             return raw_env, "environment"
         return "default", "environment (unrecognized, kernel falls back to default)"
 
-    default_mode, default_source = _deepcode_default_mode(
-        workspace, trusted=trusted
-    )
+    default_mode, default_source = _deepcode_default_mode(workspace, trusted=trusted)
     claude_mode, claude_source = _claude_session_mode(workspace, trusted=trusted)
 
     if default_mode in _DEFAULT_MODE_TO_KERNEL:
@@ -868,7 +905,9 @@ _DEFAULT_MODE_TO_KERNEL = {
 _KERNEL_MODES = ("default", "plan", "accept_edits", "auto", "full_auto", "bypass")
 
 
-def _claude_session_mode(workspace: str, *, trusted: bool) -> tuple[str | None, str | None]:
+def _claude_session_mode(
+    workspace: str, *, trusted: bool
+) -> tuple[str | None, str | None]:
     """Claude Code's ``permissions.defaultMode``, in the client's precedence.
 
     Claude's project files may only influence trust-gated surfaces; an
@@ -908,9 +947,7 @@ def _deepcode_default_mode(
 
     candidates = []
     if trusted:
-        candidates.append(
-            (Path(workspace) / ".deepcode" / "settings.json", "project")
-        )
+        candidates.append((Path(workspace) / ".deepcode" / "settings.json", "project"))
     candidates.append((Path.home() / ".deepcode" / "settings.json", "user"))
     for path, label in candidates:
         data = _read_json_object(path)

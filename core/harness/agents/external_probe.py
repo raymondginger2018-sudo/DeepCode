@@ -37,6 +37,7 @@ from core.harness.agents.external_backend import (
     ExternalBackendError,
     resolve_backend,
 )
+from core.agent_runtime.processes import hidden_console_kwargs
 
 __all__ = [
     "ExternalBackendProbe",
@@ -83,7 +84,9 @@ def _version_check(executable: str, timeout_s: float) -> ProbeCheck:
             text=True,
             timeout=timeout_s,
             check=False,
-        stdin=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL,
+            **hidden_console_kwargs(),
+        )
     except subprocess.TimeoutExpired:
         return ProbeCheck("version", False, f"--version timed out after {timeout_s:g}s")
     except OSError as exc:

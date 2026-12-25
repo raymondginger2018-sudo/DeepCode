@@ -58,7 +58,9 @@ def cap_text(text: str, limit: int = DEFAULT_MAX_OUTPUT) -> tuple[str, bool]:
     if tail <= 0:
         return text[:limit] + "\n...[truncated]", True
     return (
-        text[:head] + f"\n...[truncated {len(text) - head - tail} chars]...\n" + text[-tail:],
+        text[:head]
+        + f"\n...[truncated {len(text) - head - tail} chars]...\n"
+        + text[-tail:],
         True,
     )
 
@@ -75,7 +77,9 @@ def resolve_command(argv: list[str] | tuple[str, ...]) -> list[str]:
     else:
         found = shutil.which(exe)
         if not found:
-            raise RetoolError("command_not_found", f"executable not found on PATH: {exe}")
+            raise RetoolError(
+                "command_not_found", f"executable not found on PATH: {exe}"
+            )
         resolved = found
     return [resolved, *(str(a) for a in argv[1:])]
 
@@ -114,10 +118,10 @@ def run_process(
     else:
         kwargs["input"] = input_text.encode("utf-8")
         kwargs["stdin"] = subprocess.PIPE
-    if os.name == "nt":
-        kwargs["creationflags"] = CREATE_NO_WINDOW
+    from core.agent_runtime.processes import hidden_console_kwargs
+
     try:
-        proc = subprocess.run(cmd, **kwargs)
+        proc = subprocess.run(cmd, **kwargs, **hidden_console_kwargs())
         rc: int | None = proc.returncode
         stdout = decode_bytes(proc.stdout or b"")
         stderr = decode_bytes(proc.stderr or b"")
@@ -129,9 +133,11 @@ def run_process(
         timed_out = True
     except OSError as exc:
         return {
-            "ok": False, "error_code": "exec_failed",
+            "ok": False,
+            "error_code": "exec_failed",
             "error": f"{type(exc).__name__}: {exc}",
-            "argv0": cmd[0], "duration_ms": int((time.monotonic() - started) * 1000),
+            "argv0": cmd[0],
+            "duration_ms": int((time.monotonic() - started) * 1000),
         }
     out_text, out_trunc = cap_text(stdout, max_output)
     err_text, err_trunc = cap_text(stderr, max_output)
@@ -163,7 +169,9 @@ def require_file(path: str | os.PathLike[str], field: str = "target") -> Path:
     if not p.exists():
         raise RetoolError("file_not_found", f"{field} does not exist: {p}", field=field)
     if not p.is_file():
-        raise RetoolError("not_a_file", f"{field} is not a regular file: {p}", field=field)
+        raise RetoolError(
+            "not_a_file", f"{field} is not a regular file: {p}", field=field
+        )
     return p.resolve()
 
 
@@ -206,7 +214,7 @@ def json_result(result: dict[str, Any], *, parse: bool = True) -> dict[str, Any]
         return result
     try:
         result["data"] = parse_json_output(result.get("stdout", ""))
-    except (ValueError, json.JSONDecodeError) as exc:
+    except ValueError as exc:
         result["parse_error"] = str(exc)
     return result
 

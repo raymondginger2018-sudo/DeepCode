@@ -42,6 +42,11 @@ _DEFAULT_TOOL_PARAMETERS = {
         "offset": ("integer", False),
         "limit": ("integer", False),
         "pages": ("string", False),
+        "anchors": ("boolean", False),
+    },
+    "hashline_edit": {
+        "file_path": ("string", True),
+        "edits": ("array", True),
     },
     "write": {
         "file_path": ("string", True),
@@ -109,6 +114,7 @@ _DEFAULT_TOOL_PARAMETERS = {
         "offset": ("integer", False),
         "limit": ("integer", False),
         "max_chars": ("integer", False),
+        "query": ("string", False),
     },
     "lsp": {
         "action": ("string", True),
@@ -120,6 +126,7 @@ _DEFAULT_TOOL_PARAMETERS = {
         "action": ("string", True),
         "name": ("string", False),
         "content": ("string", False),
+        "if_version": ("string", False),
     },
     "task_output": {
         "task_id": ("string", False),

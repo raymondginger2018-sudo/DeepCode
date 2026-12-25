@@ -24,7 +24,10 @@ def test_normalize_stdio_command_maps_only_bare_python_names() -> None:
     assert command == explicit
 
 
-def test_normalize_stdio_command_can_preserve_project_python_name() -> None:
+def test_normalize_stdio_command_can_preserve_project_python_name(monkeypatch) -> None:
+    import core.platform_compat as platform_compat
+
+    monkeypatch.setattr(platform_compat.shutil, "which", lambda *a, **k: None)
     command, _args, _environment = normalize_stdio_command(
         "python3",
         [],
@@ -40,6 +43,9 @@ def test_frozen_build_leaves_python_to_the_path(monkeypatch) -> None:
     server configured as ``python server.py`` needs the user's Python."""
 
     monkeypatch.setattr(sys, "frozen", True, raising=False)
+    import core.platform_compat as platform_compat
+
+    monkeypatch.setattr(platform_compat.shutil, "which", lambda *a, **k: None)
     command, _args, _environment = normalize_stdio_command(
         "python3",
         ["server.py"],

@@ -31,10 +31,17 @@ from core.skills.prompting import _DESCRIPTION_LIMITS
 
 
 def test_classify_task_effort_tiers() -> None:
-    assert classify_task_effort("Read hello.txt and reply with exactly its text.") == "low"
-    assert classify_task_effort("Find the ERROR in logs/app.log and explain it.") == "low"
+    assert (
+        classify_task_effort("Read hello.txt and reply with exactly its text.") == "low"
+    )
+    assert (
+        classify_task_effort("Find the ERROR in logs/app.log and explain it.") == "low"
+    )
     assert classify_task_effort("Fix the bug in calc.py so the tests pass.") == "medium"
-    assert classify_task_effort("Implement reading_time_minutes in src/textstats.py.") == "medium"
+    assert (
+        classify_task_effort("Implement reading_time_minutes in src/textstats.py.")
+        == "medium"
+    )
     assert classify_task_effort("Design a migration architecture for auth.") == "high"
     assert classify_task_effort("审计这个模块的安全设计") == "high"
     assert classify_task_effort("") == "medium"
@@ -121,9 +128,7 @@ def test_route_task_effort_ignores_env_model_when_unset(
 ) -> None:
     monkeypatch.delenv("DEEPCODE_MODEL", raising=False)
     assert (
-        route_task_effort(
-            "Read the file.", requested=None, model_id=None, enabled=True
-        )
+        route_task_effort("Read the file.", requested=None, model_id=None, enabled=True)
         is None
     )
 
@@ -146,11 +151,11 @@ def test_bounded_read_default_window(tmp_path: Path) -> None:
 
 def test_bounded_grep_default_matches(tmp_path: Path) -> None:
     (tmp_path / "matches.txt").write_text(
-        "\n".join(f"needle {i}" for i in range(150)) + "\n"
+        "\n".join(f"needle {i}" for i in range(250)) + "\n"
     )
     out = asyncio.run(GrepTool(str(tmp_path)).execute(pattern="needle"))
-    assert "matches.txt:100:needle 99" in out
-    assert "needle 149" not in out
+    assert "matches.txt:200:needle 199" in out
+    assert "needle 249" not in out
     assert "50 more matches" in out
 
 

@@ -278,21 +278,17 @@ def _run_restricted(
             ctypes.byref(size),
         ):
             raise win_error("GetTokenInformation")
-        group_count = ctypes.cast(
-            group_buffer, ctypes.POINTER(wt.DWORD)
-        ).contents.value
+        group_count = ctypes.cast(group_buffer, ctypes.POINTER(wt.DWORD)).contents.value
         alignment = ctypes.alignment(SID_AND_ATTRIBUTES)
-        offset = (
-            (ctypes.sizeof(wt.DWORD) + alignment - 1) // alignment * alignment
-        )
+        offset = (ctypes.sizeof(wt.DWORD) + alignment - 1) // alignment * alignment
         groups = (SID_AND_ATTRIBUTES * group_count).from_address(
             ctypes.addressof(group_buffer) + offset
         )
         logon_sid = None
         for index in range(group_count):
-            if (
-                groups[index].Attributes & 0xC0000000
-            ) == constants["SE_GROUP_LOGON_ID"]:
+            if (groups[index].Attributes & 0xC0000000) == constants[
+                "SE_GROUP_LOGON_ID"
+            ]:
                 text = wt.LPWSTR()
                 if advapi32.ConvertSidToStringSidW(
                     groups[index].Sid, ctypes.byref(text)
@@ -312,9 +308,7 @@ def _run_restricted(
         restrict_array = (SID_AND_ATTRIBUTES * len(all_sids))()
         for index, sid_text in enumerate(all_sids):
             pointer = ctypes.c_void_p()
-            if not advapi32.ConvertStringSidToSidW(
-                sid_text, ctypes.byref(pointer)
-            ):
+            if not advapi32.ConvertStringSidToSidW(sid_text, ctypes.byref(pointer)):
                 raise win_error(f"ConvertStringSidToSidW({sid_text})")
             sid_pointers.append(pointer)
             restrict_array[index].Sid = pointer.value
@@ -340,9 +334,7 @@ def _run_restricted(
             return pointer
 
         acl = ctypes.create_string_buffer(256)
-        if not advapi32.InitializeAcl(
-            acl, 256, constants["ACL_REVISION"]
-        ):
+        if not advapi32.InitializeAcl(acl, 256, constants["ACL_REVISION"]):
             raise win_error("InitializeAcl")
         if not advapi32.AddAccessAllowedAceEx(
             acl,
@@ -424,10 +416,7 @@ def _run_restricted(
             (
                 (key, value)
                 for key, value in (env or {}).items()
-                if key
-                and "=" not in key
-                and "\0" not in key
-                and "\0" not in value
+                if key and "=" not in key and "\0" not in key and "\0" not in value
             ),
             key=lambda pair: pair[0].upper(),
         )
@@ -452,8 +441,7 @@ def _run_restricted(
             None,
             None,
             True,
-            constants["CREATE_UNICODE_ENVIRONMENT"]
-            | constants["CREATE_NO_WINDOW"],
+            constants["CREATE_UNICODE_ENVIRONMENT"] | constants["CREATE_NO_WINDOW"],
             ctypes.cast(env_buffer, ctypes.c_void_p),
             cwd or None,
             ctypes.byref(startup),
@@ -466,9 +454,7 @@ def _run_restricted(
             pi.hProcess = None
             raise OSError(f"WaitForSingleObject failed ({wait})")
         exit_code = wt.DWORD()
-        if not kernel32.GetExitCodeProcess(
-            pi.hProcess, ctypes.byref(exit_code)
-        ):
+        if not kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code)):
             raise win_error("GetExitCodeProcess")
         return int(exit_code.value)
     finally:
@@ -520,6 +506,9 @@ def main() -> int:
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.STDOUT,
+                    creationflags=(
+                        subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+                    ),
                 )
                 exit_code = process.wait()
         _write_status(status_path, {"exit": int(exit_code)})

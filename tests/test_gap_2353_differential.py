@@ -63,7 +63,9 @@ class _FakeProvider:
         (100_000, 16_000, 71_000, 29_000),
     ],
 )
-def test_live_cc_threshold_math_matches(window, max_out, expected_threshold, expected_buffer):
+def test_live_cc_threshold_math_matches(
+    window, max_out, expected_threshold, expected_buffer
+):
     w = resolve_auto_compact_window(
         1_000_000,
         env={"CLAUDE_CODE_AUTO_COMPACT_WINDOW": str(window)},
@@ -163,13 +165,17 @@ def test_subagent_frontmatter_window_parsed_and_wired(tmp_path):
         "You test things.\n",
         encoding="utf-8",
     )
-    definition = resolve_definition(tmp_path, "tester")
+    definition = resolve_definition(tmp_path, "tester", project_trusted=True)
     assert definition.auto_compact_window == 250_000
 
     sources = _core_sources()
-    assert "subagent_auto_compact_window" in sources["core/harness/agents/control.py"]
-    assert "subagent_auto_compact_window" in sources["core/agent_runtime/runner.py"]
-    assert "subagent_window=" in sources["core/agent_runtime/runner.py"]
+    assert (
+        "subagent_auto_compact_window" in sources["core/harness/agents/control_ops.py"]
+    )
+    assert (
+        "subagent_auto_compact_window" in sources["core/agent_runtime/runner_spec.py"]
+    )
+    assert "subagent_window=" in sources["core/agent_runtime/runner_compaction.py"]
 
 
 def test_server_window_hot_update_wired():

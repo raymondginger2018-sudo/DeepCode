@@ -97,20 +97,26 @@ except ImportError:
 import base64
 import ctypes
 import ctypes.wintypes as wt
-import json
 import os
-import re
-import secrets
 import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 
+def _part_su_attr(name: str):
+    """Resolve monkeypatchable helpers through core.harness.sandbox_user."""
+    module = sys.modules.get("core.harness.sandbox_user")
+    if module is not None and hasattr(module, name):
+        return getattr(module, name)
+    return globals()[name]
+
+
 def firewall_rule_present(sid: str) -> bool | None:
     """Probe whether the per-SID offline outbound block rule is present."""
 
-    if not is_windows() or not valid_sid(sid or ""):
+    if not _part_su_attr("is_windows")() or not valid_sid(sid or ""):
         return None
     system_root = os.environ.get("SystemRoot", r"C:\Windows")
     powershell = os.path.join(
@@ -142,7 +148,9 @@ def firewall_rule_present(sid: str) -> bool | None:
             ],
             capture_output=True,
             timeout=30,
-        stdin=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
     # stderr carries PowerShell CLIXML progress records that echo the script
@@ -185,9 +193,9 @@ def sandbox_user_diagnostics(
     elif legacy_diverged:
         issues.append("canonical and legacy sandbox state files differ")
     sid_ok: bool | None = None
-    if is_windows():
+    if _part_su_attr("is_windows")():
         try:
-            actual = lookup_sid(username)
+            actual = _part_su_attr("lookup_sid")(username)
         except OSError:
             actual = None
         if actual is not None:
@@ -273,9 +281,7 @@ def sandbox_user_diagnostics(
     if credential.is_file():
         credential_text = read(credential)
         if credential_text:
-            credential_ok = credential_acl_hardened(
-                credential_text, sid, username
-            )
+            credential_ok = credential_acl_hardened(credential_text, sid, username)
             checks["credential_acl_protected"] = credential_ok
             if not credential_ok:
                 issues.append(
@@ -478,7 +484,9 @@ def build_env(
     # need them (PowerShell's CLR host) fail to start.
     host = {
         key.upper(): value
-        for key, value in (host_env if host_env is not None else dict(os.environ)).items()
+        for key, value in (
+            host_env if host_env is not None else dict(os.environ)
+        ).items()
     }
     env: dict[str, str] = {
         name: host[name.upper()] for name in _KEEP_ENV if host.get(name.upper())
@@ -489,7 +497,7 @@ def build_env(
     env["USERPROFILE"] = str(root)
     env["HOME"] = str(root)
     env["HOMEDRIVE"] = str(root.drive)
-    env["HOMEPATH"] = str(root)[len(root.drive):] or "\\"
+    env["HOMEPATH"] = str(root)[len(root.drive) :] or "\\"
     env["APPDATA"] = str(root / "AppData" / "Roaming")
     env["LOCALAPPDATA"] = str(root / "AppData" / "Local")
     env["TEMP"] = str(root / "AppData" / "Local" / "Temp")
@@ -501,9 +509,7 @@ def build_env(
         for entry in os.environ.get(USER_PATH_ENV, "").split(os.pathsep)
         if entry.strip()
     ]
-    env["PATH"] = os.pathsep.join(
-        [p for p in (path, *extra_paths) if p]
-    )
+    env["PATH"] = os.pathsep.join([p for p in (path, *extra_paths) if p])
     for name in (*_PROXY_ENV, *_PASS_THROUGH_ENV):
         value = host.get(name.upper())
         if value:
@@ -549,9 +555,7 @@ def encode_environment_block(env: dict[str, str]) -> bytes:
     return text.encode("utf-16-le")
 
 
-def spec_paths(
-    run_id: str, base: str | Path | None = None
-) -> tuple[Path, Path, Path]:
+def spec_paths(run_id: str, base: str | Path | None = None) -> tuple[Path, Path, Path]:
     """(spec, output, status) files for one launch inside the shared IO dir."""
 
     root = Path(base) if base is not None else io_dir()

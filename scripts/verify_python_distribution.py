@@ -46,6 +46,7 @@ PRODUCT_TOP_LEVEL_PACKAGES = frozenset(
         "app_server",
         "cli",
         "core",
+        "deepcode_security",
         "eval",
         "prompts",
         "tools",

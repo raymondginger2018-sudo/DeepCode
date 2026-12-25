@@ -19,6 +19,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
+from core.agent_runtime.processes import hidden_console_kwargs
 
 DEFAULT_IMAGE = "python:3.12-slim"
 SECCOMP_PROFILE = Path(__file__).resolve().with_name("sandbox_seccomp.json")
@@ -40,6 +41,7 @@ def docker_available() -> bool:
             timeout=5,
             stdin=subprocess.DEVNULL,
             check=False,
+            **hidden_console_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -72,7 +74,9 @@ def build_docker_argv(
     """Build ``docker run`` for one command inside the workspace."""
 
     binary = docker_binary() or "docker"
-    image = image or os.environ.get("DEEPCODE_DOCKER_IMAGE", "").strip() or DEFAULT_IMAGE
+    image = (
+        image or os.environ.get("DEEPCODE_DOCKER_IMAGE", "").strip() or DEFAULT_IMAGE
+    )
     workdir = str(Path(workspace).resolve())
     argv = [
         binary,
@@ -89,7 +93,10 @@ def build_docker_argv(
     if profile.is_file():
         argv += ["--security-opt", f"seccomp={profile}"]
     pids_limit = os.environ.get("DEEPCODE_DOCKER_PIDS_LIMIT", "").strip()
-    argv += ["--pids-limit", pids_limit if pids_limit.isdigit() else str(DEFAULT_PIDS_LIMIT)]
+    argv += [
+        "--pids-limit",
+        pids_limit if pids_limit.isdigit() else str(DEFAULT_PIDS_LIMIT),
+    ]
     # The workdir is writable only when the policy actually grants a writable
     # root; a read-only profile gets a read-only mount.
     mounts: list[tuple[str, bool]] = [(workdir, not writable_roots)]

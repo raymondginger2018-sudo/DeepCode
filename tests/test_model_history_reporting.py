@@ -89,10 +89,17 @@ def _session(
 
 
 def _shape(history: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    def content(message: dict[str, Any]) -> str:
+        text = str(message.get("content"))
+        if text.startswith("<<<BEGIN_TOOL_RESULT>>>"):
+            body = text.split("\n", 1)[1] if "\n" in text else ""
+            return body.rsplit("<<<END_TOOL_RESULT>>>", 1)[0].strip()
+        return text
+
     return [
         (
             str(message.get("role")),
-            "call" if message.get("tool_calls") else str(message.get("content")),
+            "call" if message.get("tool_calls") else content(message),
         )
         for message in history
     ]
@@ -129,9 +136,13 @@ async def test_a_stopped_turn_keeps_what_the_model_did() -> None:
     events = await asyncio.wait_for(turn, 2)
 
     assert events[-1].msg.stop_reason == "interrupted"
-    assert _shape(session.history)[-2:] == [
+    assert _shape(session.history)[-3:] == [
         ("user", "check it"),
         ("assistant", "call"),
+        (
+            "tool",
+            "[Tool result unavailable — call was interrupted or lost]",
+        ),
     ]
     assert _shape(reports[-1]) == _shape(session.history)
 

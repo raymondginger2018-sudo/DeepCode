@@ -1,4 +1,55 @@
-from .bounty_mcp_common import BIN, HYPOTHESIS_CATEGORIES, STAGE_TIMEOUT_CAP, TRIAL_MAX, _ARTIFACTS, _GYM, _NEXT_STAGE, _RUNNING, _RUN_LOCK, _SCRIPTS, _STAGES, _STAGE_INPUTS, _TRANSITIONS, _TRIAGE_OUTCOMES, _WATCH_KINDS, _db, _err, _load_policy, _lookup_target, _normalize_policy, _now, _ok, _program_watch_status, _program_watch_warning, _require_authorized, _split_paths, _watch_domains, _watch_snapshot_meta, cnt_summary, DB_PATH, ROOT, _DOMAIN_TOKEN_RE, _FILE_TLD_NOISE, _POLICY_KEYS, _ROOT, _SCHEMA, _WATCH_STALE_DAYS, _migrate, _parse_utc, _target_row, _POLICY_DEFAULTS
+import sys as _sys
+from pathlib import Path as _Path
+
+if __package__ in {None, ""}:
+    _root = str(_Path(__file__).resolve().parents[2])
+    if _root not in _sys.path:
+        _sys.path.insert(0, _root)
+    __package__ = "deepcode_security.mcp_servers"
+
+from .bounty_mcp_common import (
+    BIN,
+    HYPOTHESIS_CATEGORIES,
+    STAGE_TIMEOUT_CAP,
+    TRIAL_MAX,
+    _ARTIFACTS,
+    _GYM,
+    _NEXT_STAGE,
+    _RUNNING,
+    _RUN_LOCK,
+    _SCRIPTS,
+    _STAGES,
+    _STAGE_INPUTS,
+    _TRANSITIONS,
+    _TRIAGE_OUTCOMES,
+    _WATCH_KINDS,
+    _db,
+    _err,
+    _load_policy,
+    _lookup_target,
+    _normalize_policy,
+    _now,
+    _ok,
+    _program_watch_status,
+    _program_watch_warning,
+    _require_authorized,
+    _split_paths,
+    _watch_domains,
+    _watch_snapshot_meta,
+    cnt_summary,
+    DB_PATH,
+    ROOT,
+    _DOMAIN_TOKEN_RE,
+    _FILE_TLD_NOISE,
+    _POLICY_KEYS,
+    _ROOT,
+    _SCHEMA,
+    _WATCH_STALE_DAYS,
+    _migrate,
+    _parse_utc,
+    _target_row,
+    _POLICY_DEFAULTS,
+)
 
 """bounty_mcp — 赏金驾驶舱骨架（target_ledger + recon_pipeline）.
 
@@ -181,19 +232,6 @@ _TOOL_FILES = {
 # artifact 依赖: 下游阶段吃什么 (scope 过滤的输入契约)
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _find_tool(stage: str) -> Path:
     # js/content 是逻辑阶段, 复用一个二进制: 别让 which("js") 命中系统 JScript
     lookup = {"js": "katana", "content": "ffuf"}.get(stage, stage)
@@ -209,25 +247,10 @@ def _find_tool(stage: str) -> Path:
     )
 
 
-
-
-
-
-
-
 # ─────────────────────────── policy profile (machine-readable) ───────────────────────────
 
 
-
-
-
-
-
-
-
 # ─────────────────────────── target_ledger 工具面 ───────────────────────────
-
-
 
 
 # 状态机镜像 — keep in sync with bounty/findings_pipeline.py (TRANSITIONS/TRIAGE_OUTCOMES)
@@ -237,10 +260,6 @@ def _find_tool(stage: str) -> Path:
 
 
 # ─────────────────────────── recon_pipeline 工具面 ───────────────────────────
-
-
-
-
 
 
 # ─────────────── 2026-12-06: 攻击面 / 假设 / 查重 / 对抗验证 / 复盘 ───────────────
@@ -254,7 +273,6 @@ _JOURNAL = Path(
 
 
 # ─────────────────────────── bounty-gym 本地靶场 ───────────────────────────
-
 
 
 # ─────────────────────────── takeover_recon（被动子域接管） ───────────────────────────
@@ -292,15 +310,6 @@ _DISABLED_TOOL_GROUPS = {
     if item.strip()
 }
 ENABLED_TOOL_GROUPS = tuple(g for g in _TOOL_GROUPS if g not in _DISABLED_TOOL_GROUPS)
-
-
-
-
-
-
-
-
-
 
 
 from deepcode_security.mcp_servers.bounty_report_tools import (
@@ -366,7 +375,6 @@ import deepcode_security.mcp_servers.bounty_surface_tools as _bounty_surface_too
 _register_bounty_surface_tools(mcp, globals())
 for _name in _BOUNTY_SURFACE_TOOLS_FUNCTIONS:
     globals()[_name] = getattr(_bounty_surface_tools_module, _name)
-
 
 
 if "aux" in ENABLED_TOOL_GROUPS:

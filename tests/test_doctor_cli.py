@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -118,7 +119,10 @@ def test_environment_override_wins_and_unknown_values_fall_to_default(
     _home(monkeypatch, tmp_path)
     workspace = str(tmp_path / "ws")
     monkeypatch.setenv("DEEPCODE_PERMISSION_MODE", "plan")
-    assert doctor.resolve_default_mode(workspace, trusted=True) == ("plan", "environment")
+    assert doctor.resolve_default_mode(workspace, trusted=True) == (
+        "plan",
+        "environment",
+    )
     monkeypatch.setenv("DEEPCODE_PERMISSION_MODE", "not-a-mode")
     assert doctor.resolve_default_mode(workspace, trusted=True) == (
         "default",
@@ -259,6 +263,9 @@ def test_match_mcp_processes_flags_a_dead_parent():
 
 
 def _event_db(path: Path) -> None:
+    now = datetime.now(timezone.utc)
+    requested_at = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    resolved_at = (now - timedelta(minutes=55)).strftime("%Y-%m-%dT%H:%M:%SZ")
     connection = sqlite3.connect(path)
     connection.execute(
         "CREATE TABLE event_log (id TEXT, thread_id TEXT, sequence INTEGER, "
@@ -270,7 +277,7 @@ def _event_db(path: Path) -> None:
             "threadId": "thread-abcdef12",
             "category": "command",
             "status": "pending",
-            "requestedAt": "2026-12-13T01:00:00Z",
+            "requestedAt": requested_at,
             "request": {
                 "toolName": "bash",
                 "arguments": {"command": "curl -u secret-token https://x"},
@@ -283,13 +290,29 @@ def _event_db(path: Path) -> None:
     resolved["approval"]["status"] = "approved_session"
     connection.execute(
         "INSERT INTO event_log VALUES (?,?,?,?,?,?,?,?)",
-        ("e1", "thread-abcdef12", 1, "approval.requested", None, None,
-         "2026-12-13T01:00:00Z", json.dumps(requested)),
+        (
+            "e1",
+            "thread-abcdef12",
+            1,
+            "approval.requested",
+            None,
+            None,
+            requested_at,
+            json.dumps(requested),
+        ),
     )
     connection.execute(
         "INSERT INTO event_log VALUES (?,?,?,?,?,?,?,?)",
-        ("e2", "thread-abcdef12", 2, "approval.resolved", None, None,
-         "2026-12-13T01:00:05Z", json.dumps(resolved)),
+        (
+            "e2",
+            "thread-abcdef12",
+            2,
+            "approval.resolved",
+            None,
+            None,
+            resolved_at,
+            json.dumps(resolved),
+        ),
     )
     connection.commit()
     connection.close()
@@ -304,7 +327,9 @@ def test_approvals_section_aggregates_without_leaking_arguments(tmp_path):
     assert section["statuses"] == {"approved_session": 1}
     assert section["categories"] == {"command": 1}
     assert section["tools"] == {"bash": 1}
-    assert list(section["reasons"]) == ["flagged by the tool-call anomaly screen (score 0.95)"]
+    assert list(section["reasons"]) == [
+        "flagged by the tool-call anomaly screen (score 0.95)"
+    ]
     text = json.dumps(section)
     assert "secret-token" not in text
     assert "curl" not in text
@@ -320,6 +345,10 @@ def test_approvals_section_is_quiet_without_an_event_log(tmp_path):
 
 
 def _session_db(path: Path) -> None:
+    now = datetime.now(timezone.utc)
+    earlier = (now - timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    later = (now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stale = (now - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     connection = sqlite3.connect(path)
     connection.execute(
         "CREATE TABLE threads (id TEXT, title TEXT, model TEXT, updated_at TEXT)"
@@ -331,15 +360,16 @@ def _session_db(path: Path) -> None:
     )
     connection.execute(
         "INSERT INTO threads VALUES ('thread-1111aaaa', 'secret title', "
-        "'deepseek-flash', '2026-12-13T03:00:00Z')"
+        "'deepseek-flash', ?)",
+        (earlier,),
     )
     for ordinal in range(3):
         connection.execute(
             "INSERT INTO turns VALUES (?, 'thread-1111aaaa')", (f"t{ordinal}",)
         )
     for timestamp, prompt, cached in (
-        ("2026-12-13T03:00:00Z", 100_000, 99_000),
-        ("2026-12-13T03:05:00Z", 350_000, 349_000),
+        (earlier, 100_000, 99_000),
+        (later, 350_000, 349_000),
     ):
         connection.execute(
             "INSERT INTO event_log VALUES (?, 'turn.usage.recorded', ?, ?)",
@@ -356,7 +386,7 @@ def _session_db(path: Path) -> None:
         "INSERT INTO event_log VALUES (?, 'turn.usage.recorded', ?, ?)",
         (
             "thread-1111aaaa",
-            "2026-01-01T00:00:00Z",
+            stale,
             json.dumps({"usage": {"prompt_tokens": 900_000}}),
         ),
     )
@@ -556,7 +586,9 @@ def test_guardrail_section_feeds_anomaly_prompts_as_flagged_calls():
         "reasons": {reason: 2, "default mode": 3},
         "recent": [{"reason": reason, "tool": "bash"}],
     }
-    section = doctor._guardrail_section(approvals, {"anomaly_screen": {"disabled": False}})
+    section = doctor._guardrail_section(
+        approvals, {"anomaly_screen": {"disabled": False}}
+    )
     assert section["verdict"] == "attention"
     assert section["counts"]["tool_calls"] == 2
     assert section["tool_calls"][0]["name"] == "bash"

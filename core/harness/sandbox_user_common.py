@@ -1,4 +1,5 @@
 """Shared constants/types for sandbox_user and its split modules."""
+
 from __future__ import annotations
 
 
@@ -10,13 +11,13 @@ def _su_attr(name: str):
     if mod is not None and hasattr(mod, name):
         return getattr(mod, name)
     return globals()[name]
-import base64
+
+
 import ctypes
 import ctypes.wintypes as wt
 import json
 import os
 import re
-import secrets
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -146,8 +147,12 @@ def acl_output(path: str) -> str | None:
         return None
     try:
         proc = subprocess.run(
-            ["icacls", str(path)], capture_output=True, timeout=30
-        , stdin=subprocess.DEVNULL)
+            ["icacls", str(path)],
+            capture_output=True,
+            timeout=30,
+            stdin=subprocess.DEVNULL,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
     text = ((proc.stdout or b"") + (proc.stderr or b"")).decode(
@@ -301,7 +306,13 @@ def _validate_state_shape(data: object) -> bool:
     mode = data.get("network_mode")
     if mode is not None and mode not in ("online", "offline"):
         return False
-    for key in ("workspaces", "worktree_roots", "runtime_roots", "pnpm_store_roots", "protected_paths"):
+    for key in (
+        "workspaces",
+        "worktree_roots",
+        "runtime_roots",
+        "pnpm_store_roots",
+        "protected_paths",
+    ):
         value = data.get(key)
         if value is None:
             continue
@@ -311,7 +322,9 @@ def _validate_state_shape(data: object) -> bool:
             if not isinstance(item, str) or not valid_grant_path(item):
                 return False
     profile_cap = data.get("profile_capability_sid")
-    if profile_cap is not None and (not isinstance(profile_cap, str) or not valid_sid(profile_cap)):
+    if profile_cap is not None and (
+        not isinstance(profile_cap, str) or not valid_sid(profile_cap)
+    ):
         return False
     read_only_bash = data.get("read_only_bash")
     if read_only_bash is not None and (
@@ -331,9 +344,7 @@ def acl_line_matches_principal(line: str, sid: str, username: str) -> bool:
 
     lowered = (line or "").lower()
     sid_lower = (sid or "").lower()
-    if sid_lower and re.search(
-        r"(?:^|[\s\\*])" + re.escape(sid_lower) + r":", lowered
-    ):
+    if sid_lower and re.search(r"(?:^|[\s\\*])" + re.escape(sid_lower) + r":", lowered):
         return True
     name_lower = (username or "").lower()
     if name_lower and re.search(
@@ -411,7 +422,11 @@ def valid_sandbox_account_name(name: str) -> bool:
     is accepted.
     """
 
-    return isinstance(name, str) and valid_username(name) and name.casefold().startswith("deepcode")
+    return (
+        isinstance(name, str)
+        and valid_username(name)
+        and name.casefold().startswith("deepcode")
+    )
 
 
 def valid_username(name: str) -> bool:
@@ -469,10 +484,10 @@ def read_state() -> dict[str, Any] | None:
         canonical = _su_attr("state_dir")() / _STATE_FILE
         default_legacy = _local_app_data() / _STATE_FILE
         path_key = os.path.normcase(os.path.abspath(str(path)))
-        if (
-            path_key != os.path.normcase(os.path.abspath(str(canonical)))
-            and os.path.normcase(os.path.abspath(str(legacy)))
-            == os.path.normcase(os.path.abspath(str(default_legacy)))
+        if path_key != os.path.normcase(
+            os.path.abspath(str(canonical))
+        ) and os.path.normcase(os.path.abspath(str(legacy))) == os.path.normcase(
+            os.path.abspath(str(default_legacy))
         ):
             # ``state_path`` was redirected (tests / custom layouts): do not
             # fall back to the machine's real pre-hardening state file.

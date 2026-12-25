@@ -1,7 +1,7 @@
 """Shared constants/types for sandbox_user_cli and its split modules."""
+
 from __future__ import annotations
 from __future__ import annotations
-import argparse
 import base64
 import ctypes
 import ctypes.wintypes as wt
@@ -12,15 +12,23 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
 from core.harness import sandbox_user as su
+from core.agent_runtime.processes import hidden_console_kwargs
 
 
 _NERR_USER_NOT_FOUND = 2221
 
 
 _SMOKE_MARKER = "deepcode-sandbox-smoke-ok"
+
+
+def _cli_attr(name: str):
+    """Resolve monkeypatchable helpers through the public ``cli.sandbox_user_cli``."""
+    module = sys.modules.get("cli.sandbox_user_cli")
+    if module is not None and hasattr(module, name):
+        return getattr(module, name)
+    return globals()[name]
 
 
 def _bash_executable() -> str | None:
@@ -104,9 +112,7 @@ def _create_or_reset_user(username: str, password: str) -> tuple[bool, int]:
     if status != _NERR_USER_EXISTS:
         return False, int(status)
     reset = _USER_INFO_1003(secret)
-    status = netapi32.NetUserSetInfo(
-        None, username, 1003, ctypes.byref(reset), None
-    )
+    status = netapi32.NetUserSetInfo(None, username, 1003, ctypes.byref(reset), None)
     return status == _NERR_SUCCESS, int(status)
 
 
@@ -117,7 +123,9 @@ def _delete_user(username: str) -> tuple[bool, int]:
     return False, status
 
 
-def _ensure_profile_low_integrity(path: str, *, timeout: float = 1800.0) -> tuple[bool, str]:  # noqa: E501
+def _ensure_profile_low_integrity(
+    path: str, *, timeout: float = 1800.0
+) -> tuple[bool, str]:  # noqa: E501
     """Ensure the sandbox profile carries an inheritable Low mandatory label.
 
     Read-only runs use a Low-integrity restricted token. Mandatory integrity
@@ -219,9 +227,11 @@ def _ensure_users_group_membership(username: str) -> tuple[bool, str]:
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"{type(exc).__name__}: {exc}"
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or b"").decode(
-            "utf-8", errors="replace"
-        ).strip()
+        detail = (
+            (proc.stderr or proc.stdout or b"")
+            .decode("utf-8", errors="replace")
+            .strip()
+        )
         return False, detail or f"PowerShell exited {proc.returncode}"
     return True, ""
 
@@ -243,15 +253,15 @@ def _ensure_workspace_grant(
     if _has_modify_grant(path, account_sid, username):
         return None
     print(f"granting sandbox account Modify on {path} ...", flush=True)
-    ok, detail = _icacls(
-        su.workspace_grant_command(path, account_sid), timeout=timeout
-    )
+    ok, detail = _icacls(su.workspace_grant_command(path, account_sid), timeout=timeout)
     if not ok:
         return f"workspace grant failed: {detail or 'icacls failed'}"
     return None
 
 
-def _grant_capability(path: str, sid: str, *, timeout: float = 1800.0) -> tuple[bool, str]:
+def _grant_capability(
+    path: str, sid: str, *, timeout: float = 1800.0
+) -> tuple[bool, str]:
     """Add an inheritable Modify ACE for a synthetic capability SID.
 
     ``icacls`` resolves every principal through LookupAccountSid and refuses a
@@ -277,9 +287,11 @@ def _grant_capability(path: str, sid: str, *, timeout: float = 1800.0) -> tuple[
         proc = _run_ps(script, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"{type(exc).__name__}: {exc}"
-    text = ((proc.stdout or b"") + (proc.stderr or b"")).decode(
-        "utf-8", errors="replace"
-    ).strip()
+    text = (
+        ((proc.stdout or b"") + (proc.stderr or b""))
+        .decode("utf-8", errors="replace")
+        .strip()
+    )
     return proc.returncode == 0, text
 
 
@@ -293,7 +305,12 @@ def _has_modify_grant(path: str, sid: str, username: str) -> bool:
     """
 
     try:
-        proc = subprocess.run(["icacls", str(path)], capture_output=True, timeout=30)
+        proc = subprocess.run(
+            ["icacls", str(path)],
+            capture_output=True,
+            timeout=30,
+            **hidden_console_kwargs(),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return False
     text = ((proc.stdout or b"") + (proc.stderr or b"")).decode(
@@ -311,7 +328,12 @@ def _has_read_grant(path: str, sid: str, username: str) -> bool:
     """Whether an ACE already gives the account read (or more) on ``path``."""
 
     try:
-        proc = subprocess.run(["icacls", str(path)], capture_output=True, timeout=30)
+        proc = subprocess.run(
+            ["icacls", str(path)],
+            capture_output=True,
+            timeout=30,
+            **hidden_console_kwargs(),
+        )
     except (OSError, subprocess.TimeoutExpired):
         return False
     text = ((proc.stdout or b"") + (proc.stderr or b"")).decode(
@@ -328,7 +350,9 @@ def _has_read_grant(path: str, sid: str, username: str) -> bool:
 
 def _icacls(argv: list[str], *, timeout: float = 120.0) -> tuple[bool, str]:
     try:
-        proc = subprocess.run(argv, capture_output=True, timeout=timeout)
+        proc = subprocess.run(
+            argv, capture_output=True, timeout=timeout, **hidden_console_kwargs()
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"{type(exc).__name__}: {exc}"
     text = (proc.stdout or b"") + (proc.stderr or b"")
@@ -349,7 +373,7 @@ def _install_firewall(sid: str) -> tuple[bool, str]:
         f"-LocalUser 'D:(A;;CC;;;{sid})' -ErrorAction Stop | Out-Null"
     )
     try:
-        proc = _run_ps(script)
+        proc = _cli_attr("_run_ps")(script)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"{type(exc).__name__}: {exc}"
     if proc.returncode != 0:
@@ -406,8 +430,7 @@ def _install_runtime() -> Path:
     )
     if not _runtime_works():
         raise OSError(
-            "the copied Python runtime does not start; "
-            f"inspect {destination}"
+            f"the copied Python runtime does not start; inspect {destination}"
         )
     return _runtime_python()
 
@@ -510,9 +533,9 @@ def _pnpm_store_probe_file(roots: list[Path]) -> Path | None:
                                         continue
                                     candidate = Path(entry.path)
                                     try:
-                                        if entry.stat(follow_symlinks=False).st_size <= (
-                                            1024 * 1024
-                                        ):
+                                        if entry.stat(
+                                            follow_symlinks=False
+                                        ).st_size <= (1024 * 1024):
                                             return candidate
                                     except OSError:
                                         continue
@@ -536,9 +559,7 @@ def _pnpm_store_roots(workspaces: list[str]) -> list[Path]:
     """
 
     candidates = [
-        root
-        for workspace in workspaces
-        for root in _workspace_store_dirs(workspace)
+        root for workspace in workspaces for root in _workspace_store_dirs(workspace)
     ]
     default = _default_pnpm_store_root()
     if default is not None:
@@ -608,9 +629,9 @@ def _protected_probe_argv(path: Path) -> list[str]:
     """Try to open a protected path for write without modifying its bytes."""
 
     if path.is_dir():
-        target = str(
-            path / f".deepcode-sandbox-protected-{os.getpid()}.txt"
-        ).replace("'", "''")
+        target = str(path / f".deepcode-sandbox-protected-{os.getpid()}.txt").replace(
+            "'", "''"
+        )
         script = (
             "$ok = $false; try { "
             f"Set-Content -LiteralPath '{target}' -Value 'x' -NoNewline "
@@ -707,6 +728,7 @@ def _remove_profile(sid: str) -> None:
             ],
             capture_output=True,
             timeout=120,
+            **hidden_console_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         pass
@@ -738,6 +760,7 @@ def _sandbox_run(
             capture_output=True,
             timeout=timeout,
             env=env,
+            **hidden_console_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return 126, f"deepcode-sandbox-user: {type(exc).__name__}: {exc}"
@@ -830,9 +853,7 @@ def _default_pnpm_store_root() -> Path | None:
     store files pnpm adds later through inheritance.
     """
 
-    local = os.environ.get("LOCALAPPDATA") or str(
-        Path.home() / "AppData" / "Local"
-    )
+    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
     candidate = Path(local) / "pnpm-store"
     try:
         if candidate.is_dir() and su.valid_grant_path(str(candidate)):
@@ -873,6 +894,7 @@ def _host_git_identity() -> dict[str, str]:
                 ["git", "config", "--global", key],
                 capture_output=True,
                 timeout=30,
+                **hidden_console_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired):
             return {}
@@ -946,6 +968,7 @@ def _run_ps(script: str, *, timeout: float = 120.0) -> subprocess.CompletedProce
         ],
         capture_output=True,
         timeout=timeout,
+        **hidden_console_kwargs(),
     )
 
 
@@ -962,6 +985,7 @@ def _runtime_works() -> bool:
             [str(python), "-c", "import json, subprocess; print('ok')"],
             capture_output=True,
             timeout=30,
+            **hidden_console_kwargs(),
         )
     except (OSError, subprocess.TimeoutExpired):
         return False

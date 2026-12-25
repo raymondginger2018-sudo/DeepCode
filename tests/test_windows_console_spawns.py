@@ -21,7 +21,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCANNED_DIRS = ("core", "cli", "app_server")
-SUBPROCESS_SPAWN_ATTRS = frozenset({"run", "call", "check_output", "check_call", "Popen"})
+SUBPROCESS_SPAWN_ATTRS = frozenset(
+    {"run", "call", "check_output", "check_call", "Popen"}
+)
 ASYNCIO_SPAWN_ATTRS = frozenset({"create_subprocess_exec", "create_subprocess_shell"})
 # Wrapper calls that carry the Windows guard flags.
 GUARD_WRAPPERS = frozenset({"hidden_console_kwargs", "subprocess_group_kwargs"})
@@ -47,6 +49,18 @@ _ALLOWLIST: dict[str, str] = {
     "core/skills/builtin/*": (
         "Bundled skill scripts run as agent shell commands inside a shell "
         "that was already started with the hidden console."
+    ),
+    "core/pentools/launch.py": (
+        "Launches interactive GUI pentest tools (CyberChef, ZAP); a visible "
+        "window is the point of the launch."
+    ),
+    "core/retools/launch.py": (
+        "Launches interactive GUI reverse-engineering tools; a visible window "
+        "is the point of the launch."
+    ),
+    "cli/tui_launcher.py": (
+        "Launched from the CLI, which owns the user's console; the Node TUI "
+        "attaches to that console instead of allocating a new window."
     ),
     "cli/feishu_cli.py": (
         "Launched from the CLI, which owns a user console; the child attaches "
@@ -132,9 +146,7 @@ def _spawn_sites() -> list[tuple[str, int, str]]:
             relative = path.relative_to(REPO_ROOT).as_posix()
             if "__pycache__" in path.parts or _allowlisted(relative):
                 continue
-            sites.extend(
-                (relative, line, source) for line, source in _scan_file(path)
-            )
+            sites.extend((relative, line, source) for line, source in _scan_file(path))
     return sites
 
 

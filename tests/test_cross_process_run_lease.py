@@ -64,13 +64,13 @@ raise SystemExit(tui_app.main(json.loads(os.environ["ARGV"]), shared_service=Fal
 """
 
 
-def _run(script: Path, env: dict, *, wait: bool = True):
+def _run(script: Path, env: dict, *, wait: bool = True, cwd: Path = ROOT):
     proc = subprocess.Popen(
         [sys.executable, str(script)],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        cwd=ROOT,
+        cwd=str(cwd),
     )
     if not wait:
         return proc
@@ -101,6 +101,7 @@ def test_submitting_into_anothers_running_turn_is_refused_politely(
             "SCRIPT": "hello\n/exit\n",
             "ARGV": json.dumps(argv),
         },
+        cwd=workspace,
     )
     assert rc == 0, err[-800:]
     sessions = tmp_path / "sessions"
@@ -124,6 +125,7 @@ def test_submitting_into_anothers_running_turn_is_refused_politely(
             "HOLD": str(hold),
         },
         wait=False,
+        cwd=workspace,
     )
     # A pre-existing, documented crash can kill B at STARTUP — a WAL
     # "disk I/O error" while opening the shared database mid-turn of the
@@ -136,6 +138,13 @@ def test_submitting_into_anothers_running_turn_is_refused_politely(
     try:
         deadline = time.monotonic() + 20
         while not marker.exists():
+            if proc_a.poll() is not None:
+                early_out, early_err = proc_a.communicate()
+                raise AssertionError(
+                    f"A exited {proc_a.returncode} before starting its turn:\n"
+                    f"{early_out.decode(errors='replace')[-800:]}\n"
+                    f"{early_err.decode(errors='replace')[-800:]}"
+                )
             assert time.monotonic() < deadline, "A's turn never started"
             time.sleep(0.1)
 
@@ -148,6 +157,7 @@ def test_submitting_into_anothers_running_turn_is_refused_politely(
                     "SCRIPT": "quick question\n/exit\n",
                     "ARGV": json.dumps([*argv, "--resume", session_id]),
                 },
+                cwd=workspace,
             )
             startup_crash = rc_b != 0 and any(
                 signature in err_b for signature in _PREEXISTING

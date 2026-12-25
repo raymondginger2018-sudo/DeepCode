@@ -28,6 +28,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from core.agent_runtime.processes import hidden_console_kwargs
 
 # cerebellum 统一调度器入口 (DSH 资产区 — 2026-08-14 起所有提交者经此收口)
 CEREBELLUM_CLI = Path(r"C:/DEEPCODE/.dsh/cerebellum-scheduler/scheduler.py")
@@ -100,7 +101,9 @@ def decompress_zstd(path: Path) -> str:
                 capture_output=True,
                 timeout=30,
                 check=False,
-            stdin=subprocess.DEVNULL)
+                stdin=subprocess.DEVNULL,
+                **hidden_console_kwargs(),
+            )
             return result.stdout.decode("utf-8", errors="replace")
         except Exception:  # noqa: BLE001
             return ""
@@ -266,6 +269,7 @@ def run_cerebellum(args: list[str], input_text: str = "") -> int:
             capture_output=True,
             timeout=180,
             check=False,
+            **hidden_console_kwargs(),
         )
         # 防御: 任何情况下 stdout/stderr 为 None 都不该再引发二次异常
         out = (result.stdout or "").strip()

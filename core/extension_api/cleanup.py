@@ -22,10 +22,11 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
+from core.agent_runtime.processes import hidden_console_kwargs
 
 HEADER_PREFIX = "# deepcode-cleanup v1"
 NO_REBOOT_MARKER = "no_reboot_deletion"
@@ -141,7 +142,9 @@ class CleanupScript:
     def write_temp_file(self, directory: str | os.PathLike[str] | None = None) -> Path:
         base = Path(directory) if directory else Path(tempfile.gettempdir())
         base.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix="deepcode-cleanup-", suffix=".txt", dir=str(base))
+        fd, name = tempfile.mkstemp(
+            prefix="deepcode-cleanup-", suffix=".txt", dir=str(base)
+        )
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write(self.render())
@@ -181,8 +184,14 @@ def _default_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
     # stdin=DEVNULL: never inherit a possibly invalid/closed parent stdin handle
     # (CreateProcess fails with ERROR_INVALID_HANDLE under some test harnesses).
     return subprocess.run(
-        list(argv), shell=False, stdin=subprocess.DEVNULL, capture_output=True,
-        text=True, timeout=60, check=False,
+        list(argv),
+        shell=False,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+        **hidden_console_kwargs(),
     )
 
 
@@ -218,7 +227,9 @@ class CleanupExecutor:
             if not keep_script:
                 temp.unlink(missing_ok=True)
             return CleanupReceipt(
-                argv=argv, returncode=None, executed=False,
+                argv=argv,
+                returncode=None,
+                executed=False,
                 script_path="" if not keep_script else str(temp),
                 detail="dry-run: nothing was deleted",
             )
@@ -228,7 +239,9 @@ class CleanupExecutor:
         finally:
             if not keep_script:
                 temp.unlink(missing_ok=True)
-        remaining = tuple(str(e.path) for e in validated.entries if os.path.lexists(e.path))
+        remaining = tuple(
+            str(e.path) for e in validated.entries if os.path.lexists(e.path)
+        )
         detail = ""
         if rc not in (0, None):
             detail = "cleanup process returned non-zero"
@@ -298,7 +311,9 @@ class DeferredCleanupQueue:
             no_reboot_deletion=self.no_reboot_deletion,
         )
 
-    def flush(self, executor: CleanupExecutor | None = None, *, dry_run: bool = False) -> CleanupReceipt:
+    def flush(
+        self, executor: CleanupExecutor | None = None, *, dry_run: bool = False
+    ) -> CleanupReceipt:
         executor = executor or CleanupExecutor()
         receipt = executor.execute(self.to_script(), dry_run=dry_run)
         if not dry_run and receipt.returncode == 0:

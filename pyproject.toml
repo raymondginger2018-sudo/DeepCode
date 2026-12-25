@@ -49,6 +49,11 @@ ignore = ["E402"]
 # The repository root is a historical package named `DeepCode`; Ruff derives
 # that parent name when linting newly added package initializers.
 "core/mcp/__init__.py" = ["N999"]
+# Split modules resolve their shared helpers through the parent module, so the
+# imports below are the runtime re-export surface rather than unused names.
+"core/harness/sandbox_user.py" = ["F401"]
+"deepcode_security/mcp_servers/bounty_mcp.py" = ["F401"]
+"deepcode_security/mcp_servers/router_mcp_server.py" = ["F401"]
 # Bundled Skills are pinned, provenance-tracked upstream packages. Lint the
 # DeepCode host around them without silently rewriting vendor workflows.
 "core/skills/builtin/**" = ["ALL"]

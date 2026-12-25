@@ -113,7 +113,7 @@ def _parse_one(path: Path, warnings: list[str]) -> tuple[set[str], list[str]]:
 def policy_paths(workspace: str | Path | None = None) -> tuple[Path, Path | None]:
     """Global policy path (home) and optional project policy path."""
 
-    from core.config import deepcode_home
+    from core.deepcode_paths import deepcode_home
 
     global_path = deepcode_home() / POLICY_FILENAME
     project_path: Path | None = None

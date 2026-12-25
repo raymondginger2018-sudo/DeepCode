@@ -89,9 +89,10 @@ def test_force_full_keeps_everything(monkeypatch):
 @pytest.mark.parametrize("value", ["1", "true", "YES", "on"])
 def test_env_var_waiver(monkeypatch, value):
     monkeypatch.setenv(FULL_ENV_ENV_VAR, value)
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     assert full_env_requested() is True
     env = scrubbed_parent_env()
-    assert "DEEPSEEK_API_KEY" not in env  # unless it was actually set
+    assert "DEEPSEEK_API_KEY" not in env
     monkeypatch.setenv("DEEPSEEK_API_KEY", "present")
     assert scrubbed_parent_env()["DEEPSEEK_API_KEY"] == "present"
 

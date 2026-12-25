@@ -34,13 +34,12 @@ from core.extension_api.intercept import (
     Annotations,
     InterceptedRequest,
     InterceptedResponse,
-    MessageReceivedAction,
-    MessageToBeSentAction,
     RequestReceivedAction,
     RequestToBeSentAction,
     ResponseReceivedAction,
     ResponseToBeSentAction,
 )
+from core.agent_runtime.processes import hidden_console_kwargs
 
 _HARNESS = r"""
 let raw = "";
@@ -189,11 +188,10 @@ class JsRuleSandbox:
                 cwd=Path.cwd(),
                 timeout=float(timeout_s),
                 check=False,
+                **hidden_console_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
-            raise RuleSandboxError(
-                f"rule timed out after {timeout_s:g}s"
-            ) from exc
+            raise RuleSandboxError(f"rule timed out after {timeout_s:g}s") from exc
         except OSError as exc:
             raise RuleSandboxError(f"rule process failed to start: {exc}") from exc
         if proc.returncode != 0:
@@ -228,7 +226,9 @@ def load_rule_file(path: str | Path, *, name: str = "") -> JsRule:
 def load_rules_from_spec(spec: str | Sequence[str] | None) -> tuple[JsRule, ...]:
     raw_items: list[str] = []
     if isinstance(spec, str):
-        raw_items = [part.strip() for part in spec.replace(";", ",").split(",") if part.strip()]
+        raw_items = [
+            part.strip() for part in spec.replace(";", ",").split(",") if part.strip()
+        ]
     elif spec:
         raw_items = [str(part).strip() for part in spec if str(part).strip()]
     rules: list[JsRule] = []

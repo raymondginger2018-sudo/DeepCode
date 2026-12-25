@@ -21,6 +21,13 @@ from core.retools.runner import RetoolError, run_process
 
 PENTO_ROOT = Path(r"F:\STUDY\pentools")
 FFUF_EXE = PENTO_ROOT / "02_web_security" / "ffuf" / "ffuf.exe"
+NUCLEI_EXE = PENTO_ROOT / "02_web_security" / "nuclei" / "nuclei.exe"
+
+
+def _require_nuclei() -> None:
+    if not NUCLEI_EXE.is_file():
+        pytest.skip("nuclei binary is quarantined on this host")
+
 
 pytestmark = pytest.mark.skipif(
     not FFUF_EXE.is_file(), reason="pentools not installed at F:\\STUDY\\pentools"
@@ -33,6 +40,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def test_catalog_health_all_tools_present():
+    _require_nuclei()
     report = catalog.health()
     assert report["root_exists"] is True
     assert report["tools_total"] >= 29
@@ -41,11 +49,35 @@ def test_catalog_health_all_tools_present():
     assert report["java"], "java.exe should be detected for ZAP"
     ids = {t["id"] for t in report["tools"]}
     for expected in (
-        "nmap", "subfinder", "amass", "dnsx", "httpx", "gau",
-        "sqlmap", "ffuf", "nuclei", "gobuster", "feroxbuster", "dirsearch",
-        "katana", "zap", "hashcat", "wireshark", "bettercap", "platform_tools",
-        "frida", "objection", "mitmproxy", "yara", "volatility3", "cyberchef",
-        "python_venv", "metasploit", "seclists", "exploitdb", "payloads",
+        "nmap",
+        "subfinder",
+        "amass",
+        "dnsx",
+        "httpx",
+        "gau",
+        "sqlmap",
+        "ffuf",
+        "nuclei",
+        "gobuster",
+        "feroxbuster",
+        "dirsearch",
+        "katana",
+        "zap",
+        "hashcat",
+        "wireshark",
+        "bettercap",
+        "platform_tools",
+        "frida",
+        "objection",
+        "mitmproxy",
+        "yara",
+        "volatility3",
+        "cyberchef",
+        "python_venv",
+        "metasploit",
+        "seclists",
+        "exploitdb",
+        "payloads",
     ):
         assert expected in ids, expected
     data = catalog.catalog(category="02_web_security")
@@ -82,7 +114,9 @@ def test_validation_guards():
     assert exc.value.code == "bad_argument"
 
     with pytest.raises(RetoolError) as exc:
-        wrappers.blue_volatility("run", plugin="windows.pslist", image="C:/nope/mem.raw")
+        wrappers.blue_volatility(
+            "run", plugin="windows.pslist", image="C:/nope/mem.raw"
+        )
     assert exc.value.code == "file_not_found"
 
     with pytest.raises(RetoolError) as exc:
@@ -130,12 +164,15 @@ def test_web_cli_versions():
 def test_dirsearch_portable_python():
     py = _exec("dirsearch", "python")
     script = _exec("dirsearch", "script")
-    res = run_process([py, script, "--version"], timeout=30, cwd=str(Path(script).parent))
+    res = run_process(
+        [py, script, "--version"], timeout=30, cwd=str(Path(script).parent)
+    )
     assert res["ok"], res.get("error")
     assert "dirsearch" in res["stdout"].lower()
 
 
 def test_wrapper_version_actions():
+    _require_nuclei()
     nuc = wrappers.web_nuclei(action="version")
     assert nuc["ok"] and nuc["text"]
     hc = wrappers.pass_hashcat(action="version")
@@ -189,7 +226,9 @@ def test_pcap_tshark_and_scapy(tmp_path):
     assert res["ok"], res.get("error")
     assert pcap.is_file() and pcap.stat().st_size > 20
 
-    ts = wrappers.net_tshark(action="read", pcap=str(pcap), fields="ip.src,ip.dst", limit=5)
+    ts = wrappers.net_tshark(
+        action="read", pcap=str(pcap), fields="ip.src,ip.dst", limit=5
+    )
     assert ts["ok"], ts.get("error")
     assert "10.0.0.1" in ts["text"] and "10.0.0.2" in ts["text"]
 
@@ -249,17 +288,26 @@ def _mcp_call(proc, req_id, method, params=None):
 def test_mcp_server_handshake_and_call():
     if importlib.util.find_spec("mcp") is None:
         pytest.skip("mcp package not available in this interpreter")
+    _require_nuclei()
     server = ROOT / "deepcode_security" / "mcp_servers" / "pentools_mcp_server.py"
     proc = subprocess.Popen(
         [sys.executable, str(server)],
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         cwd=str(ROOT),
     )
     try:
-        init = _mcp_call(proc, 1, "initialize", {
-            "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "pytest", "version": "1"},
-        })
+        init = _mcp_call(
+            proc,
+            1,
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest", "version": "1"},
+            },
+        )
         assert init["result"]["serverInfo"]["name"] == "pentools"
         assert "tools" in init["result"]["capabilities"]
         proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
@@ -267,18 +315,36 @@ def test_mcp_server_handshake_and_call():
 
         tools = _mcp_call(proc, 2, "tools/list")
         names = {t["name"] for t in tools["result"]["tools"]}
-        assert {"pentools_health", "recon_nmap", "web_ffuf", "ref_wordlists", "blue_yara"} <= names
+        assert {
+            "pentools_health",
+            "recon_nmap",
+            "web_ffuf",
+            "ref_wordlists",
+            "blue_yara",
+        } <= names
         assert len(names) >= 30
 
-        called = _mcp_call(proc, 3, "tools/call", {
-            "name": "ref_wordlists", "arguments": {},
-        })
+        called = _mcp_call(
+            proc,
+            3,
+            "tools/call",
+            {
+                "name": "ref_wordlists",
+                "arguments": {},
+            },
+        )
         payload = json.loads(called["result"]["content"][0]["text"])
         assert payload["ok"] is True and payload["count"] >= 8
 
-        called2 = _mcp_call(proc, 4, "tools/call", {
-            "name": "pentools_health", "arguments": {},
-        })
+        called2 = _mcp_call(
+            proc,
+            4,
+            "tools/call",
+            {
+                "name": "pentools_health",
+                "arguments": {},
+            },
+        )
         health = json.loads(called2["result"]["content"][0]["text"])
         assert health["ok"] is True and health["tools_ok"] == health["tools_total"]
     finally:

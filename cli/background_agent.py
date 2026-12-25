@@ -26,6 +26,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from core.agent_runtime.processes import hidden_console_kwargs
 
 READY_LABEL = "ready-for-agent"
 BRANCH_PREFIX = "agent/issue"
@@ -77,11 +78,7 @@ class TurnOutcome:
 
     @property
     def completed(self) -> bool:
-        return (
-            not self.timed_out
-            and self.exit_code == 0
-            and self.status == "completed"
-        )
+        return not self.timed_out and self.exit_code == 0 and self.status == "completed"
 
 
 def issue_from_payload(payload: dict[str, Any]) -> Issue:
@@ -114,9 +111,7 @@ def slugify(text: str, limit: int = 40) -> str:
     return slug or "issue"
 
 
-def branch_name(
-    issue: Issue, existing: tuple[str, ...] | list[str] = ()
-) -> str:
+def branch_name(issue: Issue, existing: tuple[str, ...] | list[str] = ()) -> str:
     base = f"{BRANCH_PREFIX}-{issue.number}-{slugify(issue.title)}"
     if base not in existing:
         return base
@@ -267,8 +262,7 @@ def comment_body(
     if outcome is not None:
         lines.append("")
         lines.append(
-            f"- status: `{outcome.status}` · "
-            f"tokens: {usage_tokens(outcome.usage):,}"
+            f"- status: `{outcome.status}` · tokens: {usage_tokens(outcome.usage):,}"
         )
         if outcome.error:
             lines.append(f"- error: {outcome.error[:500]}")
@@ -295,6 +289,7 @@ def run_command(
         timeout=timeout,
         check=False,
         env=env,
+        **hidden_console_kwargs(),
     )
 
 
@@ -308,23 +303,31 @@ class GitHub:
     def fetch_issue(self, number: int) -> Issue:
         result = self._run(
             [
-                "gh", "issue", "view", str(number),
-                "--repo", self.repo,
-                "--json", "number,title,body,url,labels",
+                "gh",
+                "issue",
+                "view",
+                str(number),
+                "--repo",
+                self.repo,
+                "--json",
+                "number,title,body,url,labels",
             ]
         )
         if result.returncode != 0:
-            raise DeliveryError(
-                f"gh issue view failed: {result.stderr.strip()[:500]}"
-            )
+            raise DeliveryError(f"gh issue view failed: {result.stderr.strip()[:500]}")
         return issue_from_payload(json.loads(result.stdout))
 
     def comment(self, number: int, body: str) -> None:
         result = self._run(
             [
-                "gh", "issue", "comment", str(number),
-                "--repo", self.repo,
-                "--body-file", "-",
+                "gh",
+                "issue",
+                "comment",
+                str(number),
+                "--repo",
+                self.repo,
+                "--body-file",
+                "-",
             ],
             input_text=body,
         )
@@ -333,25 +336,28 @@ class GitHub:
                 f"gh issue comment failed: {result.stderr.strip()[:500]}"
             )
 
-    def open_draft_pr(
-        self, *, head: str, base: str, title: str, body: str
-    ) -> str:
+    def open_draft_pr(self, *, head: str, base: str, title: str, body: str) -> str:
         result = self._run(
             [
-                "gh", "pr", "create",
-                "--repo", self.repo,
+                "gh",
+                "pr",
+                "create",
+                "--repo",
+                self.repo,
                 "--draft",
-                "--head", head,
-                "--base", base,
-                "--title", title,
-                "--body-file", "-",
+                "--head",
+                head,
+                "--base",
+                base,
+                "--title",
+                title,
+                "--body-file",
+                "-",
             ],
             input_text=body,
         )
         if result.returncode != 0:
-            raise DeliveryError(
-                f"gh pr create failed: {result.stderr.strip()[:500]}"
-            )
+            raise DeliveryError(f"gh pr create failed: {result.stderr.strip()[:500]}")
         url = result.stdout.strip().splitlines()
         return url[-1].strip() if url else ""
 
@@ -360,12 +366,19 @@ class GitHub:
     ) -> list[dict[str, Any]]:
         result = self._run(
             [
-                "gh", "run", "list",
-                "--repo", self.repo,
-                "--workflow", workflow,
-                "--status", "in_progress",
-                "--limit", "20",
-                "--json", "databaseId,status",
+                "gh",
+                "run",
+                "list",
+                "--repo",
+                self.repo,
+                "--workflow",
+                workflow,
+                "--status",
+                "in_progress",
+                "--limit",
+                "20",
+                "--json",
+                "databaseId,status",
             ]
         )
         if result.returncode != 0:
@@ -380,8 +393,12 @@ class GitHub:
 def default_branch(gh: GitHub) -> str:
     result = gh._run(
         [
-            "gh", "repo", "view", gh.repo,
-            "--json", "defaultBranchRef",
+            "gh",
+            "repo",
+            "view",
+            gh.repo,
+            "--json",
+            "defaultBranchRef",
         ]
     )
     if result.returncode == 0:
@@ -405,19 +422,14 @@ def git(args: list[str], *, cwd: str | Path) -> subprocess.CompletedProcess[str]
 
 
 def working_tree_status(workspace: str | Path) -> str:
-    result = run_command(
-        ["git", "status", "--porcelain"], cwd=workspace
-    )
+    result = run_command(["git", "status", "--porcelain"], cwd=workspace)
     if result.returncode != 0:
-        raise DeliveryError(
-            f"git status failed: {result.stderr.strip()[:500]}"
-        )
+        raise DeliveryError(f"git status failed: {result.stderr.strip()[:500]}")
     return result.stdout.strip()
 
 
 _TURN_RUNNER = (
-    "import sys; from cli.exec_cli import main; "
-    "raise SystemExit(main(sys.argv[1:]))"
+    "import sys; from cli.exec_cli import main; raise SystemExit(main(sys.argv[1:]))"
 )
 
 
@@ -435,10 +447,13 @@ def turn_command(
         sys.executable,
         "-c",
         _TURN_RUNNER,
-        "--workspace", workspace,
+        "--workspace",
+        workspace,
         "--trust",
-        "--json-events", "v2",
-        "--max-iterations", str(max_iterations),
+        "--json-events",
+        "v2",
+        "--max-iterations",
+        str(max_iterations),
     ]
     if permission_mode:
         command.extend(["--permission-mode", permission_mode])
@@ -467,9 +482,7 @@ def run_turn(
     repo_root = str(Path(__file__).resolve().parent.parent)
     env = dict(os.environ)
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        repo_root + (os.pathsep + existing if existing else "")
-    )
+    env["PYTHONPATH"] = repo_root + (os.pathsep + existing if existing else "")
     command = turn_command(
         prompt,
         workspace=workspace,
@@ -518,9 +531,7 @@ def write_trace(workspace: str, payload: dict[str, Any]) -> Path:
     directory = Path.home() / ".deepcode" / "background-agent-runs"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"issue-{issue}-{stamp}.json"
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return path
 
 
@@ -598,9 +609,7 @@ def _add_common_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _load_issue(args: argparse.Namespace, gh: GitHub | None) -> Issue:
     if args.issue_json:
-        payload = json.loads(
-            Path(args.issue_json).read_text(encoding="utf-8")
-        )
+        payload = json.loads(Path(args.issue_json).read_text(encoding="utf-8"))
         return issue_from_payload(payload)
     if gh is None or args.issue is None:
         raise DeliveryError("provide --issue or --issue-json")
@@ -693,9 +702,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 gh.comment(
                     issue.number,
-                    comment_body(
-                        branch=branch, outcome=outcome, note=note
-                    ),
+                    comment_body(branch=branch, outcome=outcome, note=note),
                 )
             except DeliveryError as exc:
                 print(f"background-agent: {exc}", file=sys.stderr)
@@ -713,9 +720,7 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 gh.comment(
                     issue.number,
-                    comment_body(
-                        branch=branch, outcome=outcome, note=note
-                    ),
+                    comment_body(branch=branch, outcome=outcome, note=note),
                 )
             except DeliveryError as exc:
                 print(f"background-agent: {exc}", file=sys.stderr)
@@ -765,9 +770,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         gh.comment(
             issue.number,
-            comment_body(
-                branch=branch, pr_url=pr_url, outcome=outcome
-            ),
+            comment_body(branch=branch, pr_url=pr_url, outcome=outcome),
         )
         trace["delivered"] = True
         trace["prUrl"] = pr_url

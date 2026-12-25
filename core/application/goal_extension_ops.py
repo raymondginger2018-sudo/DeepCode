@@ -13,34 +13,20 @@ from .goal_extension_common import (
     logger,
 )
 
-import logging
+import sys
 import threading
-from collections.abc import Callable, Iterable
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
-from enum import StrEnum
-from importlib.resources import files
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator
-from core.agent_runtime.goal_runtime import (
-    GOAL_TOOL_NAMES,
-    GoalRuntimeContext,
-    GoalRuntimeHandler,
-)
+from typing import Any
 from core.application.errors import (
     ConflictError,
-    GoalNotFoundError,
     InvalidArgumentError,
     TurnAlreadyRunningError,
-    TurnNotFoundError,
 )
 from core.application.goal_handoff import (
     handoff_prompt_section,
     stop_requested,
     write_handoff_snapshot,
 )
-from core.application.goal_turn_port import GoalTurnAssociation, GoalTurnPort
-from core.application.views import thread_goal_view
 from core.domain.item import Item, ItemKind, ItemStatus
 from core.domain.message_provenance import (
     ClientSurface,
@@ -50,25 +36,23 @@ from core.domain.message_provenance import (
 )
 from core.domain.thread_goal import (
     GOAL_OBJECTIVE_INPUT_MAX_CHARS,
-    GOAL_OUTCOME_EVIDENCE_MAX_ITEMS,
-    GOAL_OUTCOME_EVIDENCE_SUMMARY_MAX_CHARS,
     GOAL_OUTCOME_REASON_MAX_CHARS,
-    KEEP_TIME_BUDGET,
-    GoalCheck,
-    GoalEvidenceRef,
-    GoalOutcome,
     ThreadGoal,
     ThreadGoalStatus,
-    validate_goal_checks,
 )
 from core.domain.turn import Turn, TurnStatus
 from core.sessions.thread_goal_store import (
     ThreadGoalConflictError,
-    ThreadGoalIdentityRetiredError,
     ThreadGoalRecord,
-    ThreadGoalStore,
 )
 from core.skills.models import MAX_SELECTED_SKILLS, SkillSelection
+
+
+def _unattended_continuation_limit() -> int:
+    """The live limit, honoring callers that patch the public module."""
+    module = sys.modules.get("core.application.goal_extension")
+    value = getattr(module, "GOAL_UNATTENDED_CONTINUATION_LIMIT", None)
+    return value if isinstance(value, int) else GOAL_UNATTENDED_CONTINUATION_LIMIT
 
 
 class GoalExtensionOps:
@@ -94,7 +78,6 @@ class GoalExtensionOps:
             {"goalId": updated.id, "status": updated.status.value, "reason": reason},
         )
 
-
     def on_turn_settled(self, turn: Turn) -> None:
         """Account a durable Turn and continue only from normal completion."""
 
@@ -116,7 +99,6 @@ class GoalExtensionOps:
                 and goal_turns[-1].id == turn.id
             ):
                 self._continue_if_idle_locked(updated)
-
 
     def _account_goal_turn_locked(
         self,
@@ -169,7 +151,6 @@ class GoalExtensionOps:
             )
         return updated, True
 
-
     def _user_transition(
         self,
         thread_id: str,
@@ -185,7 +166,6 @@ class GoalExtensionOps:
                 status=status,
                 reason=reason,
             )
-
 
     def _user_transition_locked(
         self,
@@ -220,7 +200,6 @@ class GoalExtensionOps:
         )
         return updated
 
-
     def _continue_if_idle_locked(
         self,
         goal: ThreadGoal,
@@ -250,21 +229,19 @@ class GoalExtensionOps:
                     f"Stopped by .deepcode/goal/AGENT_STOP: {stop}",
                 )
                 return
+            unattended_limit = _unattended_continuation_limit()
             automatic = self._automatic_turn_work(
                 latest,
                 limit=(
-                    GOAL_STALLED_TURN_LIMIT
-                    if latest.has_budget
-                    else GOAL_UNATTENDED_CONTINUATION_LIMIT
+                    GOAL_STALLED_TURN_LIMIT if latest.has_budget else unattended_limit
                 ),
             )
             stalled = self._stalled_reason(automatic)
             if stalled is None and (
-                not latest.has_budget
-                and len(automatic) >= GOAL_UNATTENDED_CONTINUATION_LIMIT
+                not latest.has_budget and len(automatic) >= unattended_limit
             ):
                 stalled = (
-                    f"Stopped after {GOAL_UNATTENDED_CONTINUATION_LIMIT} automatic "
+                    f"Stopped after {unattended_limit} automatic "
                     "continuations without a Goal decision; resume the Goal to "
                     "keep working."
                 )
@@ -281,7 +258,6 @@ class GoalExtensionOps:
             )
         except GoalContinuationRejected as exc:
             logger.info("Goal %s remains idle: %s", latest.id, exc)
-
 
     def _start_continuation_locked(
         self,
@@ -329,7 +305,6 @@ class GoalExtensionOps:
             turn_id=snapshot.turn.id,
         )
 
-
     def _automatic_turn_work(self, goal: ThreadGoal, *, limit: int) -> list[list[Item]]:
         """The work of up to ``limit`` latest completed Turns the runtime
         started on its own, newest first.
@@ -356,7 +331,6 @@ class GoalExtensionOps:
             found.append(_goal_work(items))
         return found
 
-
     @staticmethod
     def _stalled_reason(automatic: list[list[Item]]) -> str | None:
         """Why the latest automatic Turns show the Goal is stuck, if they do."""
@@ -382,7 +356,6 @@ class GoalExtensionOps:
             f"Stopped: the last {GOAL_STALLED_TURN_LIMIT} automatic Turns {what}. "
             "Resume the Goal to keep working."
         )
-
 
     def _block_unattended_locked(self, goal: ThreadGoal, reason: str) -> None:
         try:
@@ -411,7 +384,6 @@ class GoalExtensionOps:
             {"goalId": updated.id, "reason": reason},
         )
 
-
     def _workspace(self, thread_id: str) -> Path | None:
         if self._workspace_resolver is None:
             return None
@@ -419,13 +391,14 @@ class GoalExtensionOps:
             raw = self._workspace_resolver(thread_id)
         except Exception:  # noqa: BLE001 - handoff is best effort
             logger.warning(
-                "Could not resolve workspace for Goal thread %s", thread_id, exc_info=True
+                "Could not resolve workspace for Goal thread %s",
+                thread_id,
+                exc_info=True,
             )
             return None
         if not raw:
             return None
         return Path(raw)
-
 
     def _ensure_continuation_allowed(self, goal: ThreadGoal) -> None:
         terminal_turn_ids = tuple(
@@ -443,7 +416,6 @@ class GoalExtensionOps:
             )
         for guard in tuple(self._continuation_guards):
             guard(goal)
-
 
     def _ensure_continuation_allowed_record(
         self,
@@ -468,7 +440,6 @@ class GoalExtensionOps:
         for guard in tuple(self._continuation_guards):
             guard(goal)
 
-
     def _continuation_prompt(
         self,
         goal: ThreadGoal,
@@ -486,7 +457,6 @@ class GoalExtensionOps:
             consume_steer_note=consume_steer,
         )
         return f"{base}\n\n{section}" if section else base
-
 
     def _turn_tokens(self, turn_id: str) -> int:
         for item in reversed(self.turns.read(turn_id).items):
@@ -509,13 +479,11 @@ class GoalExtensionOps:
             )
         return 0
 
-
     @staticmethod
     def _turn_elapsed_seconds(turn: Turn) -> int:
         if turn.started_at is None or turn.completed_at is None:
             return 0
         return max(0, int((turn.completed_at - turn.started_at).total_seconds()))
-
 
     @staticmethod
     def _settled_goal(
@@ -530,7 +498,6 @@ class GoalExtensionOps:
             updated = updated.block_after_error()
         return updated
 
-
     def _notify(self, thread_id: str, goal: ThreadGoal | None) -> None:
         if self._update_sink is None:
             return
@@ -538,7 +505,6 @@ class GoalExtensionOps:
             self._update_sink(thread_id, goal)
         except Exception:  # noqa: BLE001 - canonical ledger already committed
             logger.exception("failed to publish Goal update for %s", thread_id)
-
 
     def _emit(
         self,
@@ -557,11 +523,9 @@ class GoalExtensionOps:
                 thread_id,
             )
 
-
     def _lock(self, thread_id: str) -> threading.RLock:
         with self._locks_guard:
             return self._locks.setdefault(thread_id, threading.RLock())
-
 
     def _caller_owned_goal(
         self,
@@ -583,7 +547,6 @@ class GoalExtensionOps:
         except ValueError as exc:
             raise InvalidArgumentError(str(exc)) from exc
 
-
     @staticmethod
     def _objective(value: str) -> str:
         clean = value.strip()
@@ -595,7 +558,6 @@ class GoalExtensionOps:
                 f"{GOAL_OBJECTIVE_INPUT_MAX_CHARS} characters"
             )
         return clean
-
 
     @staticmethod
     def _skills(values: tuple[str, ...]) -> tuple[str, ...]:
@@ -611,7 +573,6 @@ class GoalExtensionOps:
             raise InvalidArgumentError("Goal Skill IDs must be unique")
         return clean
 
-
     @staticmethod
     def _reason(value: str | None, *, fallback: str) -> str:
         clean = value.strip() if value is not None else ""
@@ -623,12 +584,10 @@ class GoalExtensionOps:
             )
         return clean
 
-
     @staticmethod
     def _runtime_failure_reason(turn: Turn) -> str:
         clean = (turn.error_message or "").strip()
         return (clean or "Goal Turn failed.")[:GOAL_OUTCOME_REASON_MAX_CHARS]
-
 
     @staticmethod
     def _goal_update_message_id(goal: ThreadGoal) -> str:

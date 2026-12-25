@@ -892,6 +892,30 @@ async def verifier_track(
 # 检查前置条件被缺陷破坏时记 N/A —— N/A/缺项永不当 pass。
 
 
+def _load_oracle_audit():
+    """Load the oracle-audit helper from its package or sibling location."""
+    import importlib
+    import importlib.util
+
+    try:
+        return importlib.import_module("deepcode_security.mcp_servers.oracle_audit")
+    except ImportError:
+        try:
+            return importlib.import_module("oracle_audit")
+        except ImportError:
+            path = (
+                Path(__file__).resolve().parents[2]
+                / "deepcode_security"
+                / "mcp_servers"
+                / "oracle_audit.py"
+            )
+            spec = importlib.util.spec_from_file_location("oracle_audit", path)
+            module = importlib.util.module_from_spec(spec)
+            assert spec.loader is not None
+            spec.loader.exec_module(module)
+            return module
+
+
 @mcp.tool()
 async def verifier_oracle_audit(mode: str = "ledger", probes: str = "") -> str:
     """Oracle-integrity audit (arXiv:2610.16067): five state-integrity
@@ -915,7 +939,7 @@ async def verifier_oracle_audit(mode: str = "ledger", probes: str = "") -> str:
     mode_norm = (mode or "").strip().lower()
     try:
         # 函数内导入: 审计兄弟模块坏了只废本工具, 不废整个 server (fail-open)
-        import oracle_audit
+        oracle_audit = _load_oracle_audit()
 
         if mode_norm == "ledger":
             path = _pair_ledger_path()

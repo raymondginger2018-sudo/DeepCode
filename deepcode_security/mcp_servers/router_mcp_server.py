@@ -1,4 +1,31 @@
-from .router_mcp_server_common import API_KEY, CHAN_THEORY_PATTERNS, CODE_PATTERNS, COMPLEX_PATTERNS, DATA_QUERY_PATTERNS, DEEPSEEK_BASE, DEEP_PATTERNS, GRUNT_PATTERNS, MODEL_COSTS, MODEL_ID_MAP, PRO_SIGNALS, _stats, effort_to_model, mcp, EFFORT_LABELS, EFFORT_MAX_TOKENS, EFFORT_MODEL_MAP
+import sys as _sys
+from pathlib import Path as _Path
+
+if __package__ in {None, ""}:
+    _root = str(_Path(__file__).resolve().parents[2])
+    if _root not in _sys.path:
+        _sys.path.insert(0, _root)
+    __package__ = "deepcode_security.mcp_servers"
+
+from .router_mcp_server_common import (
+    API_KEY,
+    CHAN_THEORY_PATTERNS,
+    CODE_PATTERNS,
+    COMPLEX_PATTERNS,
+    DATA_QUERY_PATTERNS,
+    DEEPSEEK_BASE,
+    DEEP_PATTERNS,
+    GRUNT_PATTERNS,
+    MODEL_COSTS,
+    MODEL_ID_MAP,
+    PRO_SIGNALS,
+    _stats,
+    effort_to_model,
+    mcp,
+    EFFORT_LABELS,
+    EFFORT_MAX_TOKENS,
+    EFFORT_MODEL_MAP,
+)
 
 # -*- coding: utf-8 -*-
 """
@@ -43,11 +70,9 @@ except Exception:  # noqa: BLE001 — 任何异常都不影响主服务
     cascade = None
 
 
-
 # ════════════════════════════════════════════════════════════════
 # 配置
 # ════════════════════════════════════════════════════════════════
-
 
 
 def _load_env_key(name: str) -> str:
@@ -333,8 +358,6 @@ try:
     import tier_aliases  # noqa: E402 — 平级导入 (与 cache_prewarm 同惯例)
 except ImportError:  # pragma: no cover — 包形式导入回退
     from deepcode_security.mcp_servers import tier_aliases  # noqa: E402
-
-
 
 
 # ════════════════════════════════════════════════════════════════
@@ -808,20 +831,12 @@ def get_cost_stats() -> dict:
 # ── 权重信号（额外加分）──
 
 
-
-
 # ── 任务特征（安全/漏洞赏金 + 通用任务，分层路由用）──
 # 命中 grunt 特征 → 打杂层（翻译/格式化/抽取/摘要/整理/文案）
 
 # 命中 code 特征 → 代码层（代码审查/PoC/模式匹配）
 
 # 命中 deep 特征 → 攻坚层（利用链/深度推理/逆向）
-
-
-
-
-
-
 
 
 # ════════════════════════════════════════════════════════════════
@@ -831,36 +846,14 @@ def get_cost_stats() -> dict:
 # ════════════════════════════════════════════════════════════════
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ════════════════════════════════════════════════════════════════
 # 🤖 DeepSeek LLM 调用层
 # ════════════════════════════════════════════════════════════════
 
 
-
-
-
-
 # ════════════════════════════════════════════════════════════════
 # 🛠️ MCP 工具
 # ════════════════════════════════════════════════════════════════
-
-
 
 
 from deepcode_security.mcp_servers.router_mcp_tools import (
@@ -874,11 +867,42 @@ for _name in _ROUTER_TOOLS:
     globals()[_name] = getattr(_router_mcp_tools_module, _name)
 
 
-
 try:
-    from .router_mcp_server_part import classify, classify_tier, _summarize_complex_triggers, _get_chan_system_prompt, local_compute, _handle_date_time, _is_math_query, _handle_math, _handle_finance_query, _handle_exchange_rate, _handle_conversion, _handle_text_process, call_deepseek, format_llm_output, router_query
+    from .router_mcp_server_part import (
+        classify,
+        classify_tier,
+        _summarize_complex_triggers,
+        _get_chan_system_prompt,
+        local_compute,
+        _handle_date_time,
+        _is_math_query,
+        _handle_math,
+        _handle_finance_query,
+        _handle_exchange_rate,
+        _handle_conversion,
+        _handle_text_process,
+        call_deepseek,
+        format_llm_output,
+        router_query,
+    )
 except ImportError:
-    from router_mcp_server_part import classify, classify_tier, _summarize_complex_triggers, _get_chan_system_prompt, local_compute, _handle_date_time, _is_math_query, _handle_math, _handle_finance_query, _handle_exchange_rate, _handle_conversion, _handle_text_process, call_deepseek, format_llm_output, router_query
+    from router_mcp_server_part import (
+        classify,
+        classify_tier,
+        _summarize_complex_triggers,
+        _get_chan_system_prompt,
+        local_compute,
+        _handle_date_time,
+        _is_math_query,
+        _handle_math,
+        _handle_finance_query,
+        _handle_exchange_rate,
+        _handle_conversion,
+        _handle_text_process,
+        call_deepseek,
+        format_llm_output,
+        router_query,
+    )
 
 if __name__ == "__main__":
     mcp.run()

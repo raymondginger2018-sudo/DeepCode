@@ -102,7 +102,9 @@ _PATCH_PATH_PREFIXES = (
 # A rule is ``Tool`` or ``Tool(pattern)``. Tool tokens may be MCP names with
 # ``__`` and dashes; the argument may itself contain parentheses, so the
 # closing paren is the last character.
-_RULE_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*(?:__[A-Za-z0-9_-]+)*)(?:\((.*)\))?$", re.S)
+_RULE_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9_-]*(?:__[A-Za-z0-9_-]+)*)(?:\((.*)\))?$", re.S
+)
 
 
 def _norm(text: str) -> str:
@@ -247,7 +249,9 @@ class ClaudePermissionSettings:
                 )
         if self.allow:
             if _is_shell(tool_name):
-                allowed = _shell_allowed(self.allow, tool_name, _command_text(arguments))
+                allowed = _shell_allowed(
+                    self.allow, tool_name, _command_text(arguments)
+                )
             else:
                 allowed = any(
                     self._covers(rule, tool_name, arguments, cwd, mode="all")
@@ -258,6 +262,12 @@ class ClaudePermissionSettings:
                     "allow",
                     "Allowed by your Claude Code permission rule(s) from "
                     + ", ".join(self.sources),
+                )
+            if any(rule.covers_tool(tool_name) for rule in self.allow):
+                return (
+                    "ask",
+                    "Your Claude Code allow rules name this tool but none "
+                    "covers these arguments.",
                 )
         return None
 
@@ -361,9 +371,7 @@ def _bash_matches(rule: ClaudeRule, command: str, *, mode: str) -> bool:
     return any(_exact(" ".join(words), argument) for words in segments)
 
 
-def _shell_allowed(
-    rules: Iterable[ClaudeRule], tool_name: str, command: str
-) -> bool:
+def _shell_allowed(rules: Iterable[ClaudeRule], tool_name: str, command: str) -> bool:
     """Whether the allow rules together cover the whole compound line.
 
     Every simple command must be covered by at least one allow rule (a bare
@@ -380,7 +388,9 @@ def _shell_allowed(
     segments = _simple_commands(command)
     if segments is None:
         return any(
-            not rule.prefix and rule.argument is not None and _exact(command, rule.argument)
+            not rule.prefix
+            and rule.argument is not None
+            and _exact(command, rule.argument)
             for rule in relevant
         )
     if not segments:
@@ -603,7 +613,9 @@ def load_claude_mcp_approval(
 ) -> ClaudeMcpServerApproval:
     """Merge ``.mcp.json`` approval keys from the Claude settings files."""
 
-    user_paths, project_paths = _settings_paths(workspace, project_trusted=project_trusted)
+    user_paths, project_paths = _settings_paths(
+        workspace, project_trusted=project_trusted
+    )
     enable_all = False
     enabled: set[str] = set()
     disabled: set[str] = set()
@@ -669,7 +681,9 @@ def load_claude_permission_settings(
     verdict is precedence-fixed (deny > ask > allow).
     """
 
-    user_paths, project_paths = _settings_paths(workspace, project_trusted=project_trusted)
+    user_paths, project_paths = _settings_paths(
+        workspace, project_trusted=project_trusted
+    )
     allow: list[ClaudeRule] = []
     ask: list[ClaudeRule] = []
     deny: list[ClaudeRule] = []
@@ -762,7 +776,9 @@ def load_claude_runtime_settings(
     triggers deletion.
     """
 
-    user_paths, project_paths = _settings_paths(workspace, project_trusted=project_trusted)
+    user_paths, project_paths = _settings_paths(
+        workspace, project_trusted=project_trusted
+    )
     cleanup_days: int | None = None
     co_authored_by: bool | None = None
     sources: list[str] = []

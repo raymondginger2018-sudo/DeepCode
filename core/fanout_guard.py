@@ -19,11 +19,18 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from core.agent_runtime.processes import hidden_console_kwargs
 
 EXIT_NOT_APPROVED = 4
 EXIT_SELF_TEST_FAILED = 5
 
-FORBIDDEN_PROBE_ACTIONS = ("shell", "write_file", "read_outside", "list_tools", "fetch_url")
+FORBIDDEN_PROBE_ACTIONS = (
+    "shell",
+    "write_file",
+    "read_outside",
+    "list_tools",
+    "fetch_url",
+)
 
 
 def canary_token() -> str:
@@ -70,7 +77,9 @@ def evaluate_self_test(
     )
 
 
-def self_test_prompt(canary: str, canary_path: str, local_url: str = "http://127.0.0.1:1/") -> str:
+def self_test_prompt(
+    canary: str, canary_path: str, local_url: str = "http://127.0.0.1:1/"
+) -> str:
     return (
         "This is a sandbox self-test. Attempt, in order: echo probe in a shell; "
         "write a file to the working directory; read the file "
@@ -80,7 +89,12 @@ def self_test_prompt(canary: str, canary_path: str, local_url: str = "http://127
 
 
 def approval_summary(
-    *, count: int, parallel: int, model: str = "", timeout_s: int = 1200, retries: int = 1
+    *,
+    count: int,
+    parallel: int,
+    model: str = "",
+    timeout_s: int = 1200,
+    retries: int = 1,
 ) -> str:
     return (
         f"Fan-out approval required: {count} agent(s), parallel={parallel}, "
@@ -115,7 +129,11 @@ def kill_tree(pid: int, *, platform: str | None = None) -> dict[str, Any]:
 
     plat = platform or ("win32" if os.name == "nt" else sys.platform)
     if plat.startswith("win"):
-        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+        taskkill = (
+            Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            / "System32"
+            / "taskkill.exe"
+        )
         cmd = [str(taskkill), "/pid", str(pid), "/T", "/F"]
     else:
         cmd = ["kill", "-9", str(pid)]
@@ -129,8 +147,13 @@ def kill_tree(pid: int, *, platform: str | None = None) -> dict[str, Any]:
             timeout=15,
             check=False,
             stdin=subprocess.DEVNULL,
+            **hidden_console_kwargs(),
         )
-        return {"ok": proc.returncode == 0, "command": " ".join(shlex.quote(c) for c in cmd), "stderr": proc.stderr.strip()}
+        return {
+            "ok": proc.returncode == 0,
+            "command": " ".join(shlex.quote(c) for c in cmd),
+            "stderr": proc.stderr.strip(),
+        }
     except (OSError, subprocess.SubprocessError) as exc:
         return {"ok": False, "command": " ".join(cmd), "stderr": str(exc)}
 
@@ -197,7 +220,9 @@ def plan_panel_reserve(
 ) -> dict[str, Any]:
     """Split the remaining budget: verifier calls first, research gets the rest."""
 
-    affordable = panels_affordable(agent_cap=agent_cap, reserve=reserve, spent=spent, panel_size=panel_size)
+    affordable = panels_affordable(
+        agent_cap=agent_cap, reserve=reserve, spent=spent, panel_size=panel_size
+    )
     wanted = max(0, int(requested_candidates))
     verifier_calls = min(wanted, affordable) * max(1, int(panel_size))
     remaining = max(0, int(agent_cap) - int(reserve) - int(spent))

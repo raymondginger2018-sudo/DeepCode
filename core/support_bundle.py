@@ -26,7 +26,11 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from core.harness.env_sanitize import is_secret_env, is_secret_env_value, log_scrubbed_env
+from core.harness.env_sanitize import (
+    is_secret_env,
+    is_secret_env_value,
+    log_scrubbed_env,
+)
 from core.harness.untrusted import sanitize_unicode
 
 ASSIGNMENT_RE = re.compile(
@@ -42,9 +46,17 @@ CONTENT_FILES = ("findings.json", "patches.json")
 
 
 def _home_variants() -> list[str]:
-    home = str(Path.home())
-    variants = {home, home.replace("\\", "/"), home.replace("/", "\\")}
-    return sorted(v for v in variants if v)
+    from core.deepcode_paths import deepcode_home
+
+    variants: set[str] = set()
+    for source in (Path.home, deepcode_home):
+        try:
+            home = str(source())
+        except (RuntimeError, OSError):
+            continue
+        if home:
+            variants.update({home, home.replace("\\", "/"), home.replace("/", "\\")})
+    return sorted(variants)
 
 
 def redact_text(text: str) -> str:
@@ -59,10 +71,7 @@ def redact_value(value: Any, *, key: str = "") -> Any:
     """Recursively redact a JSON-like value."""
 
     if isinstance(value, Mapping):
-        return {
-            str(k): redact_value(v, key=str(k))
-            for k, v in value.items()
-        }
+        return {str(k): redact_value(v, key=str(k)) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact_value(item, key=key) for item in value]
     if isinstance(value, str):
@@ -84,7 +93,9 @@ def scrub_home(text: str) -> str:
 
 
 def _clean(value: Any) -> Any:
-    return redact_value(scrub_home(sanitize_unicode(str(value))) if isinstance(value, str) else value)
+    return redact_value(
+        scrub_home(sanitize_unicode(str(value))) if isinstance(value, str) else value
+    )
 
 
 def _environment_summary() -> dict[str, str]:

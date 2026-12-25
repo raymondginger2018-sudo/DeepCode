@@ -25,53 +25,29 @@ from .app_common import (
     logger,
 )
 
-import argparse
 import asyncio
-import concurrent.futures
 import json
-import logging
 import os
 import signal
 import subprocess
 import sys
-import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from rich.cells import cell_len
-from rich.console import Console
 from rich.markup import escape
-from cli.config_errors import format_config_error
-from cli.execution_options import (
-    add_access_preset_argument,
-    add_additional_directory_argument,
-    add_reasoning_effort_argument,
-    add_workspace_trust_argument,
-    parse_access_preset,
+from cli.tui import (
+    approval_view,
+    commands,
+    custom_commands,
+    management,
+    mcp_view,
+    theme,
 )
-from cli.project_trust import (
-    open_workspace_project,
-    require_project_trusted,
-    set_project_trusted,
-)
-from cli.thread_client import ThreadClient
-from cli.tui import approval_view, commands, custom_commands, management, mcp_view, theme
-from cli.tui.goal_controller import TuiGoalController
-from cli.tui.input import InputInterrupted, InputReader, expand_file_refs
-from cli.tui.renderer import EventRenderer
-from cli.tui.session_bridge import SessionBridge
-from cli.tui.text import compact_count, effort_label, fit_head
+from cli.tui.input import InputInterrupted, expand_file_refs
+from cli.tui.text import effort_label
 from core.application.errors import ApplicationError
-from core.config import ConfigError
 from core.domain.approval import ApprovalStatus
 from core.domain.event import DomainEvent
-from core.domain.execution_security import ExecutionAccessPreset
-from core.domain.message_provenance import GoalPrompt, goal_prompt
-from core.domain.project import Project, TrustState
-from core.file_lock import FileLease
-from core.providers.catalog import context_window_for
-from core.providers.reasoning import normalize_reasoning_effort
-from core.sessions.transcript import is_compaction_checkpoint, is_context_note
 
 
 class TuiAppOps:
@@ -88,7 +64,6 @@ class TuiAppOps:
                 f"{result.resource_count} resources, {result.prompt_count} prompts"
             )
         return f"{name}: {result.error or 'connection failed'}"
-
 
     async def show_mcp_status(self) -> str | None:
         """Interactive ``/mcp``: the status list over a fresh inventory.
@@ -109,7 +84,6 @@ class TuiAppOps:
             reloader=self._mcp_rows,
         ).run()
         return None
-
 
     async def manage_mcp(self, args: str) -> str | None:
         action, _, target = args.strip().partition(" ")
@@ -275,18 +249,15 @@ class TuiAppOps:
         except (ApplicationError, OSError, ValueError) as exc:
             return f"MCP error: {exc}"
 
-
     async def run_goal_command(self, args: str) -> str:
         result = await self.goal_controller.execute(args)
         if result.refresh_session:
             await self._reload_current_session()
         return result.message
 
-
     async def _reload_current_session(self) -> None:
         await asyncio.to_thread(self.thread_client.refresh_thread)
         self._sync_thread_state()
-
 
     async def refresh_execution_state(self) -> str | None:
         """Re-read this Session's model and access before showing them.
@@ -302,7 +273,6 @@ class TuiAppOps:
             return f"Could not read the current settings: {_error_text(exc)}"
         return None
 
-
     async def reconnect_service(self) -> str:
         if self.thread_client.runtime_mode != "service":
             return "This connection does not support reconnection."
@@ -312,16 +282,13 @@ class TuiAppOps:
         except (RuntimeError, OSError) as exc:
             return f"Reconnect failed: {exc}"
 
-
     def request_exit(self) -> None:
         self._exit_requested = True
-
 
     async def run_turn(self, text: str) -> None:
         self.thread_client.set_event_loop(asyncio.get_running_loop())
         self.send_turn(text)
         await self.thread_client.wait_until_idle()
-
 
     def send_turn(self, text: str) -> str:
         """Deliver one user message; the returned status is what the REPL
@@ -357,7 +324,6 @@ class TuiAppOps:
         )
         return f"Steered the active Turn.{suffix}"
 
-
     def queue_turn(self, text: str) -> str:
         # Read busyness BEFORE enqueueing: an idle Session starts the
         # queued Turn immediately, and claiming it will "run after the
@@ -373,14 +339,12 @@ class TuiAppOps:
             "Queued — runs after the active Turn." if busy else "Queued — starting now."
         )
 
-
     def stop_turn(self) -> str:
         try:
             result = self.thread_client.interrupt()
         except (RuntimeError, OSError) as exc:  # ApplicationError included
             return f"Could not stop the Turn: {_error_text(exc)}"
         return self._settle_interrupt(result)
-
 
     async def stop_turn_async(self) -> str:
         """Interrupt without blocking rendering while the service waits."""
@@ -392,7 +356,6 @@ class TuiAppOps:
         except (RuntimeError, OSError) as exc:  # ApplicationError included
             return f"Could not stop the Turn: {_error_text(exc)}"
         return self._settle_interrupt(result)
-
 
     def _settle_interrupt(self, result) -> str:
         if result is None:
@@ -406,7 +369,6 @@ class TuiAppOps:
         if turn.status.is_terminal:
             self.renderer.settle_turn()
         return "Interrupted the Turn." if accepted else "The Turn had already stopped."
-
 
     def _respond_to_pending_approval(self, text: str) -> str | None:
         decision = _APPROVAL_ANSWERS.get(text.strip().casefold())
@@ -436,7 +398,6 @@ class TuiAppOps:
         self.renderer.approval_resolved(approval.id)
         return approval_view.outcome_text(resolved.status.value, shown)
 
-
     def _hold_for_pending_approval(self, text: str) -> str | None:
         """Keep a message typed while an approval waits out of the Turn.
 
@@ -457,7 +418,6 @@ class TuiAppOps:
             "Your message was not sent; it is back in the prompt."
         )
 
-
     def _on_approval_resolved(self, approval) -> None:
         if not isinstance(approval, dict) or not isinstance(approval.get("id"), str):
             return
@@ -477,7 +437,6 @@ class TuiAppOps:
             highlight=False,
         )
 
-
     def _print_status(self, status: str) -> None:
         # escape(): statuses carry user data (paths, titles) that must never be
         # parsed as rich markup. soft_wrap: long paths must not hard-wrap.
@@ -486,7 +445,6 @@ class TuiAppOps:
             soft_wrap=True,
             highlight=False,
         )
-
 
     def _on_domain_event(self, event: DomainEvent) -> None:
         if self.thread_client.runtime_mode == "service" and event.type.startswith(
@@ -544,7 +502,6 @@ class TuiAppOps:
             highlight=False,
         )
 
-
     def _on_turn_event(self, event: DomainEvent) -> None:
         """Tell the status line which of this Session's Turns wait or run."""
         turn = event.payload.get("turn")
@@ -576,7 +533,6 @@ class TuiAppOps:
                 self._bell_armed = False
                 self._ring_completion(started, status=status)
 
-
     def _explain_queue(self) -> None:
         """Find out what a queued Turn waits for, while it waits."""
         if self.thread_client.runtime_mode != "service":
@@ -599,7 +555,6 @@ class TuiAppOps:
             self._queue_probe_task = asyncio.get_running_loop().create_task(probe())
         except RuntimeError:  # no running loop (tests driving the app directly)
             self._queue_probe_task = None
-
 
     def _ring_completion(
         self,
@@ -628,7 +583,6 @@ class TuiAppOps:
         if body:
             context["BODY"] = body
         self._launch_notify(context)
-
 
     def _notify_setting(self) -> str:
         """``notify`` command: env NOTIFY, then trusted project, then user.
@@ -677,7 +631,6 @@ class TuiAppOps:
         self._notify_cache_key = cache_key
         return value
 
-
     def _launch_notify(self, context: dict[str, str]) -> None:
         script = self._notify_setting()
         if not script:
@@ -694,16 +647,15 @@ class TuiAppOps:
             "stdout": subprocess.DEVNULL,
             "stderr": subprocess.DEVNULL,
         }
-        if os.name == "nt":
-            # A detached hook must never flash a console window.
-            options["creationflags"] = subprocess.CREATE_NO_WINDOW
-        else:
+        if os.name != "nt":
             options["start_new_session"] = True
+        from core.agent_runtime.processes import hidden_console_kwargs
+
         try:
-            subprocess.Popen(script, **options)
+            # A detached hook must never flash a console window.
+            subprocess.Popen(script, **options, **hidden_console_kwargs())
         except (OSError, ValueError):
             pass
-
 
     def _start_background_poll(self) -> None:
         if getattr(self, "_background_poll_task", None) is not None:
@@ -720,7 +672,6 @@ class TuiAppOps:
                 await asyncio.sleep(_BACKGROUND_POLL_SECONDS)
 
         self._background_poll_task = asyncio.create_task(poll())
-
 
     async def _poll_background_shells(self) -> None:
         """Announce a running → exited edge for shells that outlived a Turn."""
@@ -739,7 +690,6 @@ class TuiAppOps:
                 body=f"Background shell finished: {command}",
                 title="DEEPCODE background shell",
             )
-
 
     def _queue_reason(self) -> str | None:
         """What holds this Session's queued Turn, from the service's state.
@@ -772,7 +722,6 @@ class TuiAppOps:
         if running:
             return f"waiting for a free slot ({running} running)"
         return None
-
 
     def _banner(self) -> None:
         """Borderless startup banner (the dsh rule: no box, one leading
@@ -821,7 +770,6 @@ class TuiAppOps:
         )
         self.console.print()
 
-
     def _uses_builtin_default_model(self) -> bool:
         """Whether nothing chose the model: DeepCode fell back to its own."""
         try:
@@ -837,7 +785,6 @@ class TuiAppOps:
             and "model" not in config.agents.defaults.model_fields_set
             and not (phase is not None and phase.model)
         )
-
 
     def _setup_problem(self) -> list[str]:
         """What keeps the first message from working, and the fix, if anything.
@@ -900,7 +847,6 @@ class TuiAppOps:
             )
         return lines
 
-
     def _print_setup_problem(self) -> None:
         lines = self._setup_problem()
         if not lines:
@@ -913,7 +859,6 @@ class TuiAppOps:
         for line in lines[1:]:
             self.console.print(f"  {escape(line)}", soft_wrap=True, highlight=False)
         self.console.print()
-
 
     def _print_exit_note(self) -> None:
         """Say what happens to a Turn that is still running on exit.
@@ -942,7 +887,6 @@ class TuiAppOps:
             highlight=False,
         )
 
-
     async def _run_line(self, text: str) -> None:
         """Run one line as a task that Ctrl-C cancels without ending the TUI.
 
@@ -964,7 +908,6 @@ class TuiAppOps:
             )
         finally:
             restore()
-
 
     def _route_sigint_to(self, task: asyncio.Task) -> Callable[[], None]:
         if not self.reader.interactive:
@@ -989,7 +932,6 @@ class TuiAppOps:
                     pass
 
         return restore
-
 
     async def _handle_line(self, text: str) -> None:
         # A leading "#" is ordinary prompt text (issue titles, headings); it is
@@ -1031,7 +973,6 @@ class TuiAppOps:
             # waiting would make a piped run stand guard over the
             # other process's work.
             await self.thread_client.wait_until_idle()
-
 
     async def repl(self) -> int:
         loop = asyncio.get_running_loop()

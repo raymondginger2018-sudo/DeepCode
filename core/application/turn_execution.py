@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import sys
 from dataclasses import replace
 from typing import Any
 
@@ -66,6 +67,13 @@ from core.application.turn_types import (
     _client_surface_value,
     logger,
 )
+
+
+def _finish_retry_delays() -> tuple[float, ...]:
+    """The live retry schedule, honoring callers that patch the public module."""
+    module = sys.modules.get("core.application.turn_service")
+    value = getattr(module, "_FINISH_RETRY_DELAYS_S", None)
+    return value if isinstance(value, tuple) else _FINISH_RETRY_DELAYS_S
 
 
 class TurnExecutionMixin:
@@ -438,7 +446,7 @@ class TurnExecutionMixin:
         write is tried again as it was; any other error would come back on
         every attempt, so after one the Turn is finished as failed instead.
         """
-        delays = iter(_FINISH_RETRY_DELAYS_S)
+        delays = iter(_finish_retry_delays())
         delay = 0.0
         while True:
             try:

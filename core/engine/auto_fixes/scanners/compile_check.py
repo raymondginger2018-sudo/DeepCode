@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Optional
 
 from core.engine.auto_fixes.scanners import BaseScanner, Issue, ScanResult
+from core.agent_runtime.processes import hidden_console_kwargs
 
 
 class PythonCompileScanner(BaseScanner):
@@ -107,6 +108,7 @@ class JSCompileScanner(BaseScanner):
                     capture_output=True,
                     text=True,
                     timeout=10,
+                    **hidden_console_kwargs(),
                 )
                 if cp.returncode != 0:
                     stderr = cp.stderr.strip()

@@ -34,6 +34,12 @@ from workflows.code_implementation_workflow import (  # noqa: E402
 PLANNED_FILES = ["src/foo.py", "src/bar.py"]
 
 
+@pytest.fixture(autouse=True)
+def _workflow_provider_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Workflow construction resolves the repository config for default models.
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-placeholder")
+
+
 class FakeMcpTool(Tool):
     """Registry tool that mimics an MCP-wrapped server tool."""
 

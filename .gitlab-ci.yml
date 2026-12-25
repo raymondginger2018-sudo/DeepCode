@@ -1,0 +1,82 @@
+stages:
+  - lint
+  - test
+  - build
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+    - when: never
+
+default:
+  image: python:3.12-slim-bookworm
+  interruptible: true
+
+variables:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PRE_COMMIT_HOME: "$CI_PROJECT_DIR/.cache/pre-commit"
+
+.cache:
+  cache:
+    key:
+      files:
+        - scripts/ci/requirements.lock
+    paths:
+      - .cache/pip
+      - .cache/pre-commit
+
+lint:
+  extends: .cache
+  stage: lint
+  timeout: 20m
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends git
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - python -m pip install -c scripts/ci/requirements.lock pre-commit
+  script:
+    - pre-commit run --all-files --show-diff-on-failure
+
+test:
+  extends: .cache
+  stage: test
+  timeout: 45m
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends git
+    - python -m pip install -r scripts/ci/requirements.lock
+    - python -m pip install --no-deps --no-build-isolation -e ".[test]"
+  script:
+    - python -m pip check
+    - python -m pytest -v --durations=10 --junitxml=test-results/python.xml
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - test-results/
+    reports:
+      junit: test-results/python.xml
+
+build-image:
+  stage: build
+  image: docker:27
+  services:
+    - docker:27-dind
+  timeout: 30m
+  variables:
+    DOCKER_HOST: "tcp://docker:2376"
+    DOCKER_TLS_CERTDIR: "/certs"
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: "/certs/client"
+    DOCKER_BUILDKIT: "1"
+  before_script:
+    - docker info
+  script:
+    - IMAGE="deepcode:${CI_COMMIT_SHA}"
+    - docker build --pull --file docker/Dockerfile --tag "$IMAGE" .
+    - docker run --rm "$IMAGE" python -m app_server --verify-runtime

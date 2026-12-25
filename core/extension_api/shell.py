@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
+from core.agent_runtime.processes import hidden_console_kwargs
 
 
 class StderrBehavior(StrEnum):
@@ -145,6 +146,7 @@ class ShellExecutor:
             text=True,
             encoding="utf-8",
             errors="replace",
+            **hidden_console_kwargs(),
         )
         timed_out = False
         try:

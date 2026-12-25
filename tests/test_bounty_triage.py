@@ -43,7 +43,9 @@ def _finding(**overrides):
 
 def test_hard_exclusions_filter_common_noise(tmp_path: Path) -> None:
     rules = HardExclusionRules()
-    (tmp_path / "gen.py").write_text("# @generated - do not edit\nx = 1\n", encoding="utf-8")
+    (tmp_path / "gen.py").write_text(
+        "# @generated - do not edit\nx = 1\n", encoding="utf-8"
+    )
     (tmp_path / "real.py").write_text("print('ok')\n", encoding="utf-8")
 
     cases = [
@@ -51,17 +53,26 @@ def test_hard_exclusions_filter_common_noise(tmp_path: Path) -> None:
         (_finding(file="static/app.min.js"), "minified_or_generated_artifact"),
         (_finding(file="node_modules/pkg/index.js"), "vendored_or_build_output"),
         (_finding(file="README.md"), "documentation"),
-        (_finding(message="Hardcoded example API key AKIAIOSFODNN7EXAMPLE"), "placeholder_credential"),
+        (
+            _finding(message="Hardcoded example API key AKIAIOSFODNN7EXAMPLE"),
+            "placeholder_credential",
+        ),
         (_finding(title="Denial of service via unbounded regex"), "denial_of_service"),
         (_finding(title="Open redirect in login"), "open_redirect"),
-        (_finding(title="Theoretical SQL injection best-practice issue"), "theoretical_or_best_practice"),
+        (
+            _finding(title="Theoretical SQL injection best-practice issue"),
+            "theoretical_or_best_practice",
+        ),
         (_finding(message="only in tests"), "test_mock_only"),
     ]
     for finding, expected_rule in cases:
         match = rules.check(finding)
         assert match is not None and match.rule == expected_rule, (finding, match)
 
-    assert rules.check(_finding(file="gen.py"), repo_root=tmp_path).rule == "generated_header"
+    assert (
+        rules.check(_finding(file="gen.py"), repo_root=tmp_path).rule
+        == "generated_header"
+    )
     assert rules.check(_finding(file="real.py"), repo_root=tmp_path) is None
     assert rules.check(_finding()) is None
 
@@ -86,7 +97,9 @@ def test_rule_family_and_signature_dedup_keep_strongest() -> None:
     assert rule_family({"title": "SQL Injection!"}) == "sql-injection"
 
     weak = _finding(severity="low", title="eval")
-    strong = _finding(severity="critical", title="eval with command input", tool="bandit")
+    strong = _finding(
+        severity="critical", title="eval with command input", tool="bandit"
+    )
     other = _finding(rule_id="B602", file="app/run.py", line=7)
 
     unique, duplicates = deduplicate_findings([weak, strong, other])
@@ -105,10 +118,18 @@ def test_judge_new_better_skip_and_fail_open_new() -> None:
     existing = _finding(severity="medium", confidence=85)
     base = _finding(severity="medium", confidence=85)
 
-    assert judge_finding(_finding(file="other.py"), [existing]).verdict is JudgeVerdict.NEW
-    assert judge_finding(_finding(severity="high"), [existing]).verdict is JudgeVerdict.DUP_BETTER
+    assert (
+        judge_finding(_finding(file="other.py"), [existing]).verdict is JudgeVerdict.NEW
+    )
+    assert (
+        judge_finding(_finding(severity="high"), [existing]).verdict
+        is JudgeVerdict.DUP_BETTER
+    )
     assert judge_finding(base, [existing]).verdict is JudgeVerdict.DUP_SKIP
-    assert judge_finding(_finding(severity="low"), [existing]).verdict is JudgeVerdict.DUP_SKIP
+    assert (
+        judge_finding(_finding(severity="low"), [existing]).verdict
+        is JudgeVerdict.DUP_SKIP
+    )
 
     def broken(_finding):
         raise RuntimeError("boom")
@@ -130,7 +151,9 @@ def _init_repo(path: Path) -> None:
         subprocess.run(cmd, cwd=path, check=True, capture_output=True, text=True)
     (path / "changed.py").write_text("x = 1\n", encoding="utf-8")
     (path / "same.py").write_text("y = 2\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "add", "."], cwd=path, check=True, capture_output=True, text=True
+    )
     subprocess.run(
         ["git", "commit", "-q", "-m", "base"],
         cwd=path,
@@ -139,7 +162,9 @@ def _init_repo(path: Path) -> None:
         text=True,
     )
     (path / "changed.py").write_text("x = 2\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(
+        ["git", "add", "."], cwd=path, check=True, capture_output=True, text=True
+    )
     subprocess.run(
         ["git", "commit", "-q", "-m", "touch changed"],
         cwd=path,
@@ -205,7 +230,9 @@ def test_triage_findings_pipeline_counts_and_existing_judge() -> None:
     assert "DUP_BETTER" in verdicts
 
 
-def test_sast_scan_main_applies_triage_and_can_disable(tmp_path: Path, capsys, monkeypatch) -> None:
+def test_sast_scan_main_applies_triage_and_can_disable(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
     spec = importlib.util.spec_from_file_location(
         "bounty_sast_scan_triage_test", ROOT / "bounty" / "tools" / "sast_scan.py"
     )
@@ -235,18 +262,30 @@ def test_sast_scan_main_applies_triage_and_can_disable(tmp_path: Path, capsys, m
     target = tmp_path / "target"
     target.mkdir()
 
-    rc = module.main([str(target), "--only", "bandit", "--out", str(tmp_path / "out1"), "--json"])
+    rc = module.main(
+        [str(target), "--only", "bandit", "--out", str(tmp_path / "out1"), "--json"]
+    )
     assert rc == 0
     report = json.loads(capsys.readouterr().out)
     assert report["triage"]["raw"] == 4
     assert report["triage"]["kept"] == 1
     assert report["triage"]["excluded"] == 2
     assert report["triage"]["duplicates"] == 1
-    saved = json.loads((tmp_path / "out1" / "sast_findings.json").read_text(encoding="utf-8"))
+    saved = json.loads(
+        (tmp_path / "out1" / "sast_findings.json").read_text(encoding="utf-8")
+    )
     assert saved["triage"]["kept"] == 1
 
     rc = module.main(
-        [str(target), "--only", "bandit", "--out", str(tmp_path / "out2"), "--json", "--no-triage"]
+        [
+            str(target),
+            "--only",
+            "bandit",
+            "--out",
+            str(tmp_path / "out2"),
+            "--json",
+            "--no-triage",
+        ]
     )
     assert rc == 0
     raw_report = json.loads(capsys.readouterr().out)
@@ -270,12 +309,9 @@ def test_mcp_imports_run_triage_by_default() -> None:
     import sys
 
     root = Path(__file__).resolve().parents[1]
-    mcp_dir = str(root / "deepcode_security" / "mcp_servers")
-    if mcp_dir not in sys.path:
-        sys.path.insert(0, mcp_dir)
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
-    bm = importlib.import_module("bounty_mcp")
+    bm = importlib.import_module("deepcode_security.mcp_servers.bounty_mcp")
     doc = {
         "version": "2.1.0",
         "runs": [
@@ -318,10 +354,22 @@ def test_mcp_imports_run_triage_by_default() -> None:
     raw = json.loads(bm.bounty_import_sarif(json.dumps(doc), triage=False))
     assert raw["count"] == 2 and "triage" not in raw
 
-    payload = json.dumps([
-        {"title": "real xss", "severity": "high", "file_path": "app/views.py", "line": 3},
-        {"title": "open redirect", "severity": "medium", "file_path": "app/login.py", "line": 4},
-    ])
+    payload = json.dumps(
+        [
+            {
+                "title": "real xss",
+                "severity": "high",
+                "file_path": "app/views.py",
+                "line": 3,
+            },
+            {
+                "title": "open redirect",
+                "severity": "medium",
+                "file_path": "app/login.py",
+                "line": 4,
+            },
+        ]
+    )
     imported = json.loads(bm.bounty_import_findings(payload, source="nuclei"))
     assert imported["ok"] and imported["raw_count"] == 2 and imported["count"] == 1
     assert imported["accepted"][0]["title"] == "real xss"

@@ -40,9 +40,111 @@ per-user toolchain must have it installed machine-wide or named through
 from __future__ import annotations
 
 try:
-    from .sandbox_user_common import FIREWALL_GROUP, USER_PATH_ENV, _ERROR_INSUFFICIENT_BUFFER, _KEEP_ENV, _OI_CI_MODIFY, _PASS_THROUGH_ENV, _PROXY_ENV, _TOKEN_USER, _free, _legacy_state_details, _network_mode, acl_has_deny, acl_has_grant, acl_has_low_integrity, acl_output, credential_acl_hardened, credential_path, io_dir, io_dir_acl_hardened, is_windows, job_limit_settings, read_state, sandbox_username, valid_sid, DEFAULT_JOB_CPU_SECONDS, DEFAULT_JOB_MEMORY_MB, DEFAULT_JOB_PROCESSES, DEFAULT_USERNAME, JOB_CPU_SECONDS_ENV, JOB_MEMORY_MB_ENV, JOB_PROCESS_LIMIT_ENV, USERNAME_ENV, _CREDENTIAL_FILE, _IO_DIR_NAME, _SID_AND_ATTRIBUTES, _SID_PATTERN, _STATE_FILE, _local_app_data, _validate_state_shape, acl_line_matches_principal, legacy_state_path, program_data_dir, state_dir, state_path, _STATE_DIR_NAME, _is_within, valid_grant_path, valid_sandbox_account_name, valid_username, _USERNAME_PATTERN
+    from .sandbox_user_common import (
+        FIREWALL_GROUP,
+        USER_PATH_ENV,
+        _ERROR_INSUFFICIENT_BUFFER,
+        _KEEP_ENV,
+        _OI_CI_MODIFY,
+        _PASS_THROUGH_ENV,
+        _PROXY_ENV,
+        _TOKEN_USER,
+        _free,
+        _legacy_state_details,
+        _network_mode,
+        acl_has_deny,
+        acl_has_grant,
+        acl_has_low_integrity,
+        acl_output,
+        credential_acl_hardened,
+        credential_path,
+        io_dir,
+        io_dir_acl_hardened,
+        is_windows,
+        job_limit_settings,
+        read_state,
+        sandbox_username,
+        valid_sid,
+        DEFAULT_JOB_CPU_SECONDS,
+        DEFAULT_JOB_MEMORY_MB,
+        DEFAULT_JOB_PROCESSES,
+        DEFAULT_USERNAME,
+        JOB_CPU_SECONDS_ENV,
+        JOB_MEMORY_MB_ENV,
+        JOB_PROCESS_LIMIT_ENV,
+        USERNAME_ENV,
+        _CREDENTIAL_FILE,
+        _IO_DIR_NAME,
+        _SID_AND_ATTRIBUTES,
+        _SID_PATTERN,
+        _STATE_FILE,
+        _local_app_data,
+        _validate_state_shape,
+        acl_line_matches_principal,
+        legacy_state_path,
+        program_data_dir,
+        state_dir,
+        state_path,
+        _STATE_DIR_NAME,
+        _is_within,
+        valid_grant_path,
+        valid_sandbox_account_name,
+        valid_username,
+        _USERNAME_PATTERN,
+    )
 except ImportError:  # script execution via windows_sandbox_user
-    from sandbox_user_common import FIREWALL_GROUP, USER_PATH_ENV, _ERROR_INSUFFICIENT_BUFFER, _KEEP_ENV, _OI_CI_MODIFY, _PASS_THROUGH_ENV, _PROXY_ENV, _TOKEN_USER, _free, _legacy_state_details, _network_mode, acl_has_deny, acl_has_grant, acl_has_low_integrity, acl_output, credential_acl_hardened, credential_path, io_dir, io_dir_acl_hardened, is_windows, job_limit_settings, read_state, sandbox_username, valid_sid, DEFAULT_JOB_CPU_SECONDS, DEFAULT_JOB_MEMORY_MB, DEFAULT_JOB_PROCESSES, DEFAULT_USERNAME, JOB_CPU_SECONDS_ENV, JOB_MEMORY_MB_ENV, JOB_PROCESS_LIMIT_ENV, USERNAME_ENV, _CREDENTIAL_FILE, _IO_DIR_NAME, _SID_AND_ATTRIBUTES, _SID_PATTERN, _STATE_FILE, _local_app_data, _validate_state_shape, acl_line_matches_principal, legacy_state_path, program_data_dir, state_dir, state_path, _STATE_DIR_NAME, _is_within, valid_grant_path, valid_sandbox_account_name, valid_username, _USERNAME_PATTERN
+    from sandbox_user_common import (
+        FIREWALL_GROUP,
+        USER_PATH_ENV,
+        _ERROR_INSUFFICIENT_BUFFER,
+        _KEEP_ENV,
+        _OI_CI_MODIFY,
+        _PASS_THROUGH_ENV,
+        _PROXY_ENV,
+        _TOKEN_USER,
+        _free,
+        _legacy_state_details,
+        _network_mode,
+        acl_has_deny,
+        acl_has_grant,
+        acl_has_low_integrity,
+        acl_output,
+        credential_acl_hardened,
+        credential_path,
+        io_dir,
+        io_dir_acl_hardened,
+        is_windows,
+        job_limit_settings,
+        read_state,
+        sandbox_username,
+        valid_sid,
+        DEFAULT_JOB_CPU_SECONDS,
+        DEFAULT_JOB_MEMORY_MB,
+        DEFAULT_JOB_PROCESSES,
+        DEFAULT_USERNAME,
+        JOB_CPU_SECONDS_ENV,
+        JOB_MEMORY_MB_ENV,
+        JOB_PROCESS_LIMIT_ENV,
+        USERNAME_ENV,
+        _CREDENTIAL_FILE,
+        _IO_DIR_NAME,
+        _SID_AND_ATTRIBUTES,
+        _SID_PATTERN,
+        _STATE_FILE,
+        _local_app_data,
+        _validate_state_shape,
+        acl_line_matches_principal,
+        legacy_state_path,
+        program_data_dir,
+        state_dir,
+        state_path,
+        _STATE_DIR_NAME,
+        _is_within,
+        valid_grant_path,
+        valid_sandbox_account_name,
+        valid_username,
+        _USERNAME_PATTERN,
+    )
 
 
 import base64
@@ -62,7 +164,6 @@ from typing import Any
 #: typing the name from memory should not have to match punctuation.
 BACKEND_NAME = "sandbox-user"
 BACKEND_ALIASES = frozenset({"sandbox-user", "sandbox_user", "sandboxuser", "user"})
-
 
 
 STATE_VERSION = 3
@@ -96,24 +197,8 @@ class _DATA_BLOB(ctypes.Structure):
     ]
 
 
-
-
-
-
 def config_dir() -> Path:
     return _local_app_data()
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def read_only_bash_dir() -> Path:
@@ -129,17 +214,9 @@ def read_only_bash_dir() -> Path:
     return program_data_dir() / _READ_ONLY_BASH_DIR_NAME
 
 
-
-
 def default_profile_path(username: str | None = None) -> Path:
     name = username or sandbox_username()
     return Path(os.environ.get("SystemDrive", "C:") + "\\Users") / name
-
-
-
-
-
-
 
 
 def new_capability_sid() -> str:
@@ -190,8 +267,6 @@ def restricted_token_sids(
 
 
 # ── DPAPI ───────────────────────────────────────────────────────────────
-
-
 
 
 def _crypt32():
@@ -310,10 +385,6 @@ def read_credential() -> dict[str, str] | None:
 # ── State ───────────────────────────────────────────────────────────────
 
 
-
-
-
-
 def safe_rmtree_path(path: str | Path) -> bool:
     """Only the known ProgramData subtrees may be recursively removed."""
 
@@ -330,11 +401,7 @@ def safe_rmtree_path(path: str | Path) -> bool:
     return candidate in allowed and candidate != base and _is_within(candidate, base)
 
 
-
-
-def validate_uninstall_state(
-    state: object, *, lookup=None
-) -> dict[str, Any]:
+def validate_uninstall_state(state: object, *, lookup=None) -> dict[str, Any]:
     """Validate a state record before elevated uninstall acts on it.
 
     Checks the account name naming convention, the SID format, that the SID is
@@ -363,7 +430,13 @@ def validate_uninstall_state(
         raise ValueError("state SID does not match the local account's SID")
 
     result: dict[str, Any] = {"username": username, "sid": sid}
-    for key in ("workspaces", "worktree_roots", "runtime_roots", "pnpm_store_roots", "protected_paths"):
+    for key in (
+        "workspaces",
+        "worktree_roots",
+        "runtime_roots",
+        "pnpm_store_roots",
+        "protected_paths",
+    ):
         value = state.get(key)
         if value is None:
             items: list[str] = []
@@ -417,12 +490,16 @@ def protect_state_location() -> tuple[bool, str]:
             ],
             capture_output=True,
             timeout=60,
-        stdin=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"{type(exc).__name__}: {exc}"
-    text = ((proc.stdout or b"") + (proc.stderr or b"")).decode(
-        "utf-8", errors="replace"
-    ).strip()
+    text = (
+        ((proc.stdout or b"") + (proc.stderr or b""))
+        .decode("utf-8", errors="replace")
+        .strip()
+    )
     return proc.returncode == 0, text
 
 
@@ -458,15 +535,17 @@ def protect_credential_location() -> tuple[bool, str]:
             credential_acl_command(str(path), host_sid),
             capture_output=True,
             timeout=60,
-        stdin=subprocess.DEVNULL)
+            stdin=subprocess.DEVNULL,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
+        )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, f"{type(exc).__name__}: {exc}"
-    text = ((proc.stdout or b"") + (proc.stderr or b"")).decode(
-        "mbcs", errors="replace"
-    ).strip()
+    text = (
+        ((proc.stdout or b"") + (proc.stderr or b""))
+        .decode("mbcs", errors="replace")
+        .strip()
+    )
     return proc.returncode == 0, text
-
-
 
 
 def write_state(state: dict[str, Any]) -> Path:
@@ -511,9 +590,9 @@ def sandbox_user_status() -> dict[str, Any]:
     canonical_exists, legacy_exists, legacy_diverged = _legacy_state_details()
     state_sid = (state or {}).get("sid")
     status: dict[str, Any] = {
-        "backend_requested": os.environ.get(
-            "DEEPCODE_SANDBOX_BACKEND", ""
-        ).strip().lower()
+        "backend_requested": os.environ.get("DEEPCODE_SANDBOX_BACKEND", "")
+        .strip()
+        .lower()
         in BACKEND_ALIASES,
         "username": username,
         "state_present": state is not None,
@@ -521,7 +600,9 @@ def sandbox_user_status() -> dict[str, Any]:
         "legacy_state_present": legacy_exists,
         "legacy_state_diverged": legacy_diverged,
         "state_source": (
-            "canonical" if canonical_exists else ("legacy" if state is not None else None)
+            "canonical"
+            if canonical_exists
+            else ("legacy" if state is not None else None)
         ),
         "credential_present": credential_path().is_file(),
         "ready": False,
@@ -582,15 +663,7 @@ def sandbox_user_status() -> dict[str, Any]:
 # -- Sandbox hardening helpers ------------------------------------------
 
 
-
-
-
-
-
-
-def io_dir_acl_command(
-    path: str, host_sid: str, sandbox_sid: str
-) -> list[str]:
+def io_dir_acl_command(path: str, host_sid: str, sandbox_sid: str) -> list[str]:
     """Replace inherited ACLs on the shared IO dir with a minimal allow list.
 
     The relay runs with the sandbox account's normal token and writes the spec,
@@ -622,9 +695,7 @@ def protected_path_deny_command(path: str, sid: str) -> list[str]:
     """
 
     perms = (
-        "(OI)(CI)(WD,AD,WEA,WA,DC,DE)"
-        if Path(path).is_dir()
-        else "(WD,AD,WEA,WA,DE)"
+        "(OI)(CI)(WD,AD,WEA,WA,DC,DE)" if Path(path).is_dir() else "(WD,AD,WEA,WA,DE)"
     )
     return ["icacls", str(path), "/deny", f"*{sid}:{perms}"]
 
@@ -633,52 +704,10 @@ def protected_path_remove_command(path: str, sid: str) -> list[str]:
     return ["icacls", str(path), "/remove:d", f"*{sid}"]
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ── Account helpers ─────────────────────────────────────────────────────
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ── Environment ─────────────────────────────────────────────────────────
-
-
-
-
-
-
-
-
-
-
 
 
 __all__ = [
@@ -749,6 +778,32 @@ __all__ = [
 
 
 try:
-    from .sandbox_user_part import firewall_rule_present, sandbox_user_diagnostics, lookup_sid, workspace_grant_command, workspace_read_grant_command, grant_remove_command, current_user_sid, _machine_path, build_env, extend_path_with_interpreter, encode_environment_block, spec_paths
+    from .sandbox_user_part import (
+        firewall_rule_present,
+        sandbox_user_diagnostics,
+        lookup_sid,
+        workspace_grant_command,
+        workspace_read_grant_command,
+        grant_remove_command,
+        current_user_sid,
+        _machine_path,
+        build_env,
+        extend_path_with_interpreter,
+        encode_environment_block,
+        spec_paths,
+    )
 except ImportError:
-    from sandbox_user_part import firewall_rule_present, sandbox_user_diagnostics, lookup_sid, workspace_grant_command, workspace_read_grant_command, grant_remove_command, current_user_sid, _machine_path, build_env, extend_path_with_interpreter, encode_environment_block, spec_paths
+    from sandbox_user_part import (
+        firewall_rule_present,
+        sandbox_user_diagnostics,
+        lookup_sid,
+        workspace_grant_command,
+        workspace_read_grant_command,
+        grant_remove_command,
+        current_user_sid,
+        _machine_path,
+        build_env,
+        extend_path_with_interpreter,
+        encode_environment_block,
+        spec_paths,
+    )

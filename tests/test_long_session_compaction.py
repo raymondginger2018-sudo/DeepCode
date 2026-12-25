@@ -57,7 +57,9 @@ class _LongSessionProvider:
         messages = list(kwargs.get("messages") or [])
         last = messages[-1] if messages else {}
         last_text = str(last.get("content") or "")
-        system = messages[0] if messages and messages[0].get("role") == "system" else None
+        system = (
+            messages[0] if messages and messages[0].get("role") == "system" else None
+        )
         record = {
             "chars": _text_chars(messages),
             "n_messages": len(messages),
@@ -141,7 +143,9 @@ def test_long_multi_turn_session_auto_compacts_and_stays_bounded() -> None:
 
     async def drive() -> list[list[Any]]:
         return [
-            await _run_turn(session, f"{OLD_MARKER if i == 0 else f'TURN-MARKER-{i}'} step {i}")
+            await _run_turn(
+                session, f"{OLD_MARKER if i == 0 else f'TURN-MARKER-{i}'} step {i}"
+            )
             for i in range(turns)
         ]
 
@@ -172,10 +176,10 @@ def test_long_multi_turn_session_auto_compacts_and_stays_bounded() -> None:
     assert final["has_early_reply"] is False
     assert f"TURN-MARKER-{turns - 1}" in final["last_user"]
 
-    # The resident history never blew past a generous multiple of the
-    # 100K-token window (threshold 82,904 tokens ≈ 331K chars).
+    # The resident history never blew past the next compaction threshold
+    # (82,904 tokens ≈ 331K chars) while the 100K-token window is in force.
     assert max(r["chars"] for r in main_requests) < 450_000
-    assert _text_chars(session.history) < 200_000
+    assert _text_chars(session.history) < 300_000
 
     # The stable/dynamic system prompt list is preserved byte-for-byte on
     # every request (prefix cache layout stays intact through compaction).

@@ -33,6 +33,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional
 from enum import Enum
+from core.agent_runtime.processes import hidden_console_kwargs
 
 
 # ══════════════════════════════════════════════
@@ -136,6 +137,7 @@ class GitIntegration:
                 capture_output=True,
                 text=True,
                 timeout=5,
+                **hidden_console_kwargs(),
             )
             return result.stdout.strip() if result.returncode == 0 else None
         except (subprocess.TimeoutExpired, FileNotFoundError):
@@ -150,7 +152,12 @@ class GitIntegration:
             if path:
                 cmd.append(path)
             result = subprocess.run(
-                cmd, cwd=self.repo_path, capture_output=True, text=True, timeout=5
+                cmd,
+                cwd=self.repo_path,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                **hidden_console_kwargs(),
             )
             return result.stdout.strip()
         except (subprocess.TimeoutExpired, FileNotFoundError):
@@ -172,6 +179,7 @@ class GitIntegration:
                 capture_output=True,
                 text=True,
                 timeout=10,
+                **hidden_console_kwargs(),
             )
             commit = result.stdout.strip()
             if commit:
@@ -185,6 +193,7 @@ class GitIntegration:
                     cwd=self.repo_path,
                     capture_output=True,
                     timeout=5,
+                    **hidden_console_kwargs(),
                 )
             return commit or None
         except (subprocess.TimeoutExpired, FileNotFoundError):
@@ -209,6 +218,7 @@ class GitIntegration:
                 cwd=self.repo_path,
                 capture_output=True,
                 timeout=10,
+                **hidden_console_kwargs(),
             )
             # hard reset 到目标 commit
             result = subprocess.run(
@@ -217,6 +227,7 @@ class GitIntegration:
                 capture_output=True,
                 text=True,
                 timeout=30,
+                **hidden_console_kwargs(),
             )
             return result.returncode == 0
         except (subprocess.TimeoutExpired, FileNotFoundError):
@@ -233,6 +244,7 @@ class GitIntegration:
                     cwd=self.repo_path,
                     capture_output=True,
                     timeout=30,
+                    **hidden_console_kwargs(),
                 )
             else:
                 subprocess.run(
@@ -240,6 +252,7 @@ class GitIntegration:
                     cwd=self.repo_path,
                     capture_output=True,
                     timeout=30,
+                    **hidden_console_kwargs(),
                 )
             return True
         except (subprocess.TimeoutExpired, FileNotFoundError):
@@ -256,7 +269,12 @@ class GitIntegration:
             if path:
                 cmd.append(path)
             result = subprocess.run(
-                cmd, cwd=self.repo_path, capture_output=True, text=True, timeout=10
+                cmd,
+                cwd=self.repo_path,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                **hidden_console_kwargs(),
             )
             return result.stdout.strip()
         except (subprocess.TimeoutExpired, FileNotFoundError):
@@ -359,7 +377,6 @@ class RollbackManager:
         restore_point = self._restore_points.get(name)
         if not restore_point:
             # 尝试从磁盘加载
-            rp_path = os.path.join(self.storage_dir, f"{name}.json")
             for f in glob.glob(os.path.join(self.storage_dir, "*.json")):
                 try:
                     with open(f, "r", encoding="utf-8") as fp:
@@ -736,7 +753,6 @@ class SessionCheckpointer:
 
     def _append_index(self, entry: dict):
         """追加索引条目"""
-        index_path = self._index_path()
         index = self._load_index()
         index.append(entry)
         self._save_index(index)
