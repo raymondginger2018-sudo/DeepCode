@@ -100,7 +100,7 @@ def test_a_nested_git_repo_is_reported_and_not_counted(
 def test_harmony_next_is_no_longer_bloated_by_a_nested_checkout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Acceptance for P2-2 (2026-09-14): the 127 MB skill is now 55 MB, no .git."""
+    """Acceptance: harmony-next no longer exceeds the budget or carries a .git."""
     skill = ROOT / ".deepcode" / "skills" / "harmony-next"
     if not skill.is_dir():
         pytest.skip("harmony-next is a local-only skill")
@@ -113,6 +113,5 @@ def test_harmony_next_is_no_longer_bloated_by_a_nested_checkout(
         finding["path"]: finding for finding in AUDIT.audit_bloat([skill.parent])
     }
 
-    assert key in findings, "harmony-next still exceeds the 5 MiB budget"
-    assert findings[key]["nested_git"] == []
-    assert findings[key]["files"] < 5000
+    assert key not in findings, "harmony-next still exceeds the 5 MiB budget"
+    assert not (skill / ".git").exists()

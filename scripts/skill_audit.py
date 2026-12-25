@@ -671,10 +671,16 @@ def main() -> int:
     else:
         print(f"  [PASS] spec: no new MUST violations ({len(spec_known)} baselined)")
     warn_count = len(mirror_warns) + len(pin_warns) + len(bloat)
-    print(
-        f"  [{'FAIL' if strict else 'WARN'}] mirrors+pins+bloat: {warn_count} finding(s)"
-    )
-    print(f"  [WARN] spec SHOULD: {len(spec_warns)} oversize body/bodies")
+    if warn_count:
+        print(
+            f"  [{'FAIL' if strict else 'WARN'}] mirrors+pins+bloat: {warn_count} finding(s)"
+        )
+    else:
+        print("  [OK] mirrors+pins+bloat: 0 finding(s)")
+    if spec_warns:
+        print(f"  [WARN] spec SHOULD: {len(spec_warns)} oversize body/bodies")
+    else:
+        print("  [OK] spec SHOULD: 0 oversize body/bodies")
 
     if report_only:
         return 0
