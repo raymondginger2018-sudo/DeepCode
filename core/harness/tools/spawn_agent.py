@@ -8,16 +8,23 @@ Results are delivered through the parent's mailbox (injected into the next turn)
 
 Both tools share one :class:`~core.harness.agents.control.AgentControl`, created
 per top-level session. A spawned sub-agent is built without these tools, so
-delegation cannot recurse.
+delegation cannot recurse. A child spawned without an explicit ``tools``
+allowlist inherits the parent's tool face, so a restricted parent cannot grant
+its child a broader capability set.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from typing import Any
 
 from core.agent_runtime.tools.base import Tool, tool_parameters
-from core.harness.agents.control import AgentControl, AgentLimitError
+from core.harness.agents.control import (
+    NATIVE_BACKEND,
+    AgentControl,
+    AgentLimitError,
+)
+from core.harness.tools.shell import NEEDS_BASH
 
 
 def _parse_fork_turns(value: Any) -> str | int:
@@ -133,7 +140,8 @@ def _configured_mcp_names(workspace: str, project_trusted: bool) -> frozenset[st
                 "items": {"type": "string"},
                 "description": "Optional allowlist of tool names the "
                 'sub-agent may use (e.g. ["read_file", "grep"] for a '
-                "read-only reviewer). It can only narrow the standard set. "
+                "read-only reviewer). Defaults to this session's tool face; "
+                "it can only narrow that set, never widen it. "
                 "Native backend only.",
             },
             "output_schema": {
@@ -155,7 +163,7 @@ class SpawnAgentTool(Tool):
         self,
         control: AgentControl,
         *,
-        known_tools: tuple[str, ...] = (),
+        known_tools: tuple[str, ...] | Callable[[], Collection[str]] = (),
         known_tools_provider: Callable[[], Iterable[str]] | None = None,
         workspace: str | None = None,
     ):
@@ -168,10 +176,14 @@ class SpawnAgentTool(Tool):
         # provider is supplied it is consulted per call, so tools registered
         # after this one (config_read, session_summary, goals, MCP, ...) are
         # part of the vocabulary too.
-        self._known_tools = frozenset(known_tools)
+        self._known_tools = (
+            known_tools
+            if callable(known_tools)
+            else (frozenset(known_tools) or None)
+        )
         self._known_tools_provider = known_tools_provider
 
-    def _known_tool_names(self) -> frozenset[str]:
+    def _known_tool_names(self) -> frozenset[str] | None:
         if self._known_tools_provider is not None:
             try:
                 names = self._known_tools_provider()
@@ -179,6 +191,14 @@ class SpawnAgentTool(Tool):
                 names = None
             if names is not None:
                 return frozenset(str(name) for name in names)
+        if callable(self._known_tools):
+            try:
+                names = self._known_tools()
+            except Exception:  # noqa: BLE001 - validation is best-effort
+                names = None
+            if names is not None:
+                return frozenset(str(name) for name in names)
+            return None
         return self._known_tools
 
     @property
@@ -310,6 +330,25 @@ class SpawnAgentTool(Tool):
                         "sub-agent of capabilities it needs. Available: "
                         f"{', '.join(sorted(known))}."
                     )
+        if tools and "bash" not in tools:
+            orphaned = sorted(NEEDS_BASH.intersection(str(t) for t in tools))
+            if orphaned:
+                return (
+                    f"Error: 'tools' lists {', '.join(orphaned)} without bash. "
+                    "Add bash to the list, or leave out what needs it."
+                )
+        if (
+            backend != NATIVE_BACKEND
+            and known is not None
+            and "bash" not in known
+        ):
+            # An external agent is a program with a shell of its own.
+            return (
+                f"Error: the {backend} backend runs commands of its own, and "
+                "this Session has no bash tool. Use the native backend."
+            )
+        if backend == NATIVE_BACKEND and tools is None and known is not None:
+            tools = sorted(known)
         output_schema = kwargs.get("output_schema")
         if output_schema is not None and not isinstance(output_schema, dict):
             return "Error: 'output_schema' must be a JSON object."

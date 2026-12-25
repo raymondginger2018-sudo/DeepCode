@@ -27,6 +27,7 @@ def _agent_setup_attr(name: str):
     return globals()[name]
 
 from core.agent_runtime.agent_prompts import SYSTEM_PROMPT
+from core.agent_runtime.prompt_cue import PROMPT_CUE_SECTION
 
 try:
     from .agent_setup_common import (
@@ -75,6 +76,7 @@ from core.harness.policy import (
 )
 from core.harness.sandbox import sandbox_backend
 from core.harness.tools import default_coding_tools
+from core.harness.tools.shell import follow_bash
 from core.llm_runtime import get_workflow_provider
 from core.providers.catalog import resolve_model_info
 
@@ -133,6 +135,10 @@ def build_agent_session(
     # the workspace or reach the network (see default_coding_tools), no MCP
     # servers, no code mode, no hooks.
     read_only_workspace: bool = False,
+    # Adds the optional section on stepwise work to the system prompt (see
+    # core.agent_runtime.prompt_cue). The service passes the user's switch;
+    # sub-agents, the Goal reviewer and the direct memory pass never ask for it.
+    prompt_cue: bool = False,
     # Durable owning session/thread id recorded on sub-agent spawn edges.
     parent_session_id: str | None = None,
     # 2.1.353 auto-compact window sources beyond settings/env:
@@ -381,6 +387,8 @@ def build_agent_session(
         ),
     )
     stable_parts = [p for p in (system_prompt, collab_text) if p]
+    if prompt_cue:
+        stable_parts.append(PROMPT_CUE_SECTION)
     if allow_spawn:
         # Advertise delegation in the stable (cacheable) prompt block. The
         # spawn/wait tools are registered below when allow_spawn is set, but
@@ -528,6 +536,7 @@ def build_agent_session(
         skill_runtime=skill_runtime,
         ask_user=ask_user_callback,
         agent_control=control,
+        parent_tool_names=lambda: session.visible_tool_names(),
         goal_runtime=goal_runtime,
         execution_security_profile=resolved_security_profile,
         read_only_workspace=read_only_workspace,
@@ -557,6 +566,7 @@ def build_agent_session(
             hooks_engine,
             resolved_security_profile,
             approval_callback,
+            visible_tool_names=lambda: session.visible_tool_names(),
             pre_tool_hook=pre_tool_hook,
             post_tool_hook=post_tool_hook,
         )
@@ -576,6 +586,7 @@ def build_agent_session(
         create_mcp_oauth_provider,
     )
     from core.mcp.models import McpRuntimePlan
+    from core.mcp.tool_baseline import default_tool_baselines
     from core.mcp.tools import McpToolAdapter
 
     mcp_plan = (
@@ -606,6 +617,7 @@ def build_agent_session(
             if mcp_status_observer is not None
             else None
         ),
+        tool_baselines=default_tool_baselines(),
     )
 
     def _permission_checker(name: str, arguments: dict[str, Any]):
@@ -719,6 +731,7 @@ def build_agent_session(
         tool_filter=_compose_tool_filters(
             tool_filter,
             goal_runtime.visible_tool_names if goal_runtime is not None else None,
+            follow_bash,
         ),
         closure_callback=(
             goal_runtime.closure_prompt if goal_runtime is not None else None

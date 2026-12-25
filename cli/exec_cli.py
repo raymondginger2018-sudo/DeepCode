@@ -167,6 +167,22 @@ def _apply_profile(args: argparse.Namespace) -> None:
         args.permission_mode = profile_permission_mode(profile)
 
 
+def _result_payload(result, final_message, final_text, exit_code: int) -> dict:
+    profile = result.turn.execution_profile
+    return {
+        "type": "result",
+        "status": result.turn.status.value,
+        "stopReason": getattr(final_message, "stop_reason", None),
+        "finalText": final_text,
+        "sessionId": result.session_id,
+        "turnId": result.turn.id,
+        "model": profile.model_id if profile else None,
+        "effort": profile.reasoning_effort if profile else None,
+        "workspace": result.workspace,
+        "exitCode": exit_code,
+    }
+
+
 def _run(args: argparse.Namespace, *, shared_service: bool = True) -> int:
     _apply_profile(args)
     transcript_mode = TranscriptMode.parse(
@@ -203,6 +219,8 @@ def _run(args: argparse.Namespace, *, shared_service: bool = True) -> int:
         )
 
     final_messages: list[str] = []
+    final_message = None
+    final_text = None
     projection: ExecEventProjection | None = None
 
     def emit_v2(payloads) -> None:
@@ -217,6 +235,14 @@ def _run(args: argparse.Namespace, *, shared_service: bool = True) -> int:
         emit_v2(projection.start())
 
     def on_event(event) -> None:
+        nonlocal final_message, final_text
+        event_type = getattr(event.msg, "type", None)
+        if event_type == "agent_message":
+            final_text = event.msg.text
+        elif event_type == "task_complete":
+            final_message = event.msg
+            if event.msg.final_text:
+                final_text = event.msg.final_text
         if projection is not None:
             emit_v2(projection.project(event))
             final = _final_message_text(event)
@@ -227,10 +253,14 @@ def _run(args: argparse.Namespace, *, shared_service: bool = True) -> int:
             final = _final_message_text(event)
             if final is not None:
                 final_messages.append(final)
-        else:
+        elif not args.json_result:
             final = _emit_human(event, transcript_mode)
             if final is not None:
                 final_messages.append(final)
+
+    def emit_result(payload: dict) -> None:
+        if args.json_result:
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
 
     try:
         runner_options = {}
@@ -269,17 +299,40 @@ def _run(args: argparse.Namespace, *, shared_service: bool = True) -> int:
         print(message, file=sys.stderr, flush=True)
         if projection is not None:
             emit_v2(projection.failure(message))
+        emit_result(
+            {
+                "type": "result",
+                "status": "error",
+                "error": message,
+                "exitCode": 1,
+            }
+        )
         return 1
     except (ApplicationError, OSError, ValueError) as exc:
         message = exc.user_message if isinstance(exc, ApplicationError) else str(exc)
         print(f"error: {message}", file=sys.stderr, flush=True)
         if projection is not None:
             emit_v2(projection.failure(message))
+        emit_result(
+            {
+                "type": "result",
+                "status": "error",
+                "error": message,
+                "exitCode": 1,
+            }
+        )
         return 1
     except KeyboardInterrupt:
         print("\ninterrupted", file=sys.stderr, flush=True)
         if projection is not None:
             emit_v2(projection.failure("interrupted"))
+        emit_result(
+            {
+                "type": "result",
+                "status": "interrupted",
+                "exitCode": 130,
+            }
+        )
         return 130
 
     if projection is not None and not projection.completed:
@@ -322,10 +375,12 @@ def _run(args: argparse.Namespace, *, shared_service: bool = True) -> int:
             flush=True,
         )
         return 0
-    return 0 if result.turn.status is TurnStatus.COMPLETED else 1
+    exit_code = 0 if result.turn.status is TurnStatus.COMPLETED else 1
+    emit_result(_result_payload(result, final_message, final_text, exit_code))
+    return exit_code
 
 
-def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
+def build_parser(*, shared_service: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="deepcode exec",
         description="Run one durable coding Turn headlessly.",
@@ -373,6 +428,15 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
             "stderr, so stdout stays answer-only in human mode."
         ),
     )
+    parser.add_argument(
+        "--json-result",
+        action="store_true",
+        help=(
+            "Print one final result object on stdout after the run. With "
+            "--json it follows the event stream; alone it is the only stdout "
+            "line. Not used with --detach."
+        ),
+    )
     transcript = parser.add_mutually_exclusive_group()
     transcript.add_argument(
         "--transcript",
@@ -416,9 +480,15 @@ def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
         help="Select a Skill for this Turn (repeatable, maximum 8).",
     )
     parser.set_defaults(max_iterations=None)
-    parser.add_argument(
-        "--max-iterations", type=int, help="Optional model-sampling limit."
-    )
+    if not shared_service:
+        parser.add_argument(
+            "--max-iterations", type=int, help="Optional model-sampling limit."
+        )
+    return parser
+
+
+def main(argv: list[str] | None = None, *, shared_service: bool = True) -> int:
+    parser = build_parser(shared_service=shared_service)
     args = parser.parse_args(argv)
     if args.detach and not shared_service:
         parser.error("--detach requires the shared service")

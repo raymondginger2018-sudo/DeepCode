@@ -24,6 +24,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from loguru import logger
+
 from core.harness.hooks.discovery import Handler, discover_hooks
 from core.harness.hooks.events import matches_matcher
 from core.harness.hooks.execution import (
@@ -66,6 +68,9 @@ def _tool_matcher_candidates(tool_name: str | None) -> tuple[str, ...]:
         if alias not in candidates:
             candidates.append(alias)
     return tuple(candidates)
+
+
+_MAX_BACKGROUND_HOOKS = 32
 
 
 @dataclass(slots=True)
@@ -573,11 +578,20 @@ class HooksEngine:
             if handler.async_:
                 self._start_background(handler, payload_json, hook_env_extra)
 
+        # Async handlers never participate in the fold: their verdict would
+        # arrive after the event was already decided. Start them and move on —
+        # this is what keeps an observational hook (index writers, telemetry)
+        # off the tool-call critical path.
+        sync_selected = [h for h in selected if not h.async_]
+
         async def _run_one(handler: Handler) -> None:
             if handler.handler_type == "command":
-                result = await run_command(
-                    handler, payload_json, self._cwd, extra_env=hook_env_extra
-                )
+                if hook_env_extra is None:
+                    result = await run_command(handler, payload_json, self._cwd)
+                else:
+                    result = await run_command(
+                        handler, payload_json, self._cwd, extra_env=hook_env_extra
+                    )
             elif self._prompt_runner is None:
                 completions.append(
                     (
@@ -643,6 +657,11 @@ class HooksEngine:
         payload_json: str,
         hook_env_extra: dict[str, str] | None = None,
     ) -> None:
+        if len(self._background_tasks) >= _MAX_BACKGROUND_HOOKS:
+            logger.warning(
+                "skipping async {} hook at session capacity", handler.event_name
+            )
+            return
         task = asyncio.create_task(
             self._run_background(handler, payload_json, hook_env_extra)
         )
@@ -658,19 +677,26 @@ class HooksEngine:
         """Run one fire-and-forget hook; failures are logged, never raised."""
         try:
             if handler.handler_type == "command":
-                result = await run_command(
-                    handler, payload_json, self._cwd, extra_env=hook_env_extra
-                )
+                if hook_env_extra is None:
+                    result = await run_command(handler, payload_json, self._cwd)
+                else:
+                    result = await run_command(
+                        handler, payload_json, self._cwd, extra_env=hook_env_extra
+                    )
             elif self._prompt_runner is not None:
                 result = await self._prompt_runner(handler, payload_json)
             else:
                 return
+            if result.error or result.exit_code != 0:
+                logger.warning(
+                    "async {} hook failed (exit {})",
+                    handler.event_name,
+                    result.exit_code,
+                )
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - a hook must not crash the session
-            from loguru import logger as _logger
-
-            _logger.warning(
+            logger.warning(
                 "async hook failed: event={} command={} error={}",
                 handler.event_name,
                 handler.command,
@@ -699,8 +725,8 @@ class HooksEngine:
     async def wait_for_background(self, timeout: float | None = None) -> None:
         """Wait for in-flight async hooks (clean shutdown and tests).
 
-        Best-effort: with ``timeout`` set, remaining tasks are abandoned rather
-        than delaying shutdown indefinitely.
+        Best-effort: with ``timeout`` set, remaining tasks are cancelled and their subprocesses
+        are reaped by the command runner.
         """
         if not self._background_tasks:
             return

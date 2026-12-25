@@ -267,7 +267,12 @@ def test_windows_tree_sweep_is_throttled_to_one_pass_per_interval(
     import core.private_storage as ps
 
     calls = []
-    monkeypatch.setattr(ps, "_restrict_windows_acl", lambda p: calls.append(p))
+
+    def restrict(path):
+        calls.append(path)
+        return True
+
+    monkeypatch.setattr(ps, "_restrict_windows_acl", restrict)
 
     root = tmp_path / "private"
     (root / "session-1").mkdir(parents=True)

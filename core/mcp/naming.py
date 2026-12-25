@@ -46,7 +46,7 @@ def _segment(value: str) -> str:
 
 
 def schema_digest(schema: dict[str, Any] | None) -> str:
-    """Stable short fingerprint of a normalised MCP input schema.
+    """Stable short fingerprint of an MCP tool's normalised input schema.
 
     Names and descriptions are advisory text a server chooses freely; the input
     schema is the shape a call must actually match. Two tools that accept

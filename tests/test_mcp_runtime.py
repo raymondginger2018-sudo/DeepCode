@@ -4,6 +4,8 @@ import dataclasses
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import ValidationError
@@ -51,6 +53,52 @@ def _server(
         config_dir=workspace,
         workspace=workspace,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("schema", "accepted"),
+    [
+        ({}, True),
+        ({"additionalProperties": True}, True),
+        ({"additionalProperties": {"type": "string"}}, True),
+        ({"additionalProperties": False}, False),
+        ({"properties": {}, "additionalProperties": False}, False),
+        (
+            {
+                "patternProperties": {"^tag_": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            True,
+        ),
+    ],
+)
+async def test_mcp_precheck_respects_remote_extra_fields(tmp_path, schema, accepted):
+    call = AsyncMock(return_value=SimpleNamespace(content=[], isError=False))
+    definition = SimpleNamespace(
+        name="lookup",
+        description="Look up an item by label.",
+        annotations=None,
+        inputSchema={
+            "type": "object",
+            "properties": {"name": {"type": "string"}},
+            **schema,
+        },
+    )
+    tool = McpToolAdapter(
+        SimpleNamespace(server=_server(tmp_path), call_tool=call),
+        definition,
+        visible_name="mcp__fixture__lookup",
+    )
+    registry = ToolRegistry()
+    registry.register(tool)
+    params = {"tag_label": "sample"}
+    result = await registry.execute(tool.name, params)
+    if accepted:
+        call.assert_awaited_once_with("lookup", params)
+    else:
+        assert "INVALID_INPUT" in result
+        call.assert_not_awaited()
 
 
 def test_definition_enforces_transport_boundaries() -> None:
@@ -432,6 +480,46 @@ def test_mcp_approval_never_widens_global_policy(tmp_path: Path) -> None:
         )[0]
         is PermissionDecision.DENY
     )
+
+
+@pytest.mark.asyncio
+async def test_probe_lets_a_caller_cancellation_through(tmp_path, monkeypatch) -> None:
+    import asyncio
+
+    from core.mcp import probe
+
+    started = asyncio.Event()
+
+    async def hang(self):
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(probe.McpConnection, "start", hang)
+    task = asyncio.create_task(probe.probe_mcp_server(_server(tmp_path)))
+    await started.wait()
+    task.cancel()
+    # Ctrl-C under asyncio.run cancels the probe this way; it must not come
+    # back as a failed result, or `mcp test --all` would go on to the next
+    # server instead of stopping.
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_probe_reports_a_server_side_cancellation_as_a_failure(
+    tmp_path, monkeypatch
+) -> None:
+    import asyncio
+
+    from core.mcp import probe
+
+    async def cancelled(self):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(probe.McpConnection, "start", cancelled)
+    result = await probe.probe_mcp_server(_server(tmp_path))
+    assert result.ok is False
+    assert result.error.startswith("CancelledError")
 
 
 @pytest.mark.asyncio

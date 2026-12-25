@@ -401,22 +401,14 @@ class _StubBash:
         return result if result is not None else _ok()
 
 
-def test_tool_reports_the_same_execution_path_as_bash():
-    """Fusion must not own a second exec path: screening lives in one place."""
-    bash = _StubBash()
-    tool = RunStepsTool(bash)
-    assert tool.uses(bash)
-    assert not tool.uses(_StubBash())
-
-
 def test_tool_is_exclusive_and_not_read_only():
-    tool = RunStepsTool(_StubBash())
+    tool = RunStepsTool(_StubBash().execute)
     assert tool.read_only is False
     assert tool.exclusive is True
 
 
 def test_tool_description_and_schema_are_declared():
-    tool = RunStepsTool(_StubBash())
+    tool = RunStepsTool(_StubBash().execute)
     assert tool.name == "run_steps"
     assert "run" in tool.description.lower()
     schema = tool.parameters
@@ -424,6 +416,138 @@ def test_tool_description_and_schema_are_declared():
     assert schema["additionalProperties"] is False
     assert schema["properties"]["steps"]["maxItems"] == DEFAULT_MAX_STEPS
     assert "stop_on_error" in schema["properties"]
+
+
+def test_tool_executes_a_sequence_end_to_end():
+    import asyncio
+
+    bash = _StubBash()
+    result = asyncio.run(
+        RunStepsTool(bash.execute).execute(steps=["pytest -q", "ruff check"])
+    )
+    assert result.is_error is False
+    assert result.metadata["contract"] == CONTRACT_OK
+    assert result.metadata["executed"] == 2
+    assert [call["command"] for call in bash.seen] == ["pytest -q", "ruff check"]
+
+
+def test_tool_returns_an_error_result_for_bad_arguments():
+    import asyncio
+
+    result = asyncio.run(RunStepsTool(_StubBash().execute).execute(steps="pytest"))
+    assert result.is_error
+    assert result.metadata["contract"] == "invalid"
+    assert "steps must be a list" in str(result)
+
+
+def test_tool_surfaces_a_blocked_step_as_an_error_result():
+    import asyncio
+
+    blocked = ToolResult(
+        "Error: command blocked by policy screen (destructive)", is_error=True
+    )
+    bash = _StubBash({"rm -rf /": blocked})
+    result = asyncio.run(
+        RunStepsTool(bash.execute).execute(steps=["rm -rf /", "echo still-here"])
+    )
+    assert result.is_error
+    assert result.metadata["contract"] == CONTRACT_REFUSED
+    assert result.metadata["stopped_at"] == 1
+    # The follow-up command never reached the executor.
+    assert [call["command"] for call in bash.seen] == ["rm -rf /"]
+
+
+def test_tool_coerces_a_non_boolean_stop_on_error():
+    import asyncio
+
+    bash = _StubBash()
+    result = asyncio.run(
+        RunStepsTool(bash.execute).execute(steps=["a"], stop_on_error="yes")
+    )
+    assert result.metadata["contract"] == CONTRACT_OK
+
+
+def test_tool_forwards_step_timeouts():
+    import asyncio
+
+    bash = _StubBash()
+    asyncio.run(
+        RunStepsTool(bash.execute).execute(steps=[{"command": "slow", "timeout_s": 11}])
+    )
+    assert bash.seen[0]["timeout"] == 11
+
+
+def test_tool_omits_timeout_when_not_declared():
+    import asyncio
+
+    bash = _StubBash()
+    asyncio.run(RunStepsTool(bash.execute).execute(steps=["a"]))
+    assert "timeout" not in bash.seen[0]
+
+
+# --------------------------------------------------------------------------
+# Registration
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_session_dispatches_only_visible_and_approved_steps(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from core import agent_setup
+    from core.harness.tools import default_coding_tools
+
+    monkeypatch.setenv("DEEPCODE_RUN_STEPS", "1")
+    # This branch registers a default ``run_steps`` in ``default_coding_tools``;
+    # with the env switch on, the session replaces it with the approval-aware
+    # path built below through ``_wire_code_mode``.
+    profile = SimpleNamespace(model="test-model")
+    monkeypatch.setattr(
+        agent_setup, "get_workflow_provider", lambda **_: (object(), profile)
+    )
+    allowed = {"run_steps", "bash"}
+    approve = AsyncMock(side_effect=[True, False])
+    session, _, engine = agent_setup.build_agent_session(
+        workspace=str(tmp_path),
+        runtime=SimpleNamespace(config=object()),
+        tool_filter=lambda names: tuple(n for n in names if n in allowed),
+        approval_callback=approve,
+    )
+    try:
+        monkeypatch.setattr(
+            engine, "evaluate", lambda name, args: ("ask", "confirm step")
+        )
+        bash = session._tools.get("bash")
+        execute = AsyncMock(return_value=_ok("Error summary: 0 failures"))
+        monkeypatch.setattr(bash, "execute", execute)
+        tool = session._tools.get("run_steps")
+        result = await tool.execute(
+            steps=["format", "check", "report"], stop_on_error=False
+        )
+        assert result.metadata["contract"] == CONTRACT_REFUSED
+        assert result.metadata["exit_codes"][0] == 0
+        assert [call.args[1]["command"] for call in approve.await_args_list] == [
+            "format",
+            "check",
+        ]
+        execute.assert_awaited_once_with(command="format")
+        allowed.remove("bash")
+        result = await tool.execute(steps=["report"])
+        assert (
+            result.metadata["contract"] == CONTRACT_REFUSED and execute.await_count == 1
+        )
+    finally:
+        await session.aclose()
+
+
+def test_tool_reports_the_same_execution_path_as_bash():
+    """Fusion must not own a second exec path: screening lives in one place."""
+    bash = _StubBash()
+    tool = RunStepsTool(bash)
+    assert tool.uses(bash)
+    assert not tool.uses(_StubBash())
 
 
 def test_tool_pre_step_hook_can_block_and_rewrite_commands():
@@ -454,74 +578,6 @@ def test_tool_pre_step_hook_can_block_and_rewrite_commands():
     assert result.metadata["stopped_at"] == 2
     assert [c["command"] for c in bash.seen] == ["rewritten"]
     assert [cmd for _, cmd in hook.seen] == ["rewrite me", "blocked now"]
-
-
-def test_tool_executes_a_sequence_end_to_end():
-    import asyncio
-
-    bash = _StubBash()
-    result = asyncio.run(RunStepsTool(bash).execute(steps=["pytest -q", "ruff check"]))
-    assert result.is_error is False
-    assert result.metadata["contract"] == CONTRACT_OK
-    assert result.metadata["executed"] == 2
-    assert [call["command"] for call in bash.seen] == ["pytest -q", "ruff check"]
-
-
-def test_tool_returns_an_error_result_for_bad_arguments():
-    import asyncio
-
-    result = asyncio.run(RunStepsTool(_StubBash()).execute(steps="pytest"))
-    assert result.is_error
-    assert result.metadata["contract"] == "invalid"
-    assert "steps must be a list" in str(result)
-
-
-def test_tool_surfaces_a_blocked_step_as_an_error_result():
-    import asyncio
-
-    blocked = ToolResult(
-        "Error: command blocked by policy screen (destructive)", is_error=True
-    )
-    bash = _StubBash({"rm -rf /": blocked})
-    result = asyncio.run(
-        RunStepsTool(bash).execute(steps=["rm -rf /", "echo still-here"])
-    )
-    assert result.is_error
-    assert result.metadata["contract"] == CONTRACT_REFUSED
-    assert result.metadata["stopped_at"] == 1
-    # The follow-up command never reached the executor.
-    assert [call["command"] for call in bash.seen] == ["rm -rf /"]
-
-
-def test_tool_coerces_a_non_boolean_stop_on_error():
-    import asyncio
-
-    bash = _StubBash()
-    result = asyncio.run(RunStepsTool(bash).execute(steps=["a"], stop_on_error="yes"))
-    assert result.metadata["contract"] == CONTRACT_OK
-
-
-def test_tool_forwards_step_timeouts():
-    import asyncio
-
-    bash = _StubBash()
-    asyncio.run(
-        RunStepsTool(bash).execute(steps=[{"command": "slow", "timeout_s": 11}])
-    )
-    assert bash.seen[0]["timeout"] == 11
-
-
-def test_tool_omits_timeout_when_not_declared():
-    import asyncio
-
-    bash = _StubBash()
-    asyncio.run(RunStepsTool(bash).execute(steps=["a"]))
-    assert "timeout" not in bash.seen[0]
-
-
-# --------------------------------------------------------------------------
-# Registration
-# --------------------------------------------------------------------------
 
 
 def test_run_steps_is_registered_and_shares_the_bash_instance(tmp_path):

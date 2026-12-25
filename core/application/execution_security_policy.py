@@ -16,7 +16,7 @@ from core.domain.execution_permission import ExecutionPermissionMode
 from core.domain.execution_security import (
     ExecutionAccessPreset,
     ExecutionSecurityProfile,
-    normalize_permission_rules,
+    security_permission_rules,
 )
 from core.domain.runtime_coordination import ExecutionClass
 from core.domain.thread import Thread
@@ -109,9 +109,7 @@ class ExecutionSecurityPolicy:
         if preset is not None:
             return ExecutionSecurityProfile.for_preset(
                 ExecutionAccessPreset(preset),
-                permission_rules=normalize_permission_rules(
-                    getattr(config, "permissions", None)
-                ),
+                permission_rules=security_permission_rules(config),
             )
 
         raw_environment_mode = (
@@ -168,9 +166,7 @@ class ExecutionSecurityPolicy:
         # Direct legacy harness callers keep their established client defaults.
         return ExecutionSecurityProfile.for_preset(
             ExecutionAccessPreset.ASK,
-            permission_rules=normalize_permission_rules(
-                getattr(config, "permissions", None)
-            ),
+            permission_rules=security_permission_rules(config),
         )
 
     @staticmethod
@@ -181,9 +177,7 @@ class ExecutionSecurityPolicy:
         config = load_config_for_workspace(workspace).security
         return ExecutionSecurityProfile.for_preset(
             preset,
-            permission_rules=normalize_permission_rules(
-                getattr(config, "permissions", None)
-            ),
+            permission_rules=security_permission_rules(config),
         )
 
     @staticmethod
@@ -201,9 +195,7 @@ class ExecutionSecurityPolicy:
         return ExecutionSecurityProfile.from_legacy(
             permission_mode,
             command_sandbox=sandbox,
-            permission_rules=normalize_permission_rules(
-                getattr(config, "permissions", None)
-            ),
+            permission_rules=security_permission_rules(config),
         )
 
 

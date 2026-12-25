@@ -127,6 +127,7 @@ _DEFAULT_TOOL_PARAMETERS = {
         "name": ("string", False),
         "content": ("string", False),
         "if_version": ("string", False),
+        "kind": ("string", False),
     },
     "task_output": {
         "task_id": ("string", False),

@@ -309,6 +309,15 @@ class ExtensionHandlers:
             )
         )
 
+    def _mcp_tool_changes_accept(self, params: Params) -> dict[str, Any]:
+        params.only("projectId", "name", "token")
+        inventory = self.application.mcp.accept_tool_changes(
+            str(params.string("name")),
+            str(params.string("token")),
+            project_id=params.string("projectId", required=False),
+        )
+        return mcp_inventory_view(inventory)
+
     def _mcp_describe(self, params: Params) -> dict[str, Any]:
         params.only("projectId", "name")
         return mcp_describe_view(

@@ -306,6 +306,7 @@ def _wire_code_mode(
     hooks_engine: Any,
     execution_security_profile: ExecutionSecurityProfile | None = None,
     approval_callback: Any | None = None,
+    visible_tool_names: Callable[[], tuple[str, ...]] | None = None,
     *,
     pre_tool_hook: Any | None = None,
     post_tool_hook: Any | None = None,
@@ -317,13 +318,23 @@ def _wire_code_mode(
     An ``ask`` decision is resolved by the same frontend approval callback as a
     direct tool call; missing, rejected, or failed approval is fail-closed.
     """
+    from core.agent_runtime.tools.base import ToolResult
     from core.harness.code_mode import CodeModeTool, api_from_definitions
 
     api = api_from_definitions(tool_registry.get_definitions(), _CODE_MODE_TOOLS)
     if not api:
         return
 
-    async def _execute(tool_name: str, arguments: dict[str, Any]) -> str:
+    async def _execute(
+        tool_name: str, arguments: dict[str, Any], *, foreground_only: bool = False
+    ) -> str:
+        # The program may call only tools the session offers this turn. An
+        # agent preset's disallowed-tools (or a Skill's tool list) removes a
+        # tool from the model's tools, and code mode must not hand it back.
+        # (Without ``bash`` there is no ``code`` at all: see follow_bash.)
+        if visible_tool_names is not None and tool_name not in visible_tool_names():
+            return f"Error: {tool_name} is not available in this turn."
+        args = dict(arguments)
         args = dict(arguments)
         active_pre = pre_tool_hook
         if active_pre is None and hooks_engine is not None and hooks_engine.has_event("PreToolUse"):
@@ -341,6 +352,8 @@ def _wire_code_mode(
                 updated = getattr(pre, "updated_input", None)
                 if isinstance(updated, dict):
                     args = updated
+        if foreground_only and args.get("run_in_background"):
+            return "Error: a fused step must wait for its command to exit."
         decision, reason = engine.evaluate(tool_name, args)
         decision_value = getattr(decision, "value", decision)
         if decision_value == "deny":
@@ -371,7 +384,12 @@ def _wire_code_mode(
         if active_post is not None:
             post = await active_post(tool_name, args, result)
             if post is not None and post.additional_contexts:
-                result = with_hook_context(str(result), post.additional_contexts)
+                annotated = with_hook_context(str(result), post.additional_contexts)
+                result = (
+                    result.with_content(annotated)
+                    if isinstance(result, ToolResult)
+                    else annotated
+                )
         return result
 
     tool_registry.register(
@@ -386,6 +404,18 @@ def _wire_code_mode(
             ),
         )
     )
+
+    if visible_tool_names is not None and os.environ.get(
+        "DEEPCODE_RUN_STEPS", ""
+    ).strip().lower() in {"1", "true", "yes", "on"}:
+        from core.harness.tools.run_steps import RunStepsTool
+
+        async def execute_bash(**arguments: Any) -> str:
+            if "bash" not in visible_tool_names():
+                return "Error: bash is not available in this turn."
+            return await _execute("bash", arguments, foreground_only=True)
+
+        tool_registry.register(RunStepsTool(execute_bash))
 
 
 def _wire_tool_permissions(tool_registry: Any, engine: Any) -> None:

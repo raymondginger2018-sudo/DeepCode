@@ -395,13 +395,27 @@ class Tool(ABC):
         props = schema.get("properties", {})
         if not props:
             return dict(obj)
-        allow_extra = schema.get("additionalProperties", False) is True
+        extra_schema = schema.get("additionalProperties", False)
+        patterns = schema.get("patternProperties") or {}
         cast: dict[str, Any] = {}
         for key, value in obj.items():
             if key in props:
                 cast[key] = self._cast_value(value, props[key])
-            elif allow_extra:
+                continue
+            matched = None
+            for pattern, subschema in patterns.items():
+                try:
+                    if re.search(pattern, key):
+                        matched = subschema
+                        break
+                except re.error:
+                    continue
+            if matched is not None:
+                cast[key] = self._cast_value(value, matched)
+            elif extra_schema is True:
                 cast[key] = value
+            elif isinstance(extra_schema, dict):
+                cast[key] = self._cast_value(value, extra_schema)
         return cast
 
     def cast_params(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -459,24 +473,18 @@ class Tool(ABC):
         )
 
     def unknown_param_names(self, params: dict[str, Any]) -> list[str]:
-        """Keys the caller sent that the tool's schema never declared.
+        """Report extra top-level names on a tool with a closed parameter set.
 
-        Mirrors :meth:`_cast_object`'s escape hatches exactly — a schema with
-        no declared ``properties``, or one that opts into
-        ``"additionalProperties": true``, accepts anything, so nothing is
-        unknown. Everywhere else ``_cast_object`` drops the key, and a silent
-        drop is how a caller keeps making the same malformed call: it never
-        learns the argument was ignored. Naming the keys here is what lets
-        ``prepare_call`` report them instead of dropping them.
+        Native tools with named parameters default to a closed set. An open
+        schema or a schema that validates names by pattern owns its own extras.
         """
-
         if not isinstance(params, dict):
             return []
         schema = self.parameters or {}
         props = schema.get("properties", {})
-        if not props:
+        if schema.get("additionalProperties", not props) is not False:
             return []
-        if schema.get("additionalProperties", False) is True:
+        if schema.get("patternProperties"):
             return []
         return [key for key in params if key not in props]
 

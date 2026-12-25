@@ -422,6 +422,10 @@ class SecurityConfig(_Base):
       protected-path guard; Read only is a hard non-mutating upper bound;
       explicitly confirmed Full access removes the filesystem guard and
       command sandbox while still honoring the frozen rules.
+    - ``project_permissions``: the rules a project file adds. The loader
+      fills it from the project file's ``permissions`` (see
+      :func:`split_project_security`); ``permissions`` itself holds only the
+      user's rules, which a project file can make stricter but not replace.
     - ``sandbox``: legacy command-sandbox switch. Product presets resolve the
       sandbox atomically; the environment gate remains for legacy callers.
     """
@@ -429,6 +433,7 @@ class SecurityConfig(_Base):
     access_preset: Literal["ask", "read_only", "full_access"] | None = None
     permission_mode: str = "full_auto"
     permissions: dict[str, Any] = Field(default_factory=dict)
+    project_permissions: dict[str, Any] = Field(default_factory=dict)
     sandbox: bool = True
     # Repository-supplied AGENTS.md/DEEPCODE.md is only treated as standing
     # instructions when the user opts in here (or via the env var). A project

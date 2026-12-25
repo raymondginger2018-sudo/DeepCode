@@ -123,6 +123,7 @@ class Dispatcher(
             rpc_methods.MCP_DESCRIBE: self._mcp_describe,
             rpc_methods.MCP_PROMPT_GET: self._mcp_prompt_get,
             rpc_methods.MCP_RESOURCE_READ: self._mcp_resource_read,
+            rpc_methods.MCP_TOOL_CHANGES_ACCEPT: self._mcp_tool_changes_accept,
             rpc_methods.MCP_OAUTH_START: self._mcp_oauth_start,
             rpc_methods.MCP_OAUTH_CANCEL: self._mcp_oauth_cancel,
             rpc_methods.MCP_OAUTH_LOGOUT: self._mcp_oauth_logout,

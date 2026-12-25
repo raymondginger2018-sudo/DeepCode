@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from typing import Any
 
@@ -83,6 +84,40 @@ class McpToolAdapter(Tool):
     @property
     def parameters(self) -> dict[str, Any]:
         return self._parameters
+
+    def unknown_param_names(self, params: dict[str, Any]) -> list[str]:
+        # Remote input schemas follow JSON Schema: additional properties are
+        # allowed unless the server explicitly closes the object.
+        if self._parameters.get("additionalProperties") is not False:
+            return []
+        return super().unknown_param_names(params)
+
+    def cast_params(self, params: dict[str, Any]) -> dict[str, Any]:
+        # Remote schemas follow JSON Schema, so a key the server did not
+        # declare still reaches it unless the object is closed. Coerce only
+        # the declared properties (and those matched by a pattern).
+        if not isinstance(params, dict):
+            return params
+        schema = self._parameters or {}
+        if schema.get("type", "object") != "object":
+            return params
+        props = schema.get("properties", {}) or {}
+        patterns = schema.get("patternProperties") or {}
+        cast: dict[str, Any] = {}
+        for key, value in params.items():
+            if key in props:
+                cast[key] = self._cast_value(value, props[key])
+                continue
+            subschema = None
+            for pattern, candidate in patterns.items():
+                try:
+                    if re.search(pattern, key):
+                        subschema = candidate
+                        break
+                except re.error:
+                    continue
+            cast[key] = self._cast_value(value, subschema) if subschema else value
+        return cast
 
     @property
     def deferred(self) -> bool:

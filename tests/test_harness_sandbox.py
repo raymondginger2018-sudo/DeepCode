@@ -1006,3 +1006,40 @@ def test_powershell_description_promises_the_fence_where_it_holds(
         shell=("powershell.exe", "-NoProfile", "-NonInteractive", "-Command"),
     )
     assert "writes are fenced" in tool.description
+
+
+@pytest.mark.asyncio
+async def test_closing_background_owner_terminates_its_process_tree(tmp_path):
+    import asyncio
+    from core.harness.sandbox import WrappedCommand
+    from core.harness.tools.background import BackgroundShells
+
+    # The grandchild listens for a file written only after the owner closes.
+    child = tmp_path / "child.py"
+    child.write_text(
+        "from pathlib import Path\nimport time\n"
+        "Path('ready').touch()\n"
+        "for _ in range(400):\n"
+        "    if Path('go').exists():\n"
+        "        Path('still-running').touch(); break\n"
+        "    time.sleep(.025)\n",
+        encoding="utf-8",
+    )
+    parent = "import subprocess, sys; subprocess.run([sys.executable, 'child.py'])"
+    owner = BackgroundShells()
+    try:
+        shell = await owner.start(
+            cwd=str(tmp_path),
+            env=dict(os.environ),
+            wrapped=WrappedCommand(argv=[sys.executable, "-c", parent]),
+        )
+        async with asyncio.timeout(10):
+            while not (tmp_path / "ready").exists():
+                assert shell.running, shell.output
+                await asyncio.sleep(0.025)
+    finally:
+        await owner.aclose()
+    (tmp_path / "go").touch()
+    await asyncio.sleep(0.3)
+    assert shell.process.returncode is not None
+    assert not (tmp_path / "still-running").exists()

@@ -30,14 +30,17 @@ from core.harness.permissions import is_sensitive_path
 
 _MAX_MATCHES = 200
 _MAX_SCAN_ENTRIES = 50_000
-_MAX_PY_SCAN_FILES = 50_000
-_PY_SCAN_BUDGET_S = 30.0
-_TOOL_TIMEOUT_S = 120.0
 _MAX_CONTEXT_LINES = 50
 _MAX_CONTENT_LINES = 1_000
 _SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
 _MODES = ("content", "files_with_matches", "count")
 
+# The pure-Python fallback ignores .gitignore; an unbounded scan of a big
+# workspace reads hundreds of thousands of files and pins the service.
+_MAX_MATCHED_FILES = 1_000
+_MAX_PY_SCAN_FILES = 50_000
+_PY_SCAN_BUDGET_S = 30.0
+_TOOL_TIMEOUT_S = 120.0
 
 @dataclass(slots=True)
 class _Match:
@@ -217,7 +220,12 @@ class GrepTool(Tool):
         if outcome is None:
             return f"Error: invalid regular expression: {pattern}"
         found, stopped = outcome
-        rendered = self._render(mode, found, before, after, head_limit)
+        if mode == "content" and (before or after):
+            rendered = await asyncio.to_thread(
+                self._render, mode, found, before, after, head_limit
+            )
+        else:
+            rendered = self._render(mode, found, before, after, head_limit)
         # R5 (core.code_intel_modules): 40 KiB cap, 2/3 head + 1/3 tail.
         from core.code_intel_modules import trim_tool_output
 
@@ -361,7 +369,11 @@ class GrepTool(Tool):
                     continue
                 if any(regex.search(line) for line in text.splitlines()):
                     files.append(os.path.relpath(file, self._workspace))
-                    if len(files) > _MAX_MATCHES * 5:
+                    if len(files) >= _MAX_MATCHED_FILES:
+                        stopped[0] = (
+                            f"stopped after {_MAX_MATCHED_FILES} matching files; "
+                            "narrow the pattern"
+                        )
                         break
             return files, stopped[0]
         if mode == "count":
@@ -376,7 +388,11 @@ class GrepTool(Tool):
                 count = sum(1 for line in text.splitlines() if regex.search(line))
                 if count:
                     counts[os.path.relpath(file, self._workspace)] = count
-                    if len(counts) > _MAX_MATCHES * 5:
+                    if len(counts) >= _MAX_MATCHED_FILES:
+                        stopped[0] = (
+                            f"stopped after {_MAX_MATCHED_FILES} matching files; "
+                            "narrow the pattern"
+                        )
                         break
             return counts, stopped[0]
         results: list[_Match] = []
@@ -693,7 +709,6 @@ class GlobTool(Tool):
                                 stack.append((child, rest))
         except _GlobStop as exc:
             stop_reason = exc.reason
-
         if not matches:
             if stop_reason == "scan":
                 return (

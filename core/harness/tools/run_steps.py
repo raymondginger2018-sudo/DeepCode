@@ -455,22 +455,27 @@ class StepFusion:
 
 
 class RunStepsTool(Tool):
-    """Fuse a command sequence into one tool call, screened step by step.
+    """Run a sequence through the host's governed Bash dispatcher.
 
-    ``bash`` is the same tool instance the model can call directly. Fusion
-    borrows its ``execute`` rather than re-implementing screening, so the policy
-    screen, sandbox fence, environment scrub and output cap cannot diverge
-    between the two entry points.
+    ``bash`` may be the BashTool instance the model can call directly — fusion
+    then borrows its ``execute`` so screening, sandboxing and output capping
+    cannot diverge between the two entry points — or a bare async execute
+    callable injected by the host.
     """
 
     def __init__(
         self,
-        bash: Any,
+        execute_bash: Any,
         *,
         fusion: StepFusion | None = None,
         pre_step_hook: Callable[[str, dict[str, Any]], Awaitable[Any]] | None = None,
     ):
-        self._bash = bash
+        if callable(getattr(execute_bash, "execute", None)):
+            self._bash: Any = execute_bash
+            self._execute_bash: Callable[..., Awaitable[Any]] = execute_bash.execute
+        else:
+            self._bash = None
+            self._execute_bash = execute_bash
         self._pre_step_hook = pre_step_hook
         self._fusion = fusion or StepFusion(self._dispatch)
 
@@ -482,14 +487,11 @@ class RunStepsTool(Tool):
     def description(self) -> str:
         return (
             "Run a fixed sequence of shell commands in one call, in order, and "
-            "return each step's exit code and output. Use this instead of "
-            "emitting several bash calls in one message whenever the next few "
-            "commands are already known (build, then test, then lint) — one "
-            "call avoids a round trip per command. Use bash only for a single "
-            "command whose output you must see before choosing the next one. "
-            "Every step is screened exactly like the bash tool; a blocked step "
-            "stops the sequence. Set stop_on_error to false only to collect "
-            "independent results."
+            "return each step's exit code and output. Use it when the next few "
+            "commands are already known (build, then test, then lint) to avoid "
+            "a round trip per command. Every step is screened exactly like the "
+            "bash tool; a blocked step stops the sequence. Set stop_on_error to "
+            "false only to collect independent results."
         )
 
     @property
@@ -526,7 +528,7 @@ class RunStepsTool(Tool):
 
     def uses(self, bash: Any) -> bool:
         """Whether *bash* is the execution path this tool delegates to."""
-        return bash is self._bash
+        return self._bash is not None and bash is self._bash
 
     async def _dispatch(self, command: str, timeout_s: int | None) -> Any:
         # Fused steps must pass the same PreToolUse gate as a direct bash call
@@ -557,7 +559,7 @@ class RunStepsTool(Tool):
         kwargs: dict[str, Any] = {"command": command}
         if timeout_s is not None:
             kwargs["timeout"] = timeout_s
-        return await self._bash.execute(**kwargs)
+        return await self._execute_bash(**kwargs)
 
     async def execute(self, **kwargs: Any) -> Any:
         try:

@@ -61,6 +61,10 @@ class PermissionRule:
     permission: str
     pattern: str
     action: PermissionDecision
+    # A rule from the project's settings file. It is read apart from the
+    # user's rules and can only make their decision stricter (see
+    # ``PermissionEngine._evaluate``).
+    from_project: bool = False
 
     def matches(self, tool_name: str, argument: str) -> bool:
         return fnmatch.fnmatch(tool_name, self.permission) and fnmatch.fnmatch(
@@ -226,7 +230,12 @@ def _strip_file_scheme(raw: str) -> str:
         return raw
     path = unquote(parts.path or "")
     if parts.netloc and parts.netloc.lower() not in ("localhost", "127.0.0.1", "::1"):
-        path = f"//{parts.netloc}{path}"
+        if re.match(r"^[A-Za-z]:[\\/]", parts.netloc):
+            # Windows drive form written without the third slash:
+            # file://C:\x -> C:\x (the whole path lands in netloc).
+            path = unquote(parts.netloc) + path
+        else:
+            path = f"//{parts.netloc}{path}"
     if re.match(r"^/[A-Za-z]:", path):
         # Windows drive form: file:///C:/x -> /C:/x -> C:/x.
         path = path[1:]

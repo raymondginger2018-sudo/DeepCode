@@ -848,6 +848,17 @@ def wrap_argv_command(
     return WrappedCommand(argv=list(inner_argv), backend="none")
 
 
+def background_command_argv(wrapped: WrappedCommand) -> list[str]:
+    """Keep a Windows job owner even for a background command with the sandbox disabled."""
+    if os.name != "nt":
+        return wrapped.argv
+    launcher = script_command(_WINDOWS_JOB_LAUNCHER)
+    inner = (
+        wrapped.argv[len(launcher) + 1 :] if wrapped.backend == "job" else wrapped.argv
+    )
+    return [*launcher, "--require-job", "--", *inner]
+
+
 def _shell_command_argv(command: str, shell: str) -> list[str]:
     """Build the shell argv, using cmd.exe's slash switch on Windows."""
 

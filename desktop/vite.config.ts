@@ -1,4 +1,4 @@
-import { defineConfig } from "vitest/config";
+import { defineConfig, configDefaults } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import type { Plugin } from "vite";
 import { createHash } from "node:crypto";
@@ -74,6 +74,7 @@ export default defineConfig(({ mode }) => {
     },
     test: {
       environment: "jsdom",
+      exclude: [...configDefaults.exclude, "e2e/**"],
       // Node 25 and 26 both define a global `localStorage` for Web Storage:
       // a method-less stub on 25, and `undefined` on 26 ("not available
       // because --localstorage-file was not provided"). The key exists either

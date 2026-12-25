@@ -35,7 +35,7 @@ escapes the memory directory.
 
 from __future__ import annotations
 
-from .memory_common import _COMPACTION_NOTE, _INDEX_FILE, _MAX_COMPACTION_CHARS, core_memory_enabled, fetch_memory_topic, memory_dir, TopicFetch, _CORE_MEMORY_ENV, _MEMORY_SUBDIR, _TOPIC_BODY_MAX_CHARS, _read_capped, _topic_refusal_reason, resolve_topic_path, _TRUNCATION_MARK
+from .memory_common import memory_dir_is_real, _note_stays_in_memory_dir, _COMPACTION_NOTE, _INDEX_FILE, _MAX_COMPACTION_CHARS, core_memory_enabled, fetch_memory_topic, memory_dir, TopicFetch, _CORE_MEMORY_ENV, _MEMORY_SUBDIR, _TOPIC_BODY_MAX_CHARS, _read_capped, _topic_refusal_reason, resolve_topic_path, _TRUNCATION_MARK
 
 
 import os
@@ -531,8 +531,10 @@ def memory_index(workspace: str | Path, *, max_chars: int = _MAX_INJECT_CHARS) -
     pre-P2-2 behaviour of simply showing the file.
     """
     index = memory_dir(workspace) / _INDEX_FILE
-    if index.is_file():
-        body = _read_capped(index, max_chars)
+    # Read into every Session's prompt with no tool call: never through a
+    # link a repository shipped (its target could be any file of the user's).
+    if index.is_file() and _note_stays_in_memory_dir(workspace, index):
+        body = _read_capped(index, _MAX_INJECT_CHARS)
         if body.strip():
             body = body.strip()
             if is_pointer_index(body):
@@ -680,6 +682,7 @@ _MIN_USEFUL_CHARS = 12  # below this a line is a stub, not a candidate fact
 _CONSOLIDATED_INDEX_FILE = "MEMORY.consolidated.md"
 # Bullet-only or fence-only lines carry no content; keep them out of the index.
 _NOISE_RE = re.compile(r"^[-*_=]{3,}$|^`{3,}")
+_COMMENT_LINE_RE = re.compile(r"(?:<!--(?:(?!-->).)*-->\s*)+")
 
 
 @dataclass(frozen=True)
@@ -700,11 +703,17 @@ def orient(workspace: str | Path) -> MemoryOrientation:
     """
     root = memory_dir(workspace)
     index = root / _INDEX_FILE
-    index_text = _read_capped(index, _TOPIC_BODY_MAX_CHARS) if index.is_file() else ""
+
+    def ours(path: Path) -> bool:
+        # A note that is a link out of the directory is left unread: its
+        # first line would otherwise end up in the index.
+        return path.is_file() and _note_stays_in_memory_dir(workspace, path)
+
+    index_text = _read_capped(index, _TOPIC_BODY_MAX_CHARS) if ours(index) else ""
     topics: list[tuple[str, str]] = []
-    if root.is_dir():
+    if root.is_dir() and memory_dir_is_real(workspace):
         for path in sorted(root.iterdir(), key=lambda item: item.name):
-            if not path.is_file() or path.suffix != ".md":
+            if not ours(path) or path.suffix != ".md":
                 continue
             if path.name in (_INDEX_FILE, _COMPACTION_NOTE):
                 continue
@@ -743,6 +752,8 @@ def _orphan_pointer(name: str, body: str) -> str:
         candidate = raw.strip()
         if not candidate or candidate == _TRUNCATION_MARK:
             continue
+        if _COMMENT_LINE_RE.fullmatch(candidate):
+            continue  # a comment shows nothing: the kind marker, a lint switch
         if candidate.startswith("#"):
             heading = heading or candidate.lstrip("#").strip()
             continue
@@ -995,7 +1006,7 @@ def consolidate_pointer_index(workspace: str | Path) -> bool:
     """
     root = memory_dir(workspace)
     index = root / _INDEX_FILE
-    if not index.is_file():
+    if not index.is_file() or not _note_stays_in_memory_dir(workspace, index):
         return False
     current = _read_capped(index, _TOPIC_BODY_MAX_CHARS)
     if not is_pointer_index(current):
@@ -1020,6 +1031,6 @@ def consolidate_pointer_index(workspace: str | Path) -> bool:
 
 
 try:
-    from .memory_part import compaction_sink_enabled, write_compaction_summary, __all__, MemoryTool
+    from .memory_part import MEMORY_KINDS, compaction_sink_enabled, write_compaction_summary, __all__, MemoryTool
 except ImportError:
-    from memory_part import compaction_sink_enabled, write_compaction_summary, __all__, MemoryTool
+    from memory_part import MEMORY_KINDS, compaction_sink_enabled, write_compaction_summary, __all__, MemoryTool

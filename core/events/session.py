@@ -455,6 +455,19 @@ class AgentSession(SessionHookMixin):
             out.append(self._events.get_nowait())
         return out
 
+    def visible_tool_names(self) -> tuple[str, ...]:
+        """Resolve the live registry through the active Skill and session filters."""
+        names = tuple(self._tools.tool_names)
+        if self._skill_runtime is not None:
+            skill_names = self._skill_runtime.visible_tool_names(names)
+            if skill_names is not None:
+                names = tuple(skill_names)
+        if self._tool_filter is not None:
+            value = self._tool_filter(names)
+            if value is not None:
+                names = tuple(str(name) for name in value)
+        return names
+
     @property
     def history(self) -> list[dict[str, Any]]:
         return list(self._history)
@@ -698,7 +711,7 @@ class AgentSession(SessionHookMixin):
             # SessionEnd fires exactly once, here — at the real session
             # termination boundary — never per turn. Per-turn notifications
             # are the Stop event's job (see _EVENTS_WITHOUT_MATCHER).
-            await self._run_end_hook(reason="other")
+            await self.aclose()
             self._emit(ShutdownComplete())
         else:  # pragma: no cover - exhaustive guard
             self._emit(ErrorEvent(message=f"unknown op: {op!r}"))
@@ -1027,27 +1040,6 @@ class AgentSession(SessionHookMixin):
             tools=self._tools,
         )
 
-        def visible_tool_names() -> tuple[str, ...] | None:
-            names = tuple(self._tools.tool_names)
-            if self._skill_runtime is not None:
-                skill_names = self._skill_runtime.visible_tool_names(names)
-                if skill_names is not None:
-                    names = tuple(skill_names)
-            if self._tool_filter is not None:
-                value = self._tool_filter(names)
-                if value is not None:
-                    names = tuple(str(name) for name in value)
-            # Perf P0-3: DEEPCODE_TOOL_NAMES restricts the loop to an explicit
-            # comma-separated tool subset — a smaller tool schema sent per call
-            # cuts prompt tokens on every iteration (and stays cache-friendly).
-            import os as _os
-
-            _subset = _os.environ.get("DEEPCODE_TOOL_NAMES", "").strip()
-            if _subset:
-                wanted = {s.strip() for s in _subset.split(",") if s.strip()}
-                names = tuple(n for n in names if n in wanted)
-            return names
-
         # P1-4: default low temperature for the tool loop (reproducible
         # executions); an explicit execution-profile temperature (creative
         # subtasks) wins. 0.0 is a legitimate explicit choice, so compare
@@ -1080,6 +1072,16 @@ class AgentSession(SessionHookMixin):
             .lower()
         )
         _concurrent_tools = _conc_env not in {"0", "false", "no", "off"}
+
+        def _loop_tool_names() -> tuple[str, ...]:
+            names = self.visible_tool_names()
+            import os as _os
+
+            _subset = _os.environ.get("DEEPCODE_TOOL_NAMES", "").strip()
+            if _subset:
+                wanted = {s.strip() for s in _subset.split(",") if s.strip()}
+                names = tuple(n for n in names if n in wanted)
+            return names
         spec = AgentRunSpec(
             initial_messages=initial,
             tools=self._tools,
@@ -1120,7 +1122,7 @@ class AgentSession(SessionHookMixin):
             pre_compact_hook=pre_compact_hook,
             post_compact_hook=post_compact_hook,
             tool_filter=(
-                visible_tool_names
+                _loop_tool_names
                 if (
                     self._skill_runtime is not None
                     or self._tool_filter is not None

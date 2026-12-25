@@ -54,6 +54,13 @@ class BackgroundShell:
     def running(self) -> bool:
         return self.exit_code is None
 
+    @property
+    def output(self) -> str:
+        try:
+            return self.log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
     def status(self) -> str:
         if self.exit_code is None:
             return f"running (pid {self.process.pid})"
@@ -63,8 +70,13 @@ class BackgroundShell:
 class BackgroundShells:
     """Own the background commands of one workspace."""
 
-    def __init__(self, workspace: str) -> None:
-        self.workspace = str(Path(workspace).resolve())
+    def __init__(self, workspace: str | None = None) -> None:
+        if workspace is None:
+            self.workspace = str(
+                Path(tempfile.gettempdir()) / f"deepcode-shells-{os.getpid()}-{id(self):x}"
+            )
+        else:
+            self.workspace = str(Path(workspace).resolve())
         digest = hashlib.sha1(self.workspace.encode("utf-8")).hexdigest()[:12]
         self.log_dir = Path(tempfile.gettempdir()) / "deepcode-shells" / digest
         self._shells: dict[str, BackgroundShell] = {}
@@ -81,12 +93,14 @@ class BackgroundShells:
     async def start(
         self,
         *,
-        command: str,
-        argv: list[str],
+        command: str = "",
+        argv: list[str] | None = None,
         cwd: str,
         env: dict[str, str] | None,
         wrapped: Any,
     ) -> BackgroundShell:
+        if argv is None:
+            argv = list(getattr(wrapped, "argv", ()) or ())
         running = sum(1 for shell in self._shells.values() if shell.running)
         if running >= _MAX_SHELLS:
             raise RuntimeError(
@@ -225,6 +239,13 @@ class BackgroundShells:
 
     def list(self) -> list[BackgroundShell]:
         return list(self._shells.values())
+
+    async def aclose(self) -> None:
+        """Stop every shell still running (session teardown)."""
+
+        for shell in list(self._shells.values()):
+            if shell.running:
+                await self.kill(shell)
 
     async def kill(self, shell: BackgroundShell) -> None:
         if shell.running:

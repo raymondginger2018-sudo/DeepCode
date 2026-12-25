@@ -983,6 +983,7 @@ class SessionStore(SessionStoreOps):
             self._index.rebuild(sessions)
             self._disk_signatures = self._all_disk_signatures()
             self._index.save_signatures(self._disk_signatures)
+            self._search_dirty.clear()
             return len(sessions)
 
     # ------------------------------------------------------------------

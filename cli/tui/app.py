@@ -72,6 +72,12 @@ from core.domain.execution_security import ExecutionAccessPreset
 from core.domain.message_provenance import GoalPrompt, goal_prompt
 from core.domain.project import Project, TrustState
 from core.file_lock import FileLease
+from core.mcp.tool_baseline import (
+    describe_change,
+    one_line,
+    shell_word,
+    visible_text,
+)
 from core.providers.catalog import context_window_for
 from core.providers.reasoning import normalize_reasoning_effort
 from core.sessions.transcript import is_compaction_checkpoint, is_context_note
@@ -866,6 +872,13 @@ class TuiApp(TuiAppOps):
                 f"  {server.configuration_state:<20} {server.auth_state:<16} "
                 f"{server.runtime_state:<12} {server.name}"
             )
+        for server in inventory.servers:
+            if server.tool_change_count:
+                lines.append(
+                    f"  {one_line(server.name)}: it no longer says what it "
+                    "said when first connected or last reviewed; "
+                    f"see /mcp review {server.name}"
+                )
         return "\n".join(lines)
 
     async def _mcp_rows(self) -> list[mcp_view.McpRow]:
@@ -875,7 +888,223 @@ class TuiApp(TuiAppOps):
         )
         return mcp_view.mcp_rows(inventory)
 
+    async def manage_mcp(self, args: str) -> str:
+        action, _, target = args.strip().partition(" ")
+        action = action.casefold()
+        target = target.strip()
+        project_id = self.thread_client.project.id
+        usage = (
+            "usage: /mcp [presets | add <preset> | test <name> | "
+            "review <name> | accept <name> <token> | "
+            "login <name> | logout <name> | cancel <name> | "
+            "enable <name> | disable <name> | remove <name>]"
+        )
+        if not action or action == "list":
+            return self.list_mcp_servers()
+        if action == "help":
+            return usage
+        try:
+            if action == "presets":
+                presets = self.thread_client.mcp.list_presets(project_id)
+                lines = ["", "Bundled MCP presets (add with /mcp add <id>):"]
+                for preset in presets.presets:
+                    status = "configured" if preset.configured else "available"
+                    missing = (
+                        f" · missing {', '.join(preset.missing_environment)}"
+                        if preset.missing_environment
+                        else ""
+                    )
+                    lines.append(
+                        f"  {status:<10} {preset.category:<13} {preset.id}{missing}"
+                    )
+                return "\n".join(lines)
+            if not target:
+                return usage
+            if action == "add":
+                await asyncio.to_thread(
+                    self.thread_client.mcp.add_preset,
+                    target,
+                    project_id=project_id,
+                )
+                return (
+                    f"added MCP preset {target} in disabled state; "
+                    f"run /mcp test {target}, then /mcp enable {target}"
+                )
+            if action == "test":
+                result = await asyncio.to_thread(
+                    self.thread_client.mcp.probe,
+                    target,
+                    project_id=project_id,
+                )
+                if not result.ok:
+                    return f"MCP test failed for {target}: {result.error}"
+                return (
+                    f"MCP test passed for {target}: {result.tool_count} tools, "
+                    f"{result.resource_count} resources, {result.prompt_count} prompts"
+                )
+            if action in {"review", "accept"}:
+                # ``accept`` takes the token ``review`` printed, so that what
+                # is accepted is what was on screen.
+                target, _, token = (
+                    target.rpartition(" ") if action == "accept" else (target, "", "")
+                )
+                if action == "accept" and not target:
+                    return (
+                        "usage: /mcp accept <name> <token>; "
+                        "/mcp review <name> prints the token"
+                    )
 
+                def find(inventory):
+                    return next(
+                        (
+                            item
+                            for item in inventory.servers
+                            if target in (item.id, item.name)
+                            and item.configuration_state != "blocked"
+                        ),
+                        None,
+                    )
+
+                server = find(
+                    await asyncio.to_thread(self.thread_client.mcp.list, project_id)
+                )
+                if server is None:
+                    return f"MCP error: unknown MCP server: {target}"
+                name = one_line(server.name)
+                if not server.tool_change_count:
+                    return f"{name}: no changes are waiting for review"
+                # Shown in full only by the command line: here long texts
+                # arrive cut, and what was not shown is not accepted.
+                command = f"deepcode mcp review {server.name}"
+                if server.source != "user":
+                    command += " --workspace " + shell_word(
+                        str(self.thread_client.project.canonical_path)
+                    )
+                if not server.tool_changes_complete:
+                    return (
+                        f"{name}: not everything fits here; `{command}` prints "
+                        "all of it and can accept it"
+                    )
+                if action == "accept":
+                    after = find(
+                        await asyncio.to_thread(
+                            self.thread_client.mcp.accept_tool_changes,
+                            server.id,
+                            token,
+                            project_id=project_id,
+                        )
+                    )
+                    if (
+                        server.tool_changes_token == token
+                        and after is not None
+                        and not after.tool_change_count
+                    ):
+                        return (
+                            f"accepted; {name} is compared with what it says "
+                            "now from here on"
+                        )
+                    return (
+                        "not accepted: that token does not name what "
+                        f"{name} says now; see /mcp review {server.name}"
+                    )
+                lines = [
+                    "",
+                    f"{name}: what differs from when it was first connected "
+                    "or last reviewed:",
+                ]
+                for change in server.tool_changes:
+                    subject = (
+                        "the server's instructions"
+                        if change.tool is None
+                        else one_line(change.tool)
+                    )
+                    lines.append(f"  {subject} — {describe_change(change)}")
+                    for label, value in (
+                        ("before:", change.previous_description),
+                        (
+                            "now:",
+                            change.description
+                            if "added" in change.changes
+                            or change.previous_description is not None
+                            else None,
+                        ),
+                        ("schema before:", change.previous_schema),
+                        ("schema now:", change.schema),
+                    ):
+                        if value is not None:
+                            body = visible_text(value).replace("\n", "\n      ")
+                            lines.append(f"    {label} {body}")
+                lines.append(
+                    "The tools work as they are. /mcp accept "
+                    f"{server.name} {server.tool_changes_token} once you have "
+                    "read the changes."
+                )
+                return "\n".join(lines)
+            if action == "login":
+                flow = await asyncio.to_thread(
+                    self.thread_client.mcp.oauth_start,
+                    target,
+                    project_id=project_id,
+                    open_browser=True,
+                )
+                if flow.status == "failed":
+                    return f"MCP authorization failed: {flow.error}"
+                suffix = (
+                    f"\nIf the browser did not open: {flow.authorization_url}"
+                    if flow.authorization_url
+                    else ""
+                )
+                return f"Browser authorization started for {target}.{suffix}"
+            if action == "logout":
+                removed = await asyncio.to_thread(
+                    self.thread_client.mcp.oauth_logout,
+                    target,
+                    project_id=project_id,
+                )
+                return (
+                    f"removed OAuth credentials for {target}"
+                    if removed
+                    else f"no OAuth credentials were stored for {target}"
+                )
+            if action == "cancel":
+                await asyncio.to_thread(
+                    self.thread_client.mcp.oauth_cancel,
+                    target,
+                    project_id=project_id,
+                )
+                return f"cancelled OAuth authorization for {target}"
+            if action in {"enable", "disable", "remove"}:
+                if action != "remove":
+                    enabled = action == "enable"
+                    await asyncio.to_thread(
+                        self.thread_client.mcp.set_enabled,
+                        target,
+                        enabled=enabled,
+                        project_id=project_id,
+                    )
+                    return f"{'enabled' if enabled else 'disabled'} MCP server {target}"
+                inventory = self.thread_client.mcp.list(project_id)
+                matches = [
+                    server
+                    for server in inventory.servers
+                    if server.id == target or server.name == target
+                ]
+                if len(matches) != 1:
+                    return f"unknown or ambiguous MCP server: {target}"
+                server = matches[0]
+                if server.source == "plugin":
+                    return "Plugin MCP servers are managed through /plugins"
+                scope = "project" if server.source == "project" else "user"
+                await asyncio.to_thread(
+                    self.thread_client.mcp.remove,
+                    name=server.name,
+                    scope=scope,
+                    project_id=project_id,
+                )
+                return f"removed MCP server {server.name}"
+            return usage
+        except (ApplicationError, OSError, ValueError) as exc:
+            return f"MCP error: {exc}"
 
 
 

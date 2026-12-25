@@ -281,7 +281,7 @@ def _append_group(
         }:
             warnings.append(f"skipping {htype!r} hook in {path}: unsupported hook type")
             continue
-        is_async = bool(handler.get("async"))
+        is_async = handler.get("async") is True
         command = handler.get("command")
         prompt = handler.get("prompt")
         if htype == "command":

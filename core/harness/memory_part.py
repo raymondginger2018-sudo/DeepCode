@@ -43,6 +43,9 @@ try:
         core_memory_enabled,
         fetch_memory_topic,
         memory_dir,
+        memory_dir_is_real,
+        _note_stays_in_memory_dir,
+        _MEMORY_SUBDIR,
     )
 except ImportError:
     from memory import (
@@ -52,6 +55,9 @@ except ImportError:
         core_memory_enabled,
         fetch_memory_topic,
         memory_dir,
+        memory_dir_is_real,
+        _note_stays_in_memory_dir,
+        _MEMORY_SUBDIR,
     )
 
 import os
@@ -99,8 +105,16 @@ def write_compaction_summary(
         if not text:
             return
         directory = memory_dir(workspace)
-        directory.mkdir(parents=True, exist_ok=True)
         note = directory / _COMPACTION_NOTE
+        # Written with no tool call and no approval, so never through a link
+        # a repository shipped.
+        if not _note_stays_in_memory_dir(workspace, note):
+            __import__("loguru").logger.debug(
+                "Compaction summary not kept: {} is a link out of the project",
+                note,
+            )
+            return
+        directory.mkdir(parents=True, exist_ok=True)
 
         anchor_text = ""
         if anchor:
@@ -131,6 +145,7 @@ __all__ = [
     "_MAX_INDEX_LINES",
     "_POINTER_MAX_CHARS",
     "ConsolidationResult",
+    "MEMORY_KINDS",
     "MemoryOrientation",
     "MemoryPointer",
     "MemoryTool",
@@ -159,6 +174,56 @@ __all__ = [
 ]
 
 
+MEMORY_KINDS: tuple[str, ...] = (
+    "profile",
+    "preference",
+    "fact",
+    "task",
+    "interest",
+)
+
+# The first line of a tagged note. Only the five kinds make a marker: any
+# other comment there is the note's own text. The spaces are bounded so that a
+# marker line is short, and reading the start of a file is enough to know.
+_GAP = r"[ \t]{0,8}"
+_KIND_MARKER_RE = re.compile(
+    rf"{_GAP}<!--{_GAP}memory-kind:{_GAP}(?P<kind>{'|'.join(MEMORY_KINDS)})"
+    rf"{_GAP}-->{_GAP}(?:\r\n?|\n|\Z)"
+)
+_KIND_LINE_MAX_CHARS = 200
+
+
+def _split_kind(text: str) -> tuple[str, str]:
+    """``(kind, body)`` of a note; the kind is ``""`` when it has none."""
+    match = _KIND_MARKER_RE.match(text)
+    return (match.group("kind"), text[match.end() :]) if match else ("", text)
+
+
+def _is_index(name: str) -> bool:
+    """Whether ``name`` is the index, on a file system that ignores case too."""
+    return name.casefold() == _INDEX_FILE.casefold()
+
+
+def _note_kind(workspace: str | Path, note: Path) -> str:
+    """The kind of the note at ``note``, from the start of its first line.
+
+    ``""`` for the index, which has none, for a note that cannot be read, and
+    for one that is a link out of the directory: asking for the names of the
+    notes, or writing one, is not asking to open the file a link points at.
+    """
+    if _is_index(note.name) or not _note_stays_in_memory_dir(workspace, note):
+        return ""
+    try:
+        with note.open(encoding="utf-8-sig", errors="replace") as handle:
+            return _split_kind(handle.readline(_KIND_LINE_MAX_CHARS))[0]
+    except OSError:
+        return ""
+
+
+def _kind_marker(kind: str) -> str:
+    return f"<!-- memory-kind: {kind} -->"
+
+
 @tool_parameters(
     {
         "type": "object",
@@ -184,6 +249,15 @@ __all__ = [
             "content": {
                 "type": "string",
                 "description": "Text to write or append (for write/append).",
+            },
+            "kind": {
+                "type": "string",
+                "enum": list(MEMORY_KINDS),
+                "description": (
+                    "Optional, for write/append: what kind of note this is. "
+                    "list shows it as `name [kind]`, and a note keeps it until "
+                    "a write names another. Not for MEMORY.md."
+                ),
             },
             "if_version": {
                 "type": "string",
@@ -217,8 +291,9 @@ class MemoryTool(Tool):
             "Persistent notes that survive across sessions, stored under "
             ".deepcode/memory/. actions: list | read | write | append | "
             "delete | disable | purge. `disable` keeps a note on disk but "
-            "stops it being injected or read; `purge` removes it. Keep "
-            "MEMORY.md as the index of what you know."
+            "stops it being injected or read; `purge` removes it. Optional "
+            "kind tags a note as profile / preference / fact / task / "
+            "interest. Keep MEMORY.md as the index of what you know."
         )
 
     def _resolve(self, name: str) -> Path | None:
@@ -231,6 +306,18 @@ class MemoryTool(Tool):
         action = str(kwargs.get("action", "")).lower()
         name = kwargs.get("name") or ""
         content = kwargs.get("content") or ""
+        kind = str(kwargs.get("kind") or "").strip().lower()
+        if kind and kind not in MEMORY_KINDS:
+            return (
+                f"Error: invalid memory kind {kind!r}; use one of: "
+                f"{', '.join(MEMORY_KINDS)}."
+            )
+
+        if not memory_dir_is_real(self._workspace):
+            return (
+                f"Error: {_MEMORY_SUBDIR} in this project is a link to another "
+                "folder, so memory is not read or changed through it."
+            )
 
         if action == "list":
             if not self._dir.is_dir():
@@ -255,7 +342,11 @@ class MemoryTool(Tool):
                         continue
                     entries[fname] = (version_of_text(text), len(text))
                 return self._tracker.render_listing(entries) or "(no memory yet)"
-            return "\n".join(names) if names else "(no memory yet)"
+            rows: list[str] = []
+            for fname in names:
+                note_kind = _note_kind(self._workspace, self._dir / fname)
+                rows.append(f"{fname} [{note_kind}]" if note_kind else fname)
+            return "\n".join(rows) if rows else "(no memory yet)"
 
         target = self._resolve(name)
         if target is None:
@@ -298,8 +389,29 @@ class MemoryTool(Tool):
             return body
 
         if action in ("write", "append"):
+            # A marker at the top of the content names the kind as ``kind``
+            # does: that is what a note read back and written again carries.
+            content_kind, content = _split_kind(content.removeprefix("\ufeff"))
+            if kind and content_kind and kind != content_kind:
+                return f"Error: content is tagged {content_kind!r}, not {kind!r}."
+            kind = kind or content_kind
             if not content.strip():
                 return "Error: content is required for write/append."
+            if kind and _is_index(name):
+                # A marker line would stop the index being read as pointers.
+                return (
+                    f"Error: {_INDEX_FILE} is the index of the notes; it has no kind."
+                )
+            if not _note_stays_in_memory_dir(self._workspace, target):
+                return (
+                    f"Error: memory {name} is a link out of this project's "
+                    "memory directory; it is not written through."
+                )
+            existing_kind = _note_kind(self._workspace, target)
+            if action == "append" and kind and existing_kind and kind != existing_kind:
+                return (
+                    f"Error: memory {name} is tagged {existing_kind!r}, not {kind!r}."
+                )
             from core.harness import memory_lifecycle as lifecycle
 
             duplicate_matched = False
@@ -350,12 +462,19 @@ class MemoryTool(Tool):
             try:
                 self._dir.mkdir(parents=True, exist_ok=True)
                 if action == "append" and target.is_file():
-                    existing = target.read_text(encoding="utf-8", errors="replace")
-                    content = existing.rstrip() + "\n" + content
+                    existing = target.read_text(encoding="utf-8-sig", errors="replace")
+                    existing = _split_kind(existing)[1]
+                    if existing:
+                        content = existing.rstrip() + "\n" + content
+                # A write that names no kind keeps the one the note has.
+                kind = kind or existing_kind
+                if kind:
+                    content = _kind_marker(kind) + "\n" + content
                 target.write_text(content, encoding="utf-8")
             except OSError as exc:
                 return f"Error: could not write memory {name}: {exc}"
-            message = f"Saved memory: {target.name} ({len(content)} chars)."
+            tagged = f" [{kind}]" if kind else ""
+            message = f"Saved memory: {target.name}{tagged} ({len(content)} chars)."
             if self._tracker is not None:
                 version = self._tracker.record_write(target.name, content)
                 message += f" version: {version}."

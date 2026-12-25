@@ -56,6 +56,13 @@ def fetch_memory_topic(workspace: str | Path, reference: str) -> TopicFetch:
     reason = _topic_refusal_reason(name)
     if reason:
         return TopicFetch(False, "refused", name, reason=reason)
+    if not memory_dir_is_real(workspace):
+        return TopicFetch(
+            False,
+            "refused",
+            name,
+            reason="the memory directory is a link to another folder",
+        )
     path = resolve_topic_path(workspace, name)
     if path is None:
         return TopicFetch(
@@ -89,6 +96,38 @@ def memory_dir(workspace: str | Path) -> Path:
     return Path(workspace) / _MEMORY_SUBDIR
 
 
+def memory_dir_is_real(workspace: str | Path) -> bool:
+    """Whether the project's memory directory is a directory of the project.
+
+    A repository can ship ``.deepcode`` or ``.deepcode/memory`` as a link, and
+    notes would then be read, written and deleted wherever it points: another
+    folder of the project (``.git/hooks``) or any folder of the user's. A
+    directory that does not exist yet is fine; it is created as a real one.
+    """
+    try:
+        expected = Path(workspace).resolve() / _MEMORY_SUBDIR
+        return memory_dir(workspace).resolve() == expected
+    except (OSError, RuntimeError):
+        return False
+
+
+def _note_stays_in_memory_dir(workspace: str | Path, note: Path) -> bool:
+    """Whether ``note`` is a file of the project's memory directory.
+
+    False when the directory is not the project's own
+    (:func:`memory_dir_is_real`) or the note is a link to a file outside it.
+    Asked before a note is written, and before one is read without the user
+    or the model having asked for that file: the index put into every
+    Session's prompt, and the topic files the tidy-up pass reads.
+    """
+    if not memory_dir_is_real(workspace):
+        return False
+    try:
+        return note.resolve().parent == memory_dir(workspace).resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
 @dataclass(frozen=True)
 class TopicFetch:
     """Result of reading one topic file.
@@ -120,7 +159,8 @@ _TOPIC_BODY_MAX_CHARS = 32_000
 
 def _read_capped(path: Path, cap: int) -> str:
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        # ``-sig``: without the byte order mark some editors save in front.
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
         return ""
     return text[:cap] + "\n" + _TRUNCATION_MARK if len(text) > cap else text

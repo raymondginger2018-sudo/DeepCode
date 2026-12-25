@@ -196,8 +196,13 @@ class SessionIndex:
                 self._rollback_quietly()
                 return False
 
-    def upsert_search(self, session_id: str, title: str, body: str) -> bool:
+    def upsert_search(
+        self, session_id: str, title: str, body: str | None
+    ) -> bool:
         """Replace one session's search document (title + transcript text).
+
+        ``body is None`` removes the document: the transcript is too large for
+        the FTS budget and is searched directly from its canonical JSONL file.
 
         Returns ``True`` when the document is current (or FTS is unavailable,
         where searches fall back to the JSONL scan) and ``False`` when the
@@ -214,15 +219,16 @@ class SessionIndex:
                 self._conn.execute(
                     "DELETE FROM session_search WHERE session_id = ?", (session_id,)
                 )
-                self._conn.execute(
-                    "INSERT INTO session_search (session_id, title, body) "
-                    "VALUES (?, ?, ?)",
-                    (
-                        session_id,
-                        (title or "").replace("\x00", " "),
-                        (body or "").replace("\x00", " "),
-                    ),
-                )
+                if body is not None:
+                    self._conn.execute(
+                        "INSERT INTO session_search (session_id, title, body) "
+                        "VALUES (?, ?, ?)",
+                        (
+                            session_id,
+                            (title or "").replace("\x00", " "),
+                            body.replace("\x00", " "),
+                        ),
+                    )
                 self._conn.commit()
                 return True
             except sqlite3.Error:
@@ -300,9 +306,10 @@ class SessionIndex:
                             (
                                 s.session_id,
                                 (s.title or "").replace("\x00", " "),
-                                search_text(s).replace("\x00", " "),
+                                body.replace("\x00", " "),
                             )
                             for s in sessions
+                            if (body := search_text(s)) is not None
                         ],
                     )
                 self._conn.commit()
@@ -432,6 +439,27 @@ class SessionIndex:
             except sqlite3.Error:
                 return None
 
+    def reconciled_signatures(self) -> dict[str, tuple[int, ...]] | None:
+        """File revisions committed alongside their search documents."""
+        if not self._fts_ready:
+            return None
+        return self.load_signatures()
+
+    def unindexed_search_ids(self) -> list[str] | None:
+        """Large transcripts remain searchable directly from their canonical files."""
+        with self._lock:
+            if self._conn is None or not self._fts_ready:
+                return None
+            try:
+                return [
+                    row[0]
+                    for row in self._conn.execute(
+                        "SELECT session_id FROM sessions EXCEPT SELECT session_id FROM session_search"
+                    )
+                ]
+            except sqlite3.Error:
+                return None
+
     def search(self, query: str, *, limit: int = 20) -> list[SessionSearchHit] | None:
         """Ranked full-text matches, or ``None`` when the FTS index cannot serve."""
 
@@ -444,7 +472,7 @@ class SessionIndex:
             try:
                 rows = self._conn.execute(
                     "SELECT f.session_id, f.title, s.updated_at, "
-                    "snippet(session_search, 2, '[', ']', '…', 16) "
+                    "snippet(session_search, -1, '[', ']', '…', 16) "
                     "FROM session_search f JOIN sessions s "
                     "ON s.session_id = f.session_id "
                     "WHERE session_search MATCH ? "

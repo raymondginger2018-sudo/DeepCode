@@ -39,6 +39,10 @@ from core.reasoning import ReasoningChannel
 
 _ALNUM = string.ascii_letters + string.digits
 
+# The request bodies built here follow this API version. SDK 2.x sends
+# 2026-10-21 by default, which rejects any request with a temperature.
+_API_VERSION = "2023-06-01"
+
 
 def _gen_tool_id() -> str:
     return "toolu_" + "".join(secrets.choice(_ALNUM) for _ in range(22))
@@ -105,20 +109,20 @@ class AnthropicProvider(LLMProvider):
 
         client_kw: dict[str, Any] = {}
         if api_key:
-            # Only one explicit credential may be passed: newer SDK versions
-            # reject api_key + auth_token together. The SDK may still pick up
-            # ANTHROPIC_AUTH_TOKEN from the environment, so the explicit key is
-            # made authoritative right after construction.
+            # SDK 2.x accepts one credential, so do not pass an auth_token too.
             client_kw["api_key"] = api_key
         if api_base:
             client_kw["base_url"] = api_base
-        if extra_headers:
-            client_kw["default_headers"] = extra_headers
+        client_kw["default_headers"] = {
+            "anthropic-version": _API_VERSION,
+            **self.extra_headers,
+        }
         # Keep retries centralized in LLMProvider._run_with_retry to avoid retry amplification.
         client_kw["max_retries"] = 0
         self._client_kwargs = client_kw
         self._client = AsyncAnthropic(**client_kw)
         if api_key:
+            # Older SDKs also pick up ANTHROPIC_AUTH_TOKEN from the environment.
             self._client.auth_token = None
 
     async def aclose(self) -> None:
@@ -306,7 +310,9 @@ class AnthropicProvider(LLMProvider):
             else msg.get("thinking_blocks")
         )
         for tb in thinking_blocks or []:
-            if isinstance(tb, dict) and tb.get("type") == "thinking":
+            if not isinstance(tb, dict):
+                continue
+            if tb.get("type") == "thinking":
                 blocks.append(
                     {
                         "type": "thinking",
@@ -314,6 +320,11 @@ class AnthropicProvider(LLMProvider):
                         "signature": tb.get("signature", ""),
                     }
                 )
+            elif tb.get("type") == "redacted_thinking" and tb.get("data"):
+                # Encrypted reasoning must go back verbatim: with thinking on,
+                # the assistant turn before a tool_result has to start with a
+                # thinking or redacted_thinking block.
+                blocks.append({"type": "redacted_thinking", "data": tb["data"]})
 
         if isinstance(content, str) and content:
             blocks.append({"type": "text", "text": content})
@@ -692,10 +703,27 @@ class AnthropicProvider(LLMProvider):
             if tc:
                 kwargs["tool_choice"] = tc
 
-        if self.extra_headers:
-            kwargs["extra_headers"] = self.extra_headers
+        if headers := self._request_headers():
+            kwargs["extra_headers"] = headers
 
         return kwargs
+
+    def _request_headers(self) -> dict[str, Any]:
+        """Send the key as ``x-api-key`` with every SDK generation.
+
+        SDK 2.x moved it to ``Authorization``, which gateways that read
+        ``x-api-key`` do not see. Configured extra headers still win.
+        """
+        import anthropic
+
+        headers: dict[str, Any] = {}
+        if self.api_key:
+            headers["X-Api-Key"] = self.api_key
+            # SDKs without ``omit`` never put an API key in Authorization.
+            if (omit := getattr(anthropic, "omit", None)) is not None:
+                headers["Authorization"] = omit
+        headers.update(self.extra_headers)
+        return headers
 
     @staticmethod
     def _uses_summarized_thinking(model_name: str, effort: str | None) -> bool:
@@ -748,6 +776,12 @@ class AnthropicProvider(LLMProvider):
                         "thinking": block.thinking,
                         "signature": getattr(block, "signature", ""),
                     }
+                )
+            elif block.type == "redacted_thinking":
+                # Safety-flagged reasoning arrives encrypted. It has no text to
+                # show, but it is part of the signed turn and must be replayed.
+                thinking_blocks.append(
+                    {"type": "redacted_thinking", "data": getattr(block, "data", "")}
                 )
 
         stop_map = {
