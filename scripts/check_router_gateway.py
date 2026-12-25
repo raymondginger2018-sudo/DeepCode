@@ -17,7 +17,9 @@ GATEWAY_DIR = ROOT / "deepcode_security" / "mcp_servers"
 # 健康检查目标地址
 HEALTHZ_URL = "http://127.0.0.1:8090/healthz"
 # 失败时的重启命令
-RESTART_CMD = f'cd "{GATEWAY_DIR}" && "{sys.executable}" router_mcp_gateway.py'
+RESTART_CMD = (
+    f'cd "{ROOT}" && "{sys.executable}" scripts\\router_gateway_service.py start'
+)
 
 
 def check_health() -> int:
