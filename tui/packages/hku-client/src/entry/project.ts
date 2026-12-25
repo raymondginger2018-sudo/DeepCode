@@ -20,6 +20,21 @@ export type EnsuredProject = {
   created: boolean;
 };
 
+/** `project/list` is paginated (server max 500); walk every page to find the workspace. */
+async function listAllProjects(rpc: RpcClient): Promise<Project[]> {
+  const pageSize = 500;
+  const projects: Project[] = [];
+  for (let offset = 0; ; offset += pageSize) {
+    const listing = await rpc.request<{ projects: Project[] }>("project/list", {
+      limit: pageSize,
+      offset,
+    });
+    const page = listing.projects ?? [];
+    projects.push(...page);
+    if (page.length < pageSize) return projects;
+  }
+}
+
 /**
  * Reuse the project row for this workspace, or create it.
  *
@@ -32,8 +47,7 @@ export async function ensureProject(
   workspace: string,
   options: { trust: boolean },
 ): Promise<EnsuredProject> {
-  const listing = await rpc.request<{ projects: Project[] }>("project/list", {});
-  const existing = (listing.projects ?? []).find((project) =>
+  const existing = (await listAllProjects(rpc)).find((project) =>
     samePath(project.canonicalPath, workspace),
   );
 

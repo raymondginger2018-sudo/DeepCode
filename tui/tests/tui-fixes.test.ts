@@ -7,6 +7,7 @@ import test from "node:test";
 
 import { WebSocketServer } from "ws";
 
+import { ensureProject } from "../packages/hku-client/src/entry/project";
 import { readKernelVersion } from "../packages/hku-client/src/entry/python";
 import { resolveExecutionPermissionMode } from "../packages/hku-client/src/core-adapter/permission-mode";
 import { SessionManager } from "../packages/hku-client/src/core-adapter/session-manager";
@@ -973,6 +974,34 @@ test("SessionManager.getSandboxStatus surfaces the kernel answer and degrades to
     rpc: { request: async () => Promise.reject(new Error("transport closed")) },
   };
   assert.equal(await sm.getSandboxStatus(), null);
+});
+
+test("ensureProject finds a trusted workspace beyond the first project page", async () => {
+  const calls: Array<{ method: string; params: Frame }> = [];
+  const projects = Array.from({ length: 520 }, (_, index) => ({
+    id: `p_${index}`,
+    canonicalPath: `C:\\bench\\project-${index}`,
+    displayName: `project-${index}`,
+    trustState: "trusted",
+    settings: {},
+    createdAt: "2026-01-01T00:00:00Z",
+    updatedAt: "2026-01-01T00:00:00Z",
+    lastOpenedAt: "2026-01-01T00:00:00Z",
+  }));
+  const rpc = {
+    request: async (method: string, params: Frame) => {
+      calls.push({ method, params });
+      assert.equal(method, "project/list");
+      const limit = Number(params["limit"]);
+      const offset = Number(params["offset"]);
+      return { projects: projects.slice(offset, offset + limit) };
+    },
+  } as never;
+  const found = await ensureProject(rpc, "C:\\bench\\project-510", { trust: false });
+  assert.equal(found.project.canonicalPath, "C:\\bench\\project-510");
+  assert.equal(found.created, false);
+  assert.deepEqual(calls[0]?.params, { limit: 500, offset: 0 });
+  assert.deepEqual(calls[1]?.params, { limit: 500, offset: 500 });
 });
 
 test("DirectTransport does not attach to a service from a previous kernel version", async () => {
