@@ -59,12 +59,11 @@ BASELINE_PATH = ROOT / ".skill-audit-baseline"
 CAP = 12  # max detail lines printed per section; land_check only shows the output tail
 
 # kind: "source" = the contract, "full" = must carry every skill (a gap is a finding),
-# "partial" = a deliberately smaller mirror (.claude keeps a hand-picked subset), so only
-# hash drift is reported for it -- listing its 100-odd gaps would be pure noise.
+# "partial" = a deliberately smaller mirror (only hash drift is reported for it).
 MIRROR_ROOTS = [
     ("canonical", ROOT / ".deepcode" / "skills", "source"),
     ("~/.dsh", Path.home() / ".dsh" / "skills", "full"),
-    (".claude", ROOT / ".claude" / "skills", "partial"),
+    (".claude", ROOT / ".claude" / "skills", "full"),
 ]
 # Only the canonical contract is audited for pins: settings.json / cordis.patch.yml are
 # generated from it, and the profile entries are local script paths, not packages.
