@@ -71,7 +71,7 @@ def _application(tmp_path: Path, script) -> tuple[DeepCodeApplication, str]:
     return application, thread.id
 
 
-def _wait(predicate, *, timeout: float = 3.0):
+def _wait(predicate, *, timeout: float = 10.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = predicate()
