@@ -1,4 +1,5 @@
 """Shared constants/types for bounty_mcp and its split modules."""
+
 from __future__ import annotations
 
 from .bounty_plus import ensure_corpus_schema
@@ -8,10 +9,20 @@ import sys as _sys
 
 
 def _parent_attr(name: str):
-    parent = _sys.modules.get("deepcode_security.mcp_servers.bounty_mcp") or _sys.modules.get("bounty_mcp")
+    parent = _sys.modules.get(
+        "deepcode_security.mcp_servers.bounty_mcp"
+    ) or _sys.modules.get("bounty_mcp")
+    if parent is None:
+        main = _sys.modules.get("__main__")
+        if main is not None and str(getattr(main, "__file__", "")).replace(
+            "\\", "/"
+        ).endswith("/bounty_mcp.py"):
+            parent = main
     if parent is None:
         raise RuntimeError("bounty_mcp parent module is not loaded")
     return getattr(parent, name)
+
+
 import hashlib
 import importlib.util
 import json

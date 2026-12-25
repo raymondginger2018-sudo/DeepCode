@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "codemender_tools.py"
 
-_WRAPPER_SCRIPT = r'''
+_WRAPPER_SCRIPT = r"""
 import json, os, sys
 sys.path.insert(0, r"__ROOT__/deepcode_security/mcp_servers")
 from deepcode_security.mcp_servers import bounty_mcp as b
@@ -50,7 +50,7 @@ print(b.bounty_snapshot(ws))
 print(b.bounty_arch(ws))
 print(b.bounty_impact(ws, "web/app.py"))
 print(b.bounty_prune("node_modules/a.js,web/app.py"))
-'''
+"""
 
 
 def _wrapper_env(tmp_path: Path) -> dict[str, str]:
@@ -143,8 +143,20 @@ def test_cli_validate_findings_and_coverage(tmp_path):
         "intended_behavior": "params",
         "severity": "high",
         "trace": [
-            {"kind": "entrypoint", "file": "app.py", "line": 1, "scope": "f", "description": "e"},
-            {"kind": "sink", "file": "app.py", "line": 2, "scope": "f", "description": "s"},
+            {
+                "kind": "entrypoint",
+                "file": "app.py",
+                "line": 1,
+                "scope": "f",
+                "description": "e",
+            },
+            {
+                "kind": "sink",
+                "file": "app.py",
+                "line": 2,
+                "scope": "f",
+                "description": "s",
+            },
         ],
         "evidence": [{"file": "app.py", "line": 2, "description": "obs"}],
     }
@@ -192,3 +204,90 @@ def test_cli_validate_findings_and_coverage(tmp_path):
     path.write_text(json.dumps(ledger), encoding="utf-8")
     proc = _run_cli("coverage-validate", str(path))
     assert proc.returncode == 1
+
+
+def test_bounty_mcp_script_handshake_and_ledger_round_trip(tmp_path):
+    """The configured launch mode (script path) resolves its split modules."""
+    server = ROOT / "deepcode_security" / "mcp_servers" / "bounty_mcp.py"
+    proc = subprocess.Popen(
+        [sys.executable, str(server)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        cwd=str(ROOT),
+        env=_wrapper_env(tmp_path),
+    )
+
+    def call(req_id: int, method: str, params: dict | None = None) -> dict:
+        payload = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        proc.stdin.write(json.dumps(payload) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        assert line, proc.stderr.read()[-2000:]
+        return json.loads(line)
+
+    try:
+        init = call(
+            1,
+            "initialize",
+            {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "pytest", "version": "1"},
+            },
+        )
+        assert init["result"]["serverInfo"]["name"] == "bounty-mcp"
+        proc.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        proc.stdin.flush()
+
+        names = {tool["name"] for tool in call(2, "tools/list")["result"]["tools"]}
+        assert len(names) >= 98
+        assert {
+            "bounty_register_program",
+            "bounty_register_target",
+            "bounty_record_finding",
+            "bounty_ledger_list",
+        } <= names
+
+        def invoke(req_id: int, name: str, arguments: dict) -> dict:
+            result = call(req_id, "tools/call", {"name": name, "arguments": arguments})
+            text = result["result"]["content"][0]["text"]
+            assert "Error executing tool" not in text
+            return json.loads(text)
+
+        assert invoke(3, "bounty_register_program", {"name": "smoke-prog"})["ok"]
+        assert invoke(
+            4,
+            "bounty_register_target",
+            {
+                "program": "smoke-prog",
+                "domain": "example.com",
+                "authorized": True,
+                "authorization_ack": True,
+                "scope_text": "in scope: *.example.com\n",
+            },
+        )["ok"]
+        finding = invoke(
+            5,
+            "bounty_record_finding",
+            {
+                "domain": "example.com",
+                "title": "Reflected XSS",
+                "severity": "high",
+                "evidence": "GET /search?q=<svg>",
+            },
+        )
+        assert finding["ok"] and finding["finding_id"] == 1
+        ledger = invoke(6, "bounty_ledger_list", {})
+        assert ledger["ok"] and ledger["programs"][0]["name"] == "smoke-prog"
+        assert ledger["findings"][0]["title"] == "Reflected XSS"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()

@@ -6,6 +6,10 @@ if __package__ in {None, ""}:
     if _root not in _sys.path:
         _sys.path.insert(0, _root)
     __package__ = "deepcode_security.mcp_servers"
+if __name__ == "__main__":
+    _sys.modules.setdefault(
+        "deepcode_security.mcp_servers.bounty_mcp", _sys.modules[__name__]
+    )
 
 from .bounty_mcp_common import (
     BIN,

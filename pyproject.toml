@@ -53,6 +53,7 @@ ignore = ["E402"]
 # imports below are the runtime re-export surface rather than unused names.
 "core/harness/sandbox_user.py" = ["F401"]
 "deepcode_security/mcp_servers/bounty_mcp.py" = ["F401"]
+"deepcode_security/mcp_servers/bounty_mcp_common.py" = ["F401"]
 "deepcode_security/mcp_servers/router_mcp_server.py" = ["F401"]
 # Bundled Skills are pinned, provenance-tracked upstream packages. Lint the
 # DeepCode host around them without silently rewriting vendor workflows.
