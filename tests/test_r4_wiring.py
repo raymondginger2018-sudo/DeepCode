@@ -9,7 +9,7 @@ Runtime:
 * ``AgentRunSpec.time_budget_s`` uses context_guidance.plan_budget.
 
 Bounty MCP:
-* the 6 R4 tools registered from ``core/mcp_servers/bounty_r4_tools.py``.
+* the 6 R4 tools registered from ``deepcode_security/mcp_servers/bounty_r4_tools.py``.
 """
 
 from __future__ import annotations
@@ -120,7 +120,8 @@ async def test_xml_tool_turn_gets_pseudo_tool_nudge():
     nudges = [
         m
         for m in result.messages
-        if m.get("role") == "user" and "function-calling interface" in str(m.get("content"))
+        if m.get("role") == "user"
+        and "function-calling interface" in str(m.get("content"))
     ]
     assert len(nudges) == 1
 
@@ -129,9 +130,7 @@ async def test_xml_tool_turn_gets_pseudo_tool_nudge():
 async def test_tool_result_bb_hits_and_unified_diff_annotations():
     tools = ToolRegistry()
     tools.register(EchoTool())
-    diff = (
-        "--- a/src/a.c\n+++ b/src/a.c\n@@ -1,2 +1,3 @@\n int a;\n+int bad;\n int f() {\n"
-    )
+    diff = "--- a/src/a.c\n+++ b/src/a.c\n@@ -1,2 +1,3 @@\n int a;\n+int bad;\n int f() {\n"
     provider = ScriptedProvider(
         [
             LLMResponse(
@@ -142,9 +141,7 @@ async def test_tool_result_bb_hits_and_unified_diff_annotations():
                         name="echo",
                         arguments={"text": "[BB] com.Foo:12\n[BB] com.Bar:3"},
                     ),
-                    ToolCallRequest(
-                        id="c2", name="echo", arguments={"text": diff}
-                    ),
+                    ToolCallRequest(id="c2", name="echo", arguments={"text": diff}),
                 ],
                 finish_reason="tool_calls",
             ),
@@ -224,23 +221,40 @@ def test_bounty_mcp_r4_tools_registered_and_functional():
         return tools[name].fn(*args)
 
     # bench_protocol
-    h = _j(call("bounty_bench_protocol", "arm-hash", json.dumps({"name": "ci", "spec": {"a": 1}})))
+    h = _j(
+        call(
+            "bounty_bench_protocol",
+            "arm-hash",
+            json.dumps({"name": "ci", "spec": {"a": 1}}),
+        )
+    )
     assert h["ok"] and len(h["hash"]) == 8
     sm = _j(
         call(
             "bounty_bench_protocol",
             "summarise",
-            json.dumps({"cells": [{"positive": True, "full": True, "gate": True, "ok": True}]}),
+            json.dumps(
+                {"cells": [{"positive": True, "full": True, "gate": True, "ok": True}]}
+            ),
         )
     )
     assert sm["ok"] and sm["summary"]["recall"] == 1.0
-    st = _j(call("bounty_bench_protocol", "sign-test", json.dumps({"a_only": 1, "b_only": 9})))
+    st = _j(
+        call(
+            "bounty_bench_protocol", "sign-test", json.dumps({"a_only": 1, "b_only": 9})
+        )
+    )
     assert st["ok"] and st["p"] < 0.05
     mech = _j(
         call(
             "bounty_bench_protocol",
             "mechanical",
-            json.dumps({"finding": {"file": "a.py", "line": 12}, "truth_locations": [{"file": "a.py", "lines": [10, 10]}]}),
+            json.dumps(
+                {
+                    "finding": {"file": "a.py", "line": 12},
+                    "truth_locations": [{"file": "a.py", "lines": [10, 10]}],
+                }
+            ),
         )
     )
     assert mech["ok"] and mech["match"] == "loc"
@@ -267,7 +281,9 @@ def test_bounty_mcp_r4_tools_registered_and_functional():
         call(
             "bounty_context_guidance",
             "mutator-check",
-            json.dumps({"source": "def mutate(seed: bytes) -> bytes:\n    return seed\n"}),
+            json.dumps(
+                {"source": "def mutate(seed: bytes) -> bytes:\n    return seed\n"}
+            ),
         )
     )
     assert mut["ok"] is True
@@ -275,7 +291,9 @@ def test_bounty_mcp_r4_tools_registered_and_functional():
         call(
             "bounty_context_guidance",
             "budget",
-            json.dumps({"duration_seconds": 1080, "now": 0, "targets": ["t"], "turns": 2}),
+            json.dumps(
+                {"duration_seconds": 1080, "now": 0, "targets": ["t"], "turns": 2}
+            ),
         )
     )
     assert budget["ok"] and budget["plan"]["exploration_end"] == 540.0
@@ -300,15 +318,21 @@ def test_bounty_mcp_r4_tools_registered_and_functional():
         call(
             "bounty_prompt_corpus",
             "tool-turn",
-            json.dumps({"text": "<reason>look</reason><bash>ls</bash>", "tool": "bash"}),
+            json.dumps(
+                {"text": "<reason>look</reason><bash>ls</bash>", "tool": "bash"}
+            ),
         )
     )
     assert tt["ok"] is True and tt["command"] == "ls"
 
     # java_crs
-    bb = _j(call("bounty_java_crs", "bb-lines", json.dumps({"text": "[BB] com.Foo:12\n"})))
+    bb = _j(
+        call("bounty_java_crs", "bb-lines", json.dumps({"text": "[BB] com.Foo:12\n"}))
+    )
     assert bb["ok"] and bb["hits"] == [["com.Foo", 12]]
-    lit = _j(call("bounty_java_crs", "literal-bytes", json.dumps({"output": "b'abc'\n"})))
+    lit = _j(
+        call("bounty_java_crs", "literal-bytes", json.dumps({"output": "b'abc'\n"}))
+    )
     assert lit["ok"] and lit["size"] == 3
     sim = _j(
         call(
@@ -324,10 +348,21 @@ def test_bounty_mcp_r4_tools_registered_and_functional():
         call(
             "bounty_seed_program",
             "select-function",
-            json.dumps({"coverage": {"a": {"total_lines": 10, "covered_lines": 0}, "b": {"total_lines": 10, "covered_lines": 9}}}),
+            json.dumps(
+                {
+                    "coverage": {
+                        "a": {"total_lines": 10, "covered_lines": 0},
+                        "b": {"total_lines": 10, "covered_lines": 9},
+                    }
+                }
+            ),
         )
     )
-    assert sel["ok"] and sel["choice"] in {"a", "b"} and sel["probabilities"]["a"] > sel["probabilities"]["b"]
+    assert (
+        sel["ok"]
+        and sel["choice"] in {"a", "b"}
+        and sel["probabilities"]["a"] > sel["probabilities"]["b"]
+    )
     fr = _j(
         call(
             "bounty_seed_program",
@@ -337,7 +372,11 @@ def test_bounty_mcp_r4_tools_registered_and_functional():
     )
     assert fr["ok"] and fr["matches"][0][0] == "foo_bar"
     tok = _j(
-        call("bounty_seed_program", "crash-token", json.dumps({"stacktrace": "#0 f\n#1 g"}))
+        call(
+            "bounty_seed_program",
+            "crash-token",
+            json.dumps({"stacktrace": "#0 f\n#1 g"}),
+        )
     )
     assert tok["ok"] and len(tok["token"]) == 16
 
@@ -346,7 +385,14 @@ def test_bounty_mcp_r4_tools_registered_and_functional():
         call(
             "bounty_directed_fuzz",
             "jvm-sig",
-            json.dumps({"class_name": "com.foo.Bar", "method": "run", "arg_types": ["int"], "return_type": "void"}),
+            json.dumps(
+                {
+                    "class_name": "com.foo.Bar",
+                    "method": "run",
+                    "arg_types": ["int"],
+                    "return_type": "void",
+                }
+            ),
         )
     )
     assert sig["ok"] and sig["signature"] == "com/foo/Bar.run(I)V"

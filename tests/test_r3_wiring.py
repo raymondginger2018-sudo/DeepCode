@@ -6,7 +6,7 @@ Runtime:
 * post-run tool-call audit for narrowed sub-agents.
 
 Bounty MCP:
-* the 7 R3 tools registered from ``core/mcp_servers/bounty_r3_tools.py``.
+* the 7 R3 tools registered from ``deepcode_security/mcp_servers/bounty_r3_tools.py``.
 """
 
 from __future__ import annotations
@@ -168,7 +168,8 @@ async def test_pseudo_tool_call_text_gets_one_bounded_nudge():
     nudges = [
         m
         for m in result.messages
-        if m.get("role") == "user" and "function-calling interface" in str(m.get("content"))
+        if m.get("role") == "user"
+        and "function-calling interface" in str(m.get("content"))
     ]
     assert len(nudges) == 1
     assert "call:api:read_file" in nudges[0]["content"]
@@ -212,9 +213,7 @@ def test_subagent_tool_call_audit_flags_calls_outside_allowlist():
     assert "outside the sub-agent's allowlist" in audit
     assert "bash" in audit
 
-    clean = [
-        {"role": "assistant", "tool_calls": [{"function": {"name": "read"}}]}
-    ]
+    clean = [{"role": "assistant", "tool_calls": [{"function": {"name": "read"}}]}]
     assert AgentControl._audit_child_tool_calls(sub, clean) == ""
     # no narrowing declared -> no audit
     wide = SubAgent(id="a2", task="x")
@@ -254,7 +253,12 @@ def test_bounty_mcp_r3_tools_registered_and_functional():
 
     wf = {
         "nodes": [
-            {"id": "planner", "type": "agent", "system_prompt": "Plan.", "tools": ["read"]}
+            {
+                "id": "planner",
+                "type": "agent",
+                "system_prompt": "Plan.",
+                "tools": ["read"],
+            }
         ],
         "edges": [],
     }
@@ -265,7 +269,9 @@ def test_bounty_mcp_r3_tools_registered_and_functional():
         call(
             "bounty_harness_surface",
             "validate",
-            json.dumps({"workflow": wf, "proposed": {"prompts/planner.md": "Plan v2.\n"}}),
+            json.dumps(
+                {"workflow": wf, "proposed": {"prompts/planner.md": "Plan v2.\n"}}
+            ),
         )
     )
     assert val["ok"] is True, val
@@ -277,9 +283,7 @@ def test_bounty_mcp_r3_tools_registered_and_functional():
             json.dumps(
                 {
                     "slices": {"slices": [{"key": "routes", "score": 1.0}]},
-                    "ground_truth": {
-                        "vulnerable_files": [{"file": "routes/login.ts"}]
-                    },
+                    "ground_truth": {"vulnerable_files": [{"file": "routes/login.ts"}]},
                 }
             ),
         )
@@ -291,7 +295,16 @@ def test_bounty_mcp_r3_tools_registered_and_functional():
             "bounty_harness_surface",
             "score",
             json.dumps(
-                {"findings": [{"file": "a.py", "cwe": "CWE-89", "status": "dynamic_confirmed", "severity": "high"}]}
+                {
+                    "findings": [
+                        {
+                            "file": "a.py",
+                            "cwe": "CWE-89",
+                            "status": "dynamic_confirmed",
+                            "severity": "high",
+                        }
+                    ]
+                }
             ),
         )
     )
@@ -304,13 +317,26 @@ def test_bounty_mcp_r3_tools_registered_and_functional():
             json.dumps(
                 {
                     "candidates": {
-                        "a": {"ok": True, "delivered": True, "tokens": 10,
-                              "evidence": {"confirmed_keys": ["x"], "score": 2.0}},
-                        "b": {"ok": True, "delivered": True, "tokens": 10,
-                              "evidence": {"confirmed_keys": ["x"], "score": 1.0}},
+                        "a": {
+                            "ok": True,
+                            "delivered": True,
+                            "tokens": 10,
+                            "evidence": {"confirmed_keys": ["x"], "score": 2.0},
+                        },
+                        "b": {
+                            "ok": True,
+                            "delivered": True,
+                            "tokens": 10,
+                            "evidence": {"confirmed_keys": ["x"], "score": 1.0},
+                        },
                     },
-                    "base_runs": [{"ok": True, "delivered": True,
-                                   "evidence": {"confirmed_keys": ["x"], "score": 1.0}}],
+                    "base_runs": [
+                        {
+                            "ok": True,
+                            "delivered": True,
+                            "evidence": {"confirmed_keys": ["x"], "score": 1.0},
+                        }
+                    ],
                 }
             ),
         )
@@ -335,8 +361,13 @@ def test_bounty_mcp_r3_tools_registered_and_functional():
             json.dumps(
                 {
                     "nodes": [
-                        {"name": "e", "file_path": "a.c", "start_line": 1,
-                         "end_line": 2, "content": "int e(){}"}
+                        {
+                            "name": "e",
+                            "file_path": "a.c",
+                            "start_line": 1,
+                            "end_line": 2,
+                            "content": "int e(){}",
+                        }
                     ],
                     "edges": [],
                     "harness_entries": ["e"],
@@ -350,8 +381,12 @@ def test_bounty_mcp_r3_tools_registered_and_functional():
         call(
             "bounty_challenge_corpus",
             "repro",
-            json.dumps({"expected_crash": {"type": "SEGV", "top_frames": ["f"]},
-                        "observed_output": "SEGV in f"}),
+            json.dumps(
+                {
+                    "expected_crash": {"type": "SEGV", "top_frames": ["f"]},
+                    "observed_output": "SEGV in f",
+                }
+            ),
         )
     )
     assert repro["ok"] is True
@@ -380,7 +415,8 @@ def test_bounty_mcp_r3_tools_registered_and_functional():
     res = _j(
         call(
             "bounty_libcrs_check",
-            "resource", json.dumps({"cpuset": "0-1", "memory": "1G", "llm_budget": 5})
+            "resource",
+            json.dumps({"cpuset": "0-1", "memory": "1G", "llm_budget": 5}),
         )
     )
     assert res["ok"] and res["cpu_count"] == 2
@@ -389,7 +425,9 @@ def test_bounty_mcp_r3_tools_registered_and_functional():
         call(
             "bounty_libcrs_check",
             "env",
-            json.dumps({"base": {"OSS_CRS_NAME": "crs"}, "user": {"OSS_CRS_NAME": "hijack"}}),
+            json.dumps(
+                {"base": {"OSS_CRS_NAME": "crs"}, "user": {"OSS_CRS_NAME": "hijack"}}
+            ),
         )
     )
     assert envp["ok"] and envp["effective"]["OSS_CRS_NAME"] == "crs"
@@ -398,10 +436,14 @@ def test_bounty_mcp_r3_tools_registered_and_functional():
         call(
             "bounty_libcrs_check",
             "supported",
-            json.dumps({"supported": {"language": ["c"]}, "requested": {"language": "c"}}),
+            json.dumps(
+                {"supported": {"language": ["c"]}, "requested": {"language": "c"}}
+            ),
         )
     )
     assert sup["supported"] is True
 
-    q = _j(call("bounty_quantile_threshold", json.dumps([0.1, 0.2, 0.3, 0.4, 0.5, 0.9])))
+    q = _j(
+        call("bounty_quantile_threshold", json.dumps([0.1, 0.2, 0.3, 0.4, 0.5, 0.9]))
+    )
     assert q["ok"] and q["count"] == 6
