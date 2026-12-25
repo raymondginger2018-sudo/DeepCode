@@ -22,7 +22,9 @@ without name/description, or a duplicate skill name.
 
 Gate 6 verifies the sync ledger's "已应用" rows against the code.  The ledger lives
 OUTSIDE this repo, so it cannot be hard-coded here: give its path in
-DEEPCODE_SYNC_LEDGER.  Without it the gate prints [SKIP] and passes -- it must not go
+DEEPCODE_SYNC_LEDGER.  When unset, a local ignored checkout copy
+(.deepcode/skills/dsh-to-deepcode-sync/sync_ledger.md) is used if present.
+Without either the gate prints [SKIP] and passes -- it must not go
 red on a fresh clone or in CI, where the ledger simply does not exist.
 
 Gate 7 enforces deepcode-repair's sediment discipline (reference.md case row +
@@ -223,6 +225,12 @@ def main() -> int:
     # outside the repo, so its path is injected, never hard-coded here; that
     # inlined-path habit is what silently killed the previous ledger.
     ledger = os.environ.get("DEEPCODE_SYNC_LEDGER", "").strip()
+    if not ledger:
+        local_ledger = (
+            ROOT / ".deepcode" / "skills" / "dsh-to-deepcode-sync" / "sync_ledger.md"
+        )
+        if local_ledger.is_file():
+            ledger = str(local_ledger)
     ledger_cmd = [sys.executable, "scripts/check_ledger_landings.py"]
     if ledger:
         ledger_cmd += ["--ledger", ledger]
