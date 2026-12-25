@@ -136,16 +136,6 @@
         "@notionhq/notion-mcp-server@2.7.0"
       ]
     },
-    "autocad": {
-      "command": "uv",
-      "args": [
-        "--directory",
-        "${DEEPCODE_USER_HOME}/multiCAD-mcp",
-        "run",
-        "python",
-        "src/server.py"
-      ]
-    },
     "ghidra-mcp": {
       "command": "uv",
       "args": [

@@ -9,11 +9,15 @@ import sys
 import time
 import urllib.request
 import urllib.error
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GATEWAY_DIR = ROOT / "deepcode_security" / "mcp_servers"
 
 # 健康检查目标地址
 HEALTHZ_URL = "http://127.0.0.1:8090/healthz"
 # 失败时的重启命令
-RESTART_CMD = "cd /f/DEEPCODE/deepcode_security/mcp_servers && python3 router_mcp_gateway.py"
+RESTART_CMD = f'cd "{GATEWAY_DIR}" && "{sys.executable}" router_mcp_gateway.py'
 
 
 def check_health() -> int:

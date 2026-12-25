@@ -1,3 +1,2 @@
 # Known skill-audit debt (repo debt). Remove a line once fixed.
 # Regenerate with: python scripts/skill_audit.py --write-allowlist
-no-skill-md|.deepcode/skills/field-journal  # no SKILL.md: .deepcode/skills/field-journal/
