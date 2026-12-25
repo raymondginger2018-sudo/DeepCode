@@ -66,10 +66,10 @@ verify-md-links 一串门禁并与每次上游合并冲突，正好是这份记�
 
 **FAIL 条目 scope 限定（gate 2 / file-size）**
 
-唯一新增超限文件是 `core/mcp_servers/router_mcp_server.py`（2301 行）。**与本次改动无关**，定性依据是检查器的输入集合而非"看起来像既有"：
+唯一新增超限文件是 `deepcode_security/mcp_servers/router_mcp_server.py`（2301 行）。**与本次改动无关**，定性依据是检查器的输入集合而非"看起来像既有"：
 
 1. 该文件 `git diff HEAD` 为空 —— 本工作树未改它；
-2. `git show HEAD:core/mcp_servers/router_mcp_server.py | wc -l` = **2301** —— 超限在 HEAD 里就已存在，与工作树无关（这是最强的一条证据，不依赖"看起来像既有"）；
+2. `git show HEAD:deepcode_security/mcp_servers/router_mcp_server.py | wc -l` = **2301** —— 超限在 HEAD 里就已存在，与工作树无关（这是最强的一条证据，不依赖"看起来像既有"）；
 3. `.size-allowlist` 中无该条目（`grep -c` = 0）—— 它是在某次无关提交（`070109a7` / `eff3e57a`）里被提交超限的；
 4. 本次 6 个文件最长 767 行，全部远低于 1200 阈值。
 
@@ -162,7 +162,7 @@ verify-md-links 一串门禁并与每次上游合并冲突，正好是这份记�
 - `NOT RUN`：full `pytest`（累积只跑了 4 个目标文件，未跑全库）。
 - `NOT RUN`：`webwright` 的真实网页任务验收。
 - `NOT RUN`：`.deepcode/skills/` 仍被 `.gitignore` 排除 ⇒ 4 个新 skill **不入库**，新克隆上不存在。
-- 待办：`core/mcp_servers/router_mcp_server.py` 拆到 1200 行以下后，从 `.size-allowlist` 删掉那一行。
+- 待办：`deepcode_security/mcp_servers/router_mcp_server.py` 拆到 1200 行以下后，从 `.size-allowlist` 删掉那一行。
 
 ---
 

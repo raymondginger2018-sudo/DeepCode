@@ -26,7 +26,7 @@ MCP portal = 团队/组织级的 MCP 消费面，回答四个问题：
 |---|---|---|
 | 唯一真相源 | `mcp_servers_canonical.json`（18 个 server，仅允许 `${ENV_VAR}` 占位符） | ✅ 已有 |
 | 派生配置 | `scripts/sync_mcp_config.py` → 根 `settings.json` + `.mcp.json`（均 gitignore） | ✅ 已有 |
-| LLM 网关（模型侧） | `core/mcp_servers/router_mcp_server.py` —— 成本归属 + 安全加固共同落点 | ✅ 已有 |
+| LLM 网关（模型侧） | `deepcode_security/mcp_servers/router_mcp_server.py` —— 成本归属 + 安全加固共同落点 | ✅ 已有 |
 | 自研 server 清单 | `core/mcp_servers/`（router / cascade / gateway / verifier / token_saver / cerebellum-bridge…） | ✅ 已有 |
 | 版本钉定**可见性** | `scripts/skill_audit.py` 闸门 3（report-only） | ⚠️ 报得出，但 **0/18 已钉** |
 | 一致性检查 | `python scripts/sync_mcp_config.py --check` | ✅ 已有 |

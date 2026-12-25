@@ -1,6 +1,6 @@
 """P0-3: CodeMender audit / fix / verify prompt corpus landed in DEEPCODE.
 
-Covers the verbatim code blocks added to ``core/prompt_corpus.py``, the
+Covers the verbatim code blocks added to ``deepcode_security/prompt_corpus.py``, the
 trusted-repository-instruction classification in
 ``core/harness/repo_instructions.py``, and the attach points (bounty agents +
 code-audit skill). Acceptance fixtures: a sample vulnerable file whose
@@ -34,7 +34,6 @@ from deepcode_security.prompt_corpus import (
     CODEMENDER_FIX_SCOPE_RULES_GENERIC,
     CODEMENDER_LINE_SPAN_CLARIFICATION,
     CODEMENDER_MAINTAINER_APPROVAL_CLAUSE,
-    CODEMENDER_PR_DELTA_RULES_TEMPLATE,
     CODEMENDER_SECRET_PATTERN,
     CODEMENDER_SECRET_REGEX,
     CODEMENDER_SECURITY_RELEVANT_PATTERN,
@@ -64,8 +63,12 @@ def test_dual_anchor_rule_is_verbatim() -> None:
     assert "route handler—never stretch a single span across multiple functions." in (
         CODEMENDER_DUAL_ANCHOR_RULE
     )
-    assert "do not truncate the range to a fixed line count" in CODEMENDER_DUAL_ANCHOR_RULE
-    assert "cite the sink's line numbers in the analysis." in CODEMENDER_DUAL_ANCHOR_RULE
+    assert (
+        "do not truncate the range to a fixed line count" in CODEMENDER_DUAL_ANCHOR_RULE
+    )
+    assert (
+        "cite the sink's line numbers in the analysis." in CODEMENDER_DUAL_ANCHOR_RULE
+    )
     assert CODEMENDER_LINE_SPAN_CLARIFICATION.startswith("Line-span clarification:")
 
 
@@ -75,8 +78,9 @@ def test_severity_rubric_step3_and_closing_sentence() -> None:
     assert "If a finding fits two classes, choose the less severe one." in (
         CODEMENDER_SEVERITY_RUBRIC
     )
-    assert "Step 2: Start at CRITICAL for A, HIGH for B, MEDIUM for C and LOW for D." in (
-        CODEMENDER_SEVERITY_RUBRIC
+    assert (
+        "Step 2: Start at CRITICAL for A, HIGH for B, MEDIUM for C and LOW for D."
+        in (CODEMENDER_SEVERITY_RUBRIC)
     )
     assert "Step 3: Lower the level by exactly one step (never more)" in (
         CODEMENDER_SEVERITY_RUBRIC
@@ -125,11 +129,16 @@ def test_pr_delta_rules_cover_added_and_removed_controls() -> None:
     assert "deleting an input validator, sanitizer, allowlist/denylist check" in text
     assert "authentication/authorization/RBAC guard" in text
     assert "Line Anchoring for Deleted or Weakened Controls" in text
-    assert "the post-diff lines in app/views.py where the deleted check was located" in text
+    assert (
+        "the post-diff lines in app/views.py where the deleted check was located"
+        in text
+    )
     assert "using the +start,len line numbers from the @@ hunk header" in text
     assert "Strict PR Scope & Tool Discipline" in text
     assert "budget: at most 5 tool lookups" in text
-    assert text.endswith("If no exploitable security vulnerabilities exist in this file, conclude immediately.")
+    assert text.endswith(
+        "If no exploitable security vulnerabilities exist in this file, conclude immediately."
+    )
 
 
 def test_pr_delta_rules_number_extra_rules_starting_at_four() -> None:
@@ -137,7 +146,9 @@ def test_pr_delta_rules_number_extra_rules_starting_at_four() -> None:
         "app/views.py",
         extra_rules=("Check dependency pins.", "Check migrations."),
     )
-    assert "\n4. Check dependency pins.\n5. Check migrations.\n7. Strict PR Scope" in text
+    assert (
+        "\n4. Check dependency pins.\n5. Check migrations.\n7. Strict PR Scope" in text
+    )
 
 
 def test_exploit_generation_rules_template_substitutes_workspace() -> None:
@@ -153,10 +164,13 @@ def test_exploit_generation_rules_template_substitutes_workspace() -> None:
     assert "`confidence: 0` if already fixed or removed" in text
     assert "`confidence: 2`-`69` if inconclusive" in text
     assert "literal substring matching (grep -F or plain grep -q)" in text
-    assert "never `\"N/A\"`" in text
+    assert 'never `"N/A"`' in text
     assert "You MUST always call the `finish` tool" in text
-    assert "/repo/work/.exploit/" in CODEMENDER_EXPLOIT_GENERATION_RULES_TEMPLATE.format(
-        workspace="/repo/work", search_tool="glob"
+    assert (
+        "/repo/work/.exploit/"
+        in CODEMENDER_EXPLOIT_GENERATION_RULES_TEMPLATE.format(
+            workspace="/repo/work", search_tool="glob"
+        )
     )
 
 
@@ -239,13 +253,21 @@ def test_security_relevant_instruction_classification() -> None:
     )
     assert is_security_relevant_instruction("Never log API tokens or passwords.")
     assert is_security_relevant_instruction("Use HMAC to verify webhooks.")
-    assert is_security_relevant_instruction("Run the linter before committing (policy).")
+    assert is_security_relevant_instruction(
+        "Run the linter before committing (policy)."
+    )
     assert not is_security_relevant_instruction("Use 4-space indentation in Python.")
-    assert not is_security_relevant_instruction("Format code with black and run pytest.")
+    assert not is_security_relevant_instruction(
+        "Format code with black and run pytest."
+    )
     assert classify_repo_instruction("Validate all redirect URLs.") == "security"
-    assert classify_repo_instruction("Prefer descriptive variable names.") == "convention"
+    assert (
+        classify_repo_instruction("Prefer descriptive variable names.") == "convention"
+    )
     assert ALLOWED_SCOPE_CLAUSE == CODEMENDER_ALLOWED_SCOPE_CLAUSE
-    assert ALLOWED_SCOPE_CLAUSE.startswith("Allowed scope: follow these instructions for")
+    assert ALLOWED_SCOPE_CLAUSE.startswith(
+        "Allowed scope: follow these instructions for"
+    )
     re.compile(CODEMENDER_SECURITY_RELEVANT_PATTERN)
 
 
@@ -272,7 +294,9 @@ def test_trusted_instructions_get_allowed_scope_and_security_note() -> None:
 
 
 def test_trusted_convention_only_instructions_skip_security_note() -> None:
-    trusted = _format("Use 4-space indentation and run `pytest -q` before commit.", trusted=True)
+    trusted = _format(
+        "Use 4-space indentation and run `pytest -q` before commit.", trusted=True
+    )
     assert "TRUSTED REPOSITORY INSTRUCTIONS" in trusted
     assert f"- {ALLOWED_SCOPE_CLAUSE}" in trusted
     assert SECURITY_RELEVANT_REMINDER not in trusted
@@ -385,7 +409,9 @@ def run_query():
 }
 
 
-def _validate_span(lines: list[str], entry: int, sink: int, start: int, end: int) -> bool:
+def _validate_span(
+    lines: list[str], entry: int, sink: int, start: int, end: int
+) -> bool:
     """The span must cover entry..sink and stay inside one function."""
 
     if not (1 <= start <= entry <= sink <= end <= len(lines)):
@@ -405,12 +431,18 @@ def _validate_span(lines: list[str], entry: int, sink: int, start: int, end: int
 
 def test_sample_repo_finding_span_covers_entry_to_sink_in_one_function() -> None:
     lines = _SAMPLE_REPO["app/views.py"].splitlines()
-    entry_line = next(i for i, l in enumerate(lines, 1) if "term = request.args.get" in l)
-    sink_line = next(i for i, l in enumerate(lines, 1) if "db.execute(sql)" in l)
+    entry_line = next(
+        i for i, line in enumerate(lines, 1) if "term = request.args.get" in line
+    )
+    sink_line = next(i for i, line in enumerate(lines, 1) if "db.execute(sql)" in line)
     # A sink-only span violates the dual-anchor rule.
-    assert _validate_span(lines, entry_line, sink_line, sink_line - 1, sink_line) is False
+    assert (
+        _validate_span(lines, entry_line, sink_line, sink_line - 1, sink_line) is False
+    )
     # The full function span covering entry->sink passes.
-    assert _validate_span(lines, entry_line, sink_line, entry_line - 1, sink_line) is True
+    assert (
+        _validate_span(lines, entry_line, sink_line, entry_line - 1, sink_line) is True
+    )
     assert "from the entry/guard point" in CODEMENDER_DUAL_ANCHOR_RULE
     assert "through the dangerous sink statement" in CODEMENDER_DUAL_ANCHOR_RULE
 
@@ -435,14 +467,24 @@ def test_deleted_validator_diff_triggers_pr_delta_rules() -> None:
         for line in _DELETED_VALIDATOR_DIFF.splitlines()
         if line.startswith("-") and not line.startswith("---")
     ]
-    assert any("fullmatch" in line for line in removed), "fixture must delete the validator"
-    assert not any(line.startswith("+") and "fullmatch" in line for line in _DELETED_VALIDATOR_DIFF.splitlines())
+    assert any("fullmatch" in line for line in removed), (
+        "fixture must delete the validator"
+    )
+    assert not any(
+        line.startswith("+") and "fullmatch" in line
+        for line in _DELETED_VALIDATOR_DIFF.splitlines()
+    )
 
     audit_prompt = codemender_audit_instructions(target="app/views.py", pr_delta=True)
-    assert "Audit BOTH Added (+) AND Removed/Weakened (-) Security Controls" in audit_prompt
+    assert (
+        "Audit BOTH Added (+) AND Removed/Weakened (-) Security Controls"
+        in audit_prompt
+    )
     assert "deleting an input validator" in audit_prompt
     assert "anchor" in audit_prompt.lower() or "Line Anchoring" in audit_prompt
     # The hunk header supplies the post-diff +start,len anchor referenced by rule 3.
-    hunk = next(l for l in _DELETED_VALIDATOR_DIFF.splitlines() if l.startswith("@@"))
+    hunk = next(
+        line for line in _DELETED_VALIDATOR_DIFF.splitlines() if line.startswith("@@")
+    )
     assert re.match(r"@@ -\d+(?:,\d+)? \+\d+", hunk)
     assert "@@ hunk header" in codemender_pr_delta_rules("app/views.py")
